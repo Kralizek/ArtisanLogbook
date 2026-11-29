@@ -70,22 +70,75 @@ try {
     }
     if ((Get-FileHash $exe).Hash -ne $originalHash) { throw 'Failed dependency install changed the installation' }
 
-    try {
-        & $deploy -InstallDirectory $install -NoPathUpdate -Branch master -PullRequest 1
-        throw 'Deployment unexpectedly accepted both -Branch and -PullRequest'
-    } catch {
-        if ($_.Exception.Message -notmatch 'not both') { throw }
+    # Remote deployments: GitHub is mocked; the "CI artifact" is the executable built above.
+    $remote = @{ sha = 'abc123'; runSha = 'abc123'; runs = '[]'; artifact = $true; crossRepo = $false; dispatches = 0; ref = $null; downloads = 0; extra = $false }
+    function gh {
+        $global:LASTEXITCODE = 0
+        $a = @($args)
+        if ($a[0] -eq 'pr' -and $a[1] -eq 'view') {
+            if ($a[2] -ne '42') { $global:LASTEXITCODE = 1; return }
+            return (@{ headRefName = 'feature/pr'; headRefOid = $remote.sha; isCrossRepository = $remote.crossRepo; state = 'OPEN' } | ConvertTo-Json)
+        }
+        if ($a[0] -eq 'api' -and $a[1] -match '/branches/feature%2Fremote$') { return $remote.sha }
+        if ($a[0] -eq 'api' -and $a[1] -match '/branches/') { $global:LASTEXITCODE = 1; return }
+        if ($a[0] -eq 'api' -and $a[1] -match '/artifacts') {
+            if (-not $remote.artifact) { return '{"artifacts":[]}' }
+            return '{"artifacts":[{"name":"ArtisanLogbook-companion-win-x64","expired":false}]}'
+        }
+        if ($a[0] -eq 'run' -and $a[1] -eq 'list') { return $remote.runs }
+        if ($a[0] -eq 'workflow' -and $a[1] -eq 'run') {
+            $remote.dispatches++
+            $remote.ref = $a[[array]::IndexOf($a, '--ref') + 1]
+            return 'https://github.com/Kralizek/ArtisanLogbook/actions/runs/99'
+        }
+        if ($a[0] -eq 'run' -and $a[1] -eq 'watch') { return }
+        if ($a[0] -eq 'run' -and $a[1] -eq 'view') { return $remote.runSha }
+        if ($a[0] -eq 'run' -and $a[1] -eq 'download') {
+            $remote.downloads++
+            $directory = $a[[array]::IndexOf($a, '--dir') + 1]
+            Copy-Item $exe (Join-Path $directory 'artisanlogbook.exe')
+            if ($remote.extra) { Set-Content (Join-Path $directory 'payload.dll') 'unexpected' }
+            return
+        }
+        throw "Unexpected gh: $a"
     }
-    $worktreesBefore = (git -C $root worktree list --porcelain) -join "`n"
-    try {
-        & $deploy -InstallDirectory $install -NoPathUpdate -Branch "missing/$([guid]::NewGuid().ToString('N'))"
-        throw 'Deployment unexpectedly succeeded for a missing branch'
-    } catch {
-        if ($_.Exception.Message -notmatch 'Unable to fetch') { throw }
+    function Assert-Rejected([scriptblock]$Body, [string]$Pattern) {
+        try { & $Body; throw "Deployment unexpectedly succeeded (expected '$Pattern')" }
+        catch { if ($_.Exception.Message -notmatch $Pattern) { throw } }
     }
-    if (((git -C $root worktree list --porcelain) -join "`n") -ne $worktreesBefore) { throw 'Remote deployment changed worktree state' }
-    if ((Get-FileHash $exe).Hash -ne $originalHash) { throw 'Failed remote deployment changed the installation' }
-    Write-Host 'Deployment prerequisite and failed-publication checks passed.'
+    $remoteInstall = Join-Path $temporary 'remote-installation'
+    $remoteExe = Join-Path $remoteInstall 'artisanlogbook.exe'
+    try {
+        # Remote deployments need only gh: no .NET or Node on PATH.
+        $env:PATH = Split-Path (Get-Command gh -CommandType Application).Source
+        & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote
+        if ($remote.dispatches -ne 1 -or $remote.ref -ne 'feature/remote' -or -not (Test-Path $remoteExe)) { throw 'Branch deployment failed' }
+
+        $remote.runs = '[{"databaseId":7,"headSha":"abc123","createdAt":"2026-01-01T00:00:00Z","status":"completed","conclusion":"failure"}]'
+        & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42
+        if ($remote.dispatches -ne 1 -or $remote.downloads -ne 2) { throw 'A completed run with a build was not reused' }
+        $remote.runs = '[]'
+    } finally { $env:PATH = $originalPath }
+    $remoteHash = (Get-FileHash $remoteExe).Hash
+    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch master -PullRequest 1 } 'not both'
+    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote -Configuration Debug } 'local builds'
+    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch missing } 'Unable to find branch'
+    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 7 } 'pull request #7'
+    $remote.crossRepo = $true
+    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42 } 'fork'
+    $remote.crossRepo = $false
+    $remote.runSha = 'moved'
+    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote } 'instead of abc123'
+    $remote.runSha = 'abc123'; $remote.artifact = $false
+    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote } 'without a Windows Companion build'
+    $remote.artifact = $true; $remote.extra = $true
+    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote } 'Unexpected files'
+    $remote.extra = $false
+    if ((Get-FileHash $remoteExe).Hash -ne $remoteHash -or @(Get-ChildItem $remoteInstall -Force).Count -ne 3 -or
+        @(Get-ChildItem $temporary -Force -Filter '.artisanlogbook-*').Count) {
+        throw 'A rejected remote deployment changed the installation or left staging behind'
+    }
+    Write-Host 'Deployment prerequisite, failed-publication and remote-build checks passed.'
 } finally {
     $env:PATH = $originalPath
     $env:CompanionWebDevelopment = $originalDevelopment
