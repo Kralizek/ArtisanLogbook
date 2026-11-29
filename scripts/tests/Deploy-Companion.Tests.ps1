@@ -69,6 +69,22 @@ try {
         $env:npm_config_offline = $oldOffline
     }
     if ((Get-FileHash $exe).Hash -ne $originalHash) { throw 'Failed dependency install changed the installation' }
+
+    try {
+        & $deploy -InstallDirectory $install -NoPathUpdate -Branch master -PullRequest 1
+        throw 'Deployment unexpectedly accepted both -Branch and -PullRequest'
+    } catch {
+        if ($_.Exception.Message -notmatch 'not both') { throw }
+    }
+    $worktreesBefore = (git -C $root worktree list --porcelain) -join "`n"
+    try {
+        & $deploy -InstallDirectory $install -NoPathUpdate -Branch "missing/$([guid]::NewGuid().ToString('N'))"
+        throw 'Deployment unexpectedly succeeded for a missing branch'
+    } catch {
+        if ($_.Exception.Message -notmatch 'Unable to fetch') { throw }
+    }
+    if (((git -C $root worktree list --porcelain) -join "`n") -ne $worktreesBefore) { throw 'Remote deployment changed worktree state' }
+    if ((Get-FileHash $exe).Hash -ne $originalHash) { throw 'Failed remote deployment changed the installation' }
     Write-Host 'Deployment prerequisite and failed-publication checks passed.'
 } finally {
     $env:PATH = $originalPath

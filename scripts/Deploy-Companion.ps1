@@ -4,7 +4,11 @@ param(
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
     [string]$InstallDirectory = (Join-Path $env:LOCALAPPDATA 'Programs\ArtisanLogbook\Companion'),
-    [switch]$NoPathUpdate
+    [switch]$NoPathUpdate,
+    # Build the head of this branch on origin instead of the local checkout.
+    [string]$Branch,
+    # Build the head of this pull request (including fork pull requests) instead of the local checkout.
+    [int]$PullRequest
 )
 
 Set-StrictMode -Version Latest
@@ -19,15 +23,16 @@ if ([string]::IsNullOrWhiteSpace($InstallDirectory)) {
     throw 'InstallDirectory cannot be empty.'
 }
 
-$project = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\src\companion\src\Cli\Cli.csproj'))
-$companionRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\src\companion'))
-$nugetConfig = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\src\companion\NuGet.Config'))
-if (-not (Test-Path -LiteralPath $project -PathType Leaf)) {
-    throw "Companion project not found: $project"
+if ($Branch -and $PullRequest) {
+    throw 'Use either -Branch or -PullRequest, not both.'
 }
-if (-not (Test-Path -LiteralPath $nugetConfig -PathType Leaf)) {
-    throw "Companion NuGet configuration not found: $nugetConfig"
+$remoteSource = [bool]($Branch -or $PullRequest)
+if ($remoteSource -and -not (Get-Command git -CommandType Application -ErrorAction SilentlyContinue)) {
+    throw 'Git is required to deploy a branch or pull request.'
 }
+$repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$sourceLabel = 'local checkout'
+$snapshot = $null
 foreach ($tool in @('dotnet', 'node', 'npm.cmd')) {
     if (-not (Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue)) {
         throw "Required host tool '$tool' not found. Install the .NET 10 SDK and Node.js 26.13.1 with npm 11, then open a new PowerShell terminal."
@@ -51,6 +56,46 @@ if ((Test-Path -LiteralPath $destination) -and
 [IO.Directory]::CreateDirectory($parent) | Out-Null
 
 try {
+    $sourceRoot = $repositoryRoot
+    if ($remoteSource) {
+        # Build from an exported snapshot: no checkout, branch or worktree state is created, so
+        # checkouts in other worktrees (including devcontainers) are never affected.
+        if ($PullRequest) {
+            $ref = "refs/pull/$PullRequest/head"
+            $sourceLabel = "PR #$PullRequest"
+        }
+        else {
+            $ref = "refs/heads/$Branch"
+            $sourceLabel = $Branch
+        }
+        & git -C $repositoryRoot fetch --quiet --no-tags origin $ref
+        if ($LASTEXITCODE -ne 0) {
+            throw "Unable to fetch $sourceLabel from origin. Existing installation is unchanged."
+        }
+        $sha = (& git -C $repositoryRoot rev-parse FETCH_HEAD | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or -not $sha) { throw "Unable to resolve the fetched commit for $sourceLabel." }
+        $snapshot = Join-Path ([IO.Path]::GetTempPath()) ('artisanlogbook-source-' + $sha.Substring(0, 12) + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        [IO.Directory]::CreateDirectory($snapshot) | Out-Null
+        $archive = Join-Path $snapshot 'source.tar'
+        & git -C $repositoryRoot archive --format=tar --output=$archive $sha
+        if ($LASTEXITCODE -ne 0) { throw "Unable to export $sourceLabel ($sha)." }
+        & tar -xf $archive -C $snapshot
+        if ($LASTEXITCODE -ne 0) { throw "Unable to extract $sourceLabel ($sha)." }
+        Remove-Item -LiteralPath $archive -Force
+        $sourceRoot = $snapshot
+        $sourceLabel = "$sourceLabel ($sha)"
+        Write-Host "Building Companion from $sourceLabel..."
+    }
+    $project = [IO.Path]::GetFullPath((Join-Path $sourceRoot 'src\companion\src\Cli\Cli.csproj'))
+    $companionRoot = [IO.Path]::GetFullPath((Join-Path $sourceRoot 'src\companion'))
+    $nugetConfig = [IO.Path]::GetFullPath((Join-Path $sourceRoot 'src\companion\NuGet.Config'))
+    if (-not (Test-Path -LiteralPath $project -PathType Leaf)) {
+        throw "Companion project not found: $project"
+    }
+    if (-not (Test-Path -LiteralPath $nugetConfig -PathType Leaf)) {
+        throw "Companion NuGet configuration not found: $nugetConfig"
+    }
+
     Write-Host "Publishing Companion ($Configuration, win-x64, self-contained)..."
     $publishArguments = @(
         'publish', $project, '--configuration', $Configuration,
@@ -108,6 +153,10 @@ finally {
     if (Test-Path -LiteralPath $stage) {
         Remove-Item -LiteralPath $stage -Recurse -Force
     }
+    if ($snapshot -and (Test-Path -LiteralPath $snapshot)) {
+        Remove-Item -LiteralPath $snapshot -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $snapshot) { Write-Warning "Temporary source snapshot remains at $snapshot" }
+    }
 }
 
 if ($priorMoved) {
@@ -140,7 +189,7 @@ if (-not $NoPathUpdate) {
         Write-Warning "Run '$destination\artisanlogbook.exe' directly."
     }
 }
-Write-Host "Companion installed: $destination"
+Write-Host "Companion installed from ${sourceLabel}: $destination"
 Write-Host 'Run: artisanlogbook init | al import | al status'
 Write-Host 'Open a new terminal to see PATH changes.'
 Write-Host 'Existing settings.json and history.duckdb were not touched.'

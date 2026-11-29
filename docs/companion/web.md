@@ -50,6 +50,13 @@ installation. Return to the container and run `aspire run` again. Do not run
 host and container builds simultaneously: generated frontend files and `dist`
 remain shared. No separate checkout or manual dependency repair is needed for
 sequential switching.
+
+To deploy another branch without checking it out, pass `-Branch <name>` or
+`-PullRequest <number>` (fork pull requests included). The script fetches that
+head from `origin` and builds a temporary `git archive` snapshot of it outside
+the repository, so it creates no worktree or branch state and shares no
+generated files with the container; Aspire may keep running. The snapshot
+starts without `node_modules`, so its first `npm ci` takes longer.
 Leave `web` waiting for `web-installer`; do not force Start during installation.
 Aspire's dashboard **Start** command overrides dependency waiting. A Running
 `web-installer` is still installing packages, not ready for Vite. Wait for its
