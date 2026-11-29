@@ -16,6 +16,13 @@ local function rowCount(rows)
   return count
 end
 
+local function unstamp(data)
+  data.captureLineage = nil
+  for _, row in ipairs(data.dimensions.sessions) do row.captureSession = nil end
+  for _, row in ipairs(data.crafts) do row.captureObservation = nil end
+  return data
+end
+
 local function unchangedAfter(value, action)
   local snapshots = {}
   local function capture(row)
@@ -129,8 +136,10 @@ test("owned salvage outputs belong to one durable attempt", function()
     { itemId = 245807, allocatedQuantity = 5 },
   } }))
   local first = assert(ledger:RecordResult({ operationID = 3533599395, itemID = 500, quantity = 1 }))
+  local identity = assert(first.captureObservation)
   local sibling = assert(ledger:RecordResult({ operationID = 3533599395, itemID = 501, quantity = 1 }))
   assert(first.id == sibling.id and #ledger.database.crafts == 1, "one operation must be one attempt")
+  assert(sibling.captureObservation == identity, "additional callbacks are not new observations")
   assert(#sibling.outputs == 2 and ledger.database.craftSeries[1].craftCount == 1)
   assert(ledger.database.craftSeries[1].outputQuantity == 2)
   assert(#ledger.database.reagents == 1 and ledger.database.reagents[1].allocatedQuantity == 5)
@@ -219,7 +228,7 @@ test("salvage historical correction requires proven input ownership and is idemp
   local row = ledger.database.craftSeries[1]
   row.craftCount, row.outputQuantityObservedCount, row.outputQuantity = 2, 2, 3
   ledger.database.schemaVersion = 4
-  local saved = Ledger.CopyObservation(ledger.database)
+  local saved = unstamp(Ledger.CopyObservation(ledger.database))
   local loaded = assert(Ledger.New(saved, clock))
   assert(saved.schemaVersion == 4 and #saved.crafts == 2)
   assert(#loaded.database.crafts == 1 and loaded.database.nextCraftId == 3)
@@ -346,6 +355,7 @@ test("Companion input completeness moves once with a multi-output unknown attemp
     concentrationSpent = 4, multicraft = 1 }).id == first.id)
 
   local craft = ledger.craftById[first.id]
+  unstamp(ledger.database)
   craft.recipeId = nil
   craft.attemptKind = "restored-operation"
   craft.companionCraftOrigin, craft.companionCraftObservation = "restored", "unknown-1"
@@ -411,6 +421,7 @@ test("Companion input completeness cannot impersonate a native request or downgr
   unchangedAfter(requestConflict, function() return Ledger.New(requestConflict, clock) end)
 
   local legacy = Ledger.CopyObservation(ledger.database)
+  unstamp(legacy)
   legacy.schemaVersion = 4
   legacy.crafts[1].companionInputsComplete = true
   unchangedAfter(legacy, function() return Ledger.New(legacy, clock) end)
@@ -1149,7 +1160,7 @@ test("master schema 3 migrates to the current schema without replaying aggregate
   local request = assert(ledger:SubmitCraft(12, 1, false, nil, {}, nil, true))
   local craft = assert(ledger:RecordResult({ operationID = 1, itemID = 100, quantity = 3,
     resourcesReturned = { { reagent = { itemID = 101 }, quantity = 1 } } }))
-  local data = ledger.database
+  local data = unstamp(ledger.database)
   data.schemaVersion, data.configurations, data.nextConfigurationKey = 3, nil, nil
   local before = serializedSize(data)
   local loaded = assert(Ledger.New(data, clock))
@@ -2417,7 +2428,11 @@ test("more than 50000 crafts survive capture and reload without historical scans
     if forbidden[rows] then noScan() end
     return oldPairs(rows)
   end
-  table.sort, table.insert = noScan, noScan
+  table.sort = function(rows, compare)
+    if forbidden[rows] then noScan() end
+    return oldSort(rows, compare)
+  end
+  table.insert = noScan
   ledger.Prune, ledger.RebuildIndexes, ledger.RebuildFilterIndexes = noScan, noScan, noScan
   local indexedRecipes, indexedCrafts = ledger.craftIdsByRecipe, ledger.craftById
   local ok, reason = pcall(function()
@@ -3778,7 +3793,7 @@ test("issue 30 schema-2 migration preserves facts and is idempotent without inve
     for key, value in pairs(source) do target[key] = copy(value) end
     return target
   end
-  schema2 = copy(ledger.database)
+  schema2 = unstamp(copy(ledger.database))
   schema2.schemaVersion = 2
   schema2.configurations = nil
   schema2.nextConfigurationKey = nil
@@ -4390,6 +4405,82 @@ test("invalid salvage capture is rejected without mutating persistent data", fun
     { observation = { context = { kind = "invalid" } } },
   }) do
     unchangedAfter(ledger.database, function() return ledger:SubmitSalvage(1229930, 1, capture) end)
+  end
+end)
+
+test("capture lineage survives reload while copies receive fresh recording sessions", function()
+  local function literal(value)
+    if type(value) == "string" then return string.format("%q", value) end
+    if type(value) ~= "table" then return tostring(value) end
+    local entries = {}
+    for key, child in pairs(value) do entries[#entries + 1] = "[" .. literal(key) .. "]=" .. literal(child) end
+    return "{" .. table.concat(entries, ",") .. "}"
+  end
+
+  local original, clock = newLedger()
+  local craft = assert(primaryResult(original, { itemID = 301 }))
+  local snapshot = original.database
+  local root, session, observation = assert(snapshot.captureLineage),
+    assert(snapshot.dimensions.sessions[1].captureSession), assert(craft.captureObservation)
+
+  local saved = assert(loadstring("return " .. literal(snapshot)))
+  local left = assert(Ledger.New(saved(), clock))
+  local right = assert(Ledger.New(saved(), clock))
+  for _, ledger in ipairs({ left, right }) do
+    assert(ledger.database.captureLineage == root)
+    assert(ledger.database.dimensions.sessions[1].captureSession == session)
+    assert(ledger.database.crafts[1].captureObservation == observation)
+    assert(ledger.currentSessionId == nil, "a loaded session must not be resumed")
+    assert(ledger:CreateSession({ startedAt = clock.current }))
+  end
+  assert(left.currentSessionId == right.currentSessionId)
+  assert(left.database.dimensions.sessions[2].captureSession ~= right.database.dimensions.sessions[2].captureSession)
+  local a = assert(primaryResult(left, { itemID = 302 }))
+  local b = assert(primaryResult(right, { itemID = 302 }))
+  assert(a.id == b.id and a.timestamp == b.timestamp)
+end)
+
+test("different captures separate even with coincident session nonce and local IDs", function()
+  local original, clock = newLedger()
+  local left = assert(Ledger.New(original.database, clock))
+  local right = assert(Ledger.New(original.database, clock))
+  math.randomseed(541)
+  assert(left:CreateSession({ startedAt = clock.current }))
+  math.randomseed(541)
+  assert(right:CreateSession({ startedAt = clock.current }))
+  assert(left.database.dimensions.sessions[2].captureSession == right.database.dimensions.sessions[2].captureSession)
+  local a = assert(primaryResult(left, { itemID = 302 }))
+  local b = assert(primaryResult(right, { itemID = 303 }))
+  assert(a.id == b.id and a.timestamp == b.timestamp)
+  assert(a.captureObservation ~= b.captureObservation)
+end)
+
+test("lineage metadata is additive and invalid partial lineage leaves saved data untouched", function()
+  local original, clock = newLedger()
+  assert(primaryResult(original, { itemID = 301 }))
+  local snapshot = unstamp(Ledger.CopyObservation(original.database))
+  local loaded = assert(Ledger.New(snapshot, clock))
+  assert(loaded.database.captureLineage == nil and loaded.database.crafts[1].captureObservation == nil)
+  assert(loaded:CreateSession({}))
+  assert(primaryResult(loaded, { itemID = 302 }).captureObservation)
+  assert(loaded.database.crafts[1].captureObservation == nil and loaded.database.dimensions.sessions[1].captureSession == nil)
+  assert(Ledger.New(loaded.database, clock))
+
+  for _, corrupt in ipairs({
+    function(data) data.captureLineage = nil end,
+    function(data) data.captureLineage = {} end,
+    function(data) data.dimensions.sessions[2].captureSession = nil end,
+    function(data) data.crafts[2].captureObservation = nil end,
+    function(data) data.crafts[2].captureObservation = "1-00000000000000" end,
+    function(data) data.crafts[2].companionCraftOrigin = "ambiguous" end,
+  }) do
+    local data = Ledger.CopyObservation(loaded.database)
+    corrupt(data)
+    unchangedAfter(data, function()
+      local ledger, reason = Ledger.New(data, clock)
+      assert(not ledger and reason:find("capture", 1, true), reason)
+      return ledger, reason
+    end)
   end
 end)
 

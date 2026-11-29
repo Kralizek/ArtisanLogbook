@@ -3773,6 +3773,9 @@ do
   local data = ledger.database
   -- Rewrite as a pre-#21 schema-1 database (no outcome or schema-2 measurements).
   data.schemaVersion, data.reagentSeries, data.reagentRequirementSeries, data.firstCraftRewards = 1, nil, nil, nil
+  data.captureLineage = nil
+  for _, session in ipairs(data.dimensions.sessions) do session.captureSession = nil end
+  for _, craft in ipairs(data.crafts) do craft.captureObservation = nil end
   data.configurations = nil
   data.nextConfigurationKey = nil
   data.outcomeVersion, data.resourcefulnessSets, data.returnedReagents = nil, nil, nil

@@ -130,6 +130,9 @@ public static class SavedVariablesReader
             CheckCollection(dimensions, collection, diagnostics, "ArtisanLogbookDB.dimensions");
         IReadOnlyList<LuaTable> craftRows = Rows(ledger.Get("crafts"));
         IReadOnlyList<LuaTable> sessionRows = Rows(dimensions.Get("sessions"));
+        string? captureLineage = ReadCaptureLineage(ledger, schemaVersion.Value, sessionRows, craftRows, diagnostics);
+        if (diagnostics.Any(d => d.Code == "invalid-capture-lineage"))
+            return new(schemaVersion, null, diagnostics, new(0, false));
         IReadOnlyList<LuaTable> characterRows = Rows(dimensions.Get("characters"));
         IReadOnlyList<LuaTable> realmRows = Rows(dimensions.Get("realms"));
         IReadOnlyList<LuaTable> recipeRows = Rows(dimensions.Get("recipes"));
@@ -525,8 +528,12 @@ public static class SavedVariablesReader
                     ? []
                     : null;
 
+            string? captureSession = session.Get("captureSession") as string;
+            string? captureObservation = row.Get("captureObservation") as string;
             string sourceId = row.Get("companionProvenanceSource") as string ??
-                SourceId(projectId.Value, identity.Key, sessionId.Value, session);
+                (captureObservation is not null
+                    ? $"wow-capture-v1:{captureLineage}"
+                    : LegacySourceId(projectId.Value, identity.Key, sessionId.Value, session));
             CraftOutputEvidence? outputEvidence = null;
             if (outputEvidenceCallbacks is not null)
             {
@@ -616,11 +623,6 @@ public static class SavedVariablesReader
                     new Dictionary<string, object?> { ["CraftConfigurationEvidence"] = configurationSnapshot }, null));
                 configurationEvidence = new(configurationSourceId, originalConfigurationKey, payload);
             }
-            if (crafts.Count == 0)
-                diagnostics.Add(new(SavedVariablesDiagnosticSeverity.Warning, "legacy-identity-lineage",
-                    "ArtisanLogbookDB", "This ledger has no durable source-lineage identifier. Local craft IDs provide replay stability only; independently diverged cloned ledgers may collide.")
-                { Scope = SavedVariablesDiagnosticScope.Ledger });
-
             DateTimeOffset recordedAt;
             double? timestamp = Number(row.Get("timestamp"));
             if (timestamp is null || !TryTimestamp(timestamp.Value, out recordedAt))
@@ -722,7 +724,9 @@ public static class SavedVariablesReader
             }
             CraftIdentity craftIdentity = companionOrigin is not null
                 ? new(companionOrigin, companionObservation!)
-                : new(sourceId, localCraftId.Value.ToString(CultureInfo.InvariantCulture));
+                : captureObservation is not null
+                    ? new($"{sourceId}:{captureSession}:{GameContextCodec.Encode(game)}:{identity.Key}", captureObservation)
+                    : new(sourceId, localCraftId.Value.ToString(CultureInfo.InvariantCulture));
             if (row.ContainsKey("companionProvenanceSource") &&
                 (row.Get("companionProvenanceSource") is not string companionSourceId ||
                  string.IsNullOrWhiteSpace(companionSourceId)))
@@ -762,6 +766,7 @@ public static class SavedVariablesReader
             string? sourceSessionId = Boolean(row.Get("companionSourceSessionSpecified")) is bool sessionSpecified
                 ? sessionSpecified ? row.Get("companionSourceSession") as string : null
                 : row.Get("companionSourceSession") as string ??
+                  captureSession ??
                   session.Get("key") as string ??
                   sessionId.Value.ToString(CultureInfo.InvariantCulture);
             CraftProvenance? provenance = Boolean(row.Get("companionProvenancePresent")) == false
@@ -1208,7 +1213,73 @@ public static class SavedVariablesReader
                 $"session:{Long(row.Get("sessionId"))}:group:{group}";
         }, StringComparer.Ordinal);
 
-    private static string SourceId(int projectId, string characterKey, long sessionId, LuaTable session)
+    private static string? ReadCaptureLineage(
+        LuaTable ledger, int schemaVersion, IReadOnlyList<LuaTable> sessions, IReadOnlyList<LuaTable> crafts,
+        ICollection<SavedVariablesDiagnostic> diagnostics)
+    {
+        const string ledgerPath = "ArtisanLogbookDB";
+        const string legacyPrefix = "legacy-ledger:";
+        string? lineage = ledger.Get("captureLineage") as string;
+        if (ledger.ContainsKey("captureLineage") && (schemaVersion < 5 || !IsCaptureNonce(lineage)))
+            Invalid(ledgerPath + ".captureLineage", "Expected a schema-5 capture lineage ID.");
+
+        HashSet<long> stampedSessions = [];
+        foreach (LuaTable session in sessions)
+        {
+            if (!session.ContainsKey("captureSession")) continue;
+            long? id = Long(session.Get("id"));
+            string? nonce = CaptureIdSuffix(session.Get("captureSession"), id);
+            if (lineage is null || !IsCaptureNonce(nonce) || id is null || !stampedSessions.Add(id.Value))
+                Invalid($"{ledgerPath}.dimensions.sessions[id={id}].captureSession",
+                    "Expected a unique capture session ID matching its local session ID and a ledger lineage ID.");
+        }
+
+        bool hasLegacy = false;
+        foreach (LuaTable craft in crafts)
+        {
+            long? id = Long(craft.Get("id"));
+            bool stampedSession = Long(craft.Get("sessionId")) is long sessionId && stampedSessions.Contains(sessionId);
+            bool stampedCraft = craft.ContainsKey("captureObservation");
+            if (!stampedSession && !stampedCraft)
+            {
+                string? origin = craft.Get("companionCraftOrigin") as string;
+                hasLegacy |= origin is null || origin.StartsWith(legacyPrefix, StringComparison.Ordinal);
+                continue;
+            }
+
+            string? stamp = CaptureIdSuffix(craft.Get("captureObservation"), id);
+            if (!stampedSession || stamp is not { Length: 14 } || !stamp.All(char.IsAsciiDigit) ||
+                craft.Keys.OfType<string>().Any(field =>
+                    field.StartsWith("companionCraft", StringComparison.Ordinal) ||
+                    field.StartsWith("companionSource", StringComparison.Ordinal) ||
+                    field.StartsWith("companionProvenance", StringComparison.Ordinal) ||
+                    field == "companionOutputGroup"))
+                Invalid($"{ledgerPath}.crafts[id={id}].captureObservation",
+                    "Expected a capture observation ID matching the local craft ID and a stamped session, without Companion identity overrides.");
+        }
+
+        if (hasLegacy)
+            diagnostics.Add(new(SavedVariablesDiagnosticSeverity.Warning, "legacy-identity-lineage", ledgerPath,
+                "Some observations have only legacy identity lineage. Local craft IDs provide replay stability only; independently diverged cloned ledgers may collide.")
+            { Scope = SavedVariablesDiagnosticScope.Ledger });
+        return lineage;
+
+        void Invalid(string location, string message) =>
+            diagnostics.Add(new(SavedVariablesDiagnosticSeverity.Error, "invalid-capture-lineage", location, message));
+    }
+
+    private static string? CaptureIdSuffix(object? value, long? id)
+    {
+        if (value is not string token || id is null or <= 0) return null;
+        string prefix = id.Value.ToString(CultureInfo.InvariantCulture) + "-";
+        return token.StartsWith(prefix, StringComparison.Ordinal) ? token[prefix.Length..] : null;
+    }
+
+    private static bool IsCaptureNonce(string? value) =>
+        value is { Length: 48 } && value.Take(32).All(char.IsAsciiDigit) &&
+        value.Skip(32).All(c => char.IsAsciiDigit(c) || c is >= 'a' and <= 'f');
+
+    private static string LegacySourceId(int projectId, string characterKey, long sessionId, LuaTable session)
     {
         string sessionKey = session.Get("key") as string ?? sessionId.ToString(CultureInfo.InvariantCulture);
         return $"legacy-ledger:{projectId}:{characterKey}:{sessionKey}";
