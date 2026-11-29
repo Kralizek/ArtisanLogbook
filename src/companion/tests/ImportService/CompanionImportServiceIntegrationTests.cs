@@ -446,6 +446,62 @@ public sealed class CompanionImportServiceIntegrationTests
 
     private CompanionImportService Importer() => new(_store);
 
+    [Test]
+    public async Task CaptureLineageReplaysAcrossSnapshotsAndKeepsDivergedCrafts()
+    {
+        string common = CaptureSnapshot();
+        string left = CaptureSnapshot("1111", "11111111111111", 100);
+        string right = CaptureSnapshot("2222", "22222222222222", 101);
+        // Same nonce as the left branch, but the original observations differ.
+        string coincident = CaptureSnapshot("1111", "33333333333333", 102);
+
+        foreach (string snapshot in new[] { common, left, right, coincident })
+        {
+            CompanionImportResult imported = await Importer().ImportSavedVariablesAsync(snapshot);
+            Assert.That(imported.Outcome, Is.EqualTo(CompanionImportOutcome.Successful),
+                string.Join(Environment.NewLine, imported.SourceDiagnostics));
+            Assert.That(imported.InsertedCrafts, Is.EqualTo(1));
+            Assert.That(imported.SourceDiagnostics.Select(d => d.Code), Does.Not.Contain("legacy-identity-lineage"));
+        }
+
+        CompanionImportResult replay = await Importer().ImportSavedVariablesAsync(left, "copied-on-another-machine");
+        Assert.That(replay.Outcome, Is.EqualTo(CompanionImportOutcome.Successful));
+        Assert.That(replay.InsertedCrafts, Is.Zero);
+        Assert.That(_store.ReadStatus().TotalCraftCount, Is.EqualTo(4));
+
+        // If a valid-looking identity is reused with conflicting known facts, Core rejects the snapshot.
+        CompanionImportResult collision = await Importer().ImportSavedVariablesAsync(
+            CaptureSnapshot("1111", "11111111111111", 100, quantity: 7));
+        Assert.That(collision.Outcome, Is.EqualTo(CompanionImportOutcome.Rejected));
+        Assert.That(collision.CraftConflicts, Is.Not.Empty);
+        Assert.That(_store.ReadStatus().TotalCraftCount, Is.EqualTo(4));
+    }
+
+    private static string CaptureSnapshot(string? sessionSuffix = null, string? stamp = null, int item = 99, int quantity = 1)
+    {
+        string session = sessionSuffix is null ? "" :
+            $$""", { id = 2, key = "session-2", projectId = 1, characterDimensionId = 1, captureSession = "2-00000018000000000000000000000000aaaaaaaabbbb{{sessionSuffix}}" }""";
+        string craft = stamp is null ? "" :
+            $$""", { id = 2, sessionId = 2, timestamp = 1800000000, recipeId = 77, captureObservation = "2-{{stamp}}", outputItemId = {{item}}, outputQuantity = {{quantity}} }""";
+        return $$"""
+            ArtisanLogbookDB = {
+              schemaVersion = 5, schemaIdentity = "ArtisanLogbookLedger",
+              captureLineage = "00000018000000000000000000000000aaaaaaaaaaaaaaaa",
+              crafts = {
+                { id = 1, sessionId = 1, timestamp = 1800000000, recipeId = 77,
+                  captureObservation = "1-00000000000001", outputItemId = 99, outputQuantity = 1 }{{craft}}
+              },
+              dimensions = {
+                sessions = {
+                  { id = 1, key = "session-1", projectId = 1, characterDimensionId = 1,
+                    captureSession = "1-00000018000000000000000000000000bbbbbbbbbbbbbbbb" }{{session}}
+                },
+                characters = { { id = 1, key = "project:1:region:3:realm:1309:guid:Player-A" } }
+              }
+            }
+            """;
+    }
+
     private static string Snapshot(
         int? outputQuantity,
         string? recipeName,

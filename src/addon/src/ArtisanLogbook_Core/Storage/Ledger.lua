@@ -177,6 +177,81 @@ local function encodeObservation(value, identityShape)
   return table.concat(parts)
 end
 
+local function decimalId(id)
+  return string.format("%.0f", id)
+end
+
+local function validCaptureNonce(value)
+  return type(value) == "string" and #value == 48 and
+    value:sub(1, 32):match("^%d+$") and value:sub(33):match("^[0-9a-f]+$")
+end
+
+local function captureClock(value, scale)
+  if not isFinite(value) or value < 0 or value > maxInteger / scale then return 0 end
+  return math.floor(value * scale)
+end
+
+local function captureElapsed()
+  local clock = GetTimePreciseSec or GetTime
+  return type(clock) == "function" and captureClock(clock(), 1000000) or 0
+end
+
+local function captureNonce(wall)
+  -- Do not assume a particular RNG implementation or use these tokens as secrets.
+  return string.format("%016.0f%016.0f%04x%04x%04x%04x", captureClock(wall, 1), captureElapsed(),
+    math.random(0, 65535), math.random(0, 65535), math.random(0, 65535), math.random(0, 65535))
+end
+
+local function captureObservationId(craft, reagents, castGUID)
+  local rows = {}
+  for index, row in ipairs(reagents) do rows[index] = encodeObservation(row) end
+  table.sort(rows)
+  local evidence = encodeObservation({ craft, rows, captureElapsed(), castGUID })
+  -- Best-effort discriminator if two writers sample the same session nonce. Keep the
+  -- arithmetic exact in Lua doubles; never recompute this stamp after facts are repaired.
+  local stamp = 0
+  for index = 1, #evidence do stamp = (stamp * 137 + evidence:byte(index)) % 35184372088832 end
+  return decimalId(craft.id) .. "-" .. string.format("%014.0f", stamp)
+end
+
+local function hasCompanionIdentity(craft)
+  for field in pairs(craft) do
+    if type(field) == "string" and (field:match("^companionCraft") or field:match("^companionSource") or
+        field:match("^companionProvenance") or field == "companionOutputGroup") then return true end
+  end
+  return false
+end
+
+local function validateCaptureLineage(data, version)
+  local lineage = data.captureLineage
+  if lineage ~= nil and (version < 5 or not validCaptureNonce(lineage)) then
+    return nil, "invalid capture lineage ID"
+  end
+  local stampedSessions = {}
+  for _, session in ipairs(data.dimensions.sessions) do
+    local token = session.captureSession
+    if token ~= nil then
+      local prefix = decimalId(session.id) .. "-"
+      if lineage == nil or type(token) ~= "string" or token:sub(1, #prefix) ~= prefix or
+          not validCaptureNonce(token:sub(#prefix + 1)) then return nil, "invalid capture session ID" end
+      stampedSessions[session.id] = true
+    end
+  end
+  for _, craft in ipairs(data.crafts) do
+    local token = craft.captureObservation
+    if stampedSessions[craft.sessionId] then
+      local prefix = decimalId(craft.id) .. "-"
+      if type(token) ~= "string" or token:sub(1, #prefix) ~= prefix or #token ~= #prefix + 14 or
+          not token:sub(#prefix + 1):match("^%d+$") or hasCompanionIdentity(craft) then
+        return nil, "invalid capture observation ID or conflicting Companion identity"
+      end
+    elseif token ~= nil then
+      return nil, "capture observation has no capture session"
+    end
+  end
+  return true
+end
+
 local statShape = { rating = "number", ratingPct = "number", bonusRatingPct = "number" }
 local configurationShape = { scope = "string", statsCoverage = "string", equipmentCoverage = "string",
   buffsCoverage = "string", finishingCoverage = "string", recipeLevel = "number", useConcentration = "boolean",
@@ -871,6 +946,8 @@ local function validateDatabase(data, version)
       if not ok then return nil, reason end
     end
   end
+  local lineageValid, lineageReason = validateCaptureLineage(data, version)
+  if not lineageValid then return nil, lineageReason end
   if not isArray(data.craftSeries) then return nil, "craftSeries must be a dense array" end
   local metrics = v2 and seriesMetrics or legacySeriesMetrics
   local seen = {}
@@ -1993,14 +2070,17 @@ local function createSession(self, metadata)
   local staged = dimensionStage(self)
   local nextId = self.database.nextDimensionId.session
   if not canAllocate(nextId) then return nil, "session ID capacity exhausted" end
-  local sessionKey = string.format("%.0f", nextId)
+  local sessionKey = decimalId(nextId)
   local identityStaged, realmId, characterId = stageSessionIdentity(self, staged, metadata, sessionKey)
   if not identityStaged then return nil, realmId end
   local reason
 
+  local startedAt = metadata.startedAt or self.wall()
+  local lineage = self.database.captureLineage or captureNonce(startedAt)
   local sessionId
   sessionId, reason = stageDimension(staged, "session", "session-" .. sessionKey, {
-    startedAt = metadata.startedAt or self.wall(),
+    startedAt = startedAt,
+    captureSession = sessionKey .. "-" .. captureNonce(startedAt),
     addonVersion = metadata.addonVersion,
     wowVersion = metadata.wowVersion,
     wowBuild = metadata.wowBuild,
@@ -2014,6 +2094,7 @@ local function createSession(self, metadata)
   })
   if not sessionId then return nil, reason end
   commitDimensions(self, staged)
+  self.database.captureLineage = lineage
   self.currentSessionId = sessionId
   self.pendingRecipeId = nil
   self.ambiguousRecipe = nil
@@ -3117,6 +3198,7 @@ function Ledger:RecordResult(result, expectedRequirements, correlation)
   stagedOutcomes, reason = stageOutcomes(self.returnSetIndex, self.reagentIndex, self.requirementIndex,
     craft, stagedSeries.characterDimensionId, items)
   if not stagedOutcomes then return nil, reason end
+  craft.captureObservation = captureObservationId(craft, reagentFacts, confirmedCast and correlation.castGUID or nil)
   commitDimensions(self, stagedDimensions)
   commitConfiguration(self, captured.configurationKey, stagedConfiguration)
   commitStagedSeries(data, self.seriesByKey, self.seriesDays, stagedSeries)

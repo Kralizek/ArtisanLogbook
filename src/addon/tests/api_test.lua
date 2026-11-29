@@ -729,6 +729,9 @@ test("direct master migration preserves API v1 and leaves historical configurati
   assert(ledger:SubmitCraft(101, 1, false, nil, {}, nil, true))
   assert(ledger:RecordResult({ operationID = 1, itemID = 100, quantity = 1 }))
   ledger.database.schemaVersion, ledger.database.nextConfigurationKey, ledger.database.configurations = 3, nil, nil
+  ledger.database.captureLineage = nil
+  ledger.database.dimensions.sessions[1].captureSession = nil
+  ledger.database.crafts[1].captureObservation = nil
   addon.ledger = assert(addon.Ledger.New(ledger.database, clock))
   assert(api.GetCraft(1).configuration == nil and api.GetCraft(1).configurationCoverage == "unavailable")
   local page = assert(api.GetRecipeConfigurations(101))

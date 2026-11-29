@@ -17,6 +17,97 @@ public class CompanionRestorationTests
         new("project:1:region:3:realm:1309:guid:Player-Sanitized-Companion-Restore");
     private static readonly DateTimeOffset Now = DateTimeOffset.FromUnixTimeSeconds(1_800_000_000);
 
+    private const string CaptureSnapshot = """
+        ArtisanLogbookDB = {
+          schemaVersion = 5, schemaIdentity = "ArtisanLogbookLedger",
+          captureLineage = "00000018000000000000000000000000aaaaaaaaaaaaaaaa",
+          crafts = { { id = 1, sessionId = 1, timestamp = 1800000000, recipeId = 77,
+            captureObservation = "1-00000000000001", outputItemId = 90, outputQuantity = 1 } },
+          dimensions = {
+            characters = { { id = 1, key = "project:1:region:3:realm:1309:guid:Player-A" } },
+            sessions = { { id = 1, key = "session-1", projectId = 1, characterDimensionId = 1,
+              captureSession = "1-00000018000000000000000000000000bbbbbbbbbbbbbbbb" } }
+          }
+        }
+        """;
+
+    [Test]
+    public void RegenerationRetainsCaptureIdentityAndOriginalProvenance()
+    {
+        SavedVariablesImportResult imported = SavedVariablesReader.Parse(CaptureSnapshot);
+        Assert.That(imported.IsSuccessful, Is.True, string.Join(Environment.NewLine, imported.Diagnostics));
+        CraftObservation craft = imported.History!.Crafts.Single();
+        Assert.That(craft.Provenance!.SourceId,
+            Is.EqualTo("wow-capture-v1:00000018000000000000000000000000aaaaaaaaaaaaaaaa"));
+        Assert.That(craft.Provenance.SourceSessionId,
+            Is.EqualTo("1-00000018000000000000000000000000bbbbbbbbbbbbbbbb"));
+        Assert.That(craft.Provenance.LocalCraftId, Is.EqualTo(1));
+
+        SavedVariablesWriteResult written = SavedVariablesWriter.Serialize(imported.History, CaptureSnapshot,
+            new(Now) { ExistingTargetPolicy = SavedVariablesTargetPolicy.Regenerate });
+        Assert.That(written.IsSuccessful, Is.True, string.Join(Environment.NewLine, written.Diagnostics));
+        Assert.That(SavedVariablesReader.Parse(written.Content!).Diagnostics.Select(d => d.Code),
+            Does.Not.Contain("legacy-identity-lineage"));
+        LoadRepairAndReimport(written, "assert(ledger.database.captureLineage ~= nil)", [craft]);
+    }
+
+    [Test]
+    public void CoincidentCaptureTokensAreIsolatedByCharacterAndGameContext()
+    {
+        SavedVariablesImportResult original = SavedVariablesReader.Parse(CaptureSnapshot);
+        SavedVariablesImportResult otherCharacter = SavedVariablesReader.Parse(CaptureSnapshot.Replace(
+            "Player-A", "Player-B", StringComparison.Ordinal));
+        SavedVariablesImportResult otherProject = SavedVariablesReader.Parse(CaptureSnapshot
+            .Replace("projectId = 1", "projectId = 18", StringComparison.Ordinal)
+            .Replace("project:1:", "project:18:", StringComparison.Ordinal));
+        foreach (SavedVariablesImportResult source in new[] { original, otherCharacter, otherProject })
+            Assert.That(source.IsSuccessful, Is.True, string.Join(Environment.NewLine, source.Diagnostics));
+
+        CraftHistoryMergeResult merge = CraftHistoryReconciler.Merge(original.History!, otherCharacter.History!);
+        Assert.That(merge.IsSuccessful, Is.True);
+        CraftHistoryMergeResult combined = CraftHistoryReconciler.Merge(merge.History!, otherProject.History!);
+        Assert.That(combined.IsSuccessful, Is.True);
+        Assert.That(combined.History!.Crafts, Has.Count.EqualTo(3));
+    }
+
+    [Test]
+    public void StartingCaptureInALegacyLedgerDoesNotChangeTheLegacyIdentityOrHideTheWarning()
+    {
+        string mixed = CaptureSnapshot.Replace("crafts = {", """
+            crafts = { { id = 2, sessionId = 2, timestamp = 1800000000, recipeId = 77 },
+            """, StringComparison.Ordinal).Replace("sessions = {", """
+            sessions = { { id = 2, key = "session-2", projectId = 1, characterDimensionId = 1 },
+            """, StringComparison.Ordinal);
+        string legacy = mixed.Replace(
+            """captureLineage = "00000018000000000000000000000000aaaaaaaaaaaaaaaa",""", "", StringComparison.Ordinal)
+            .Replace("""captureObservation = "1-00000000000001",""", "", StringComparison.Ordinal)
+            .Replace("captureSession = \"1-00000018000000000000000000000000bbbbbbbbbbbbbbbb\"",
+                "", StringComparison.Ordinal);
+        SavedVariablesImportResult original = SavedVariablesReader.Parse(legacy);
+        SavedVariablesImportResult parsed = SavedVariablesReader.Parse(mixed);
+        Assert.That(original.IsSuccessful, Is.True, string.Join(Environment.NewLine, original.Diagnostics));
+        Assert.That(parsed.IsSuccessful, Is.True, string.Join(Environment.NewLine, parsed.Diagnostics));
+        Assert.That(parsed.Diagnostics.Count(d => d.Code == "legacy-identity-lineage"), Is.EqualTo(1));
+        Assert.That(parsed.History!.Crafts.Single(c => c.Provenance!.LocalCraftId == 2),
+            Is.EqualTo(original.History!.Crafts.Single(c => c.Provenance!.LocalCraftId == 2)));
+    }
+
+    [TestCase("captureLineage = ", "ignoredLineage = ")]
+    [TestCase("captureSession = ", "ignoredSession = ")]
+    [TestCase("captureObservation = ", "ignoredObservation = ")]
+    [TestCase("1-00000000000001", "2-00000000000001")]
+    [TestCase("bbbbbbbbbbbbbbbb", "bbbbbbbbbbbbbbbZ")]
+    [TestCase("captureObservation = ", "companionCraftOrigin = \"override\", captureObservation = ")]
+    [TestCase("schemaVersion = 5", "schemaVersion = 4")]
+    public void MalformedCaptureLineageIsRejected(string oldValue, string newValue)
+    {
+        SavedVariablesImportResult result = SavedVariablesReader.Parse(CaptureSnapshot.Replace(
+            oldValue, newValue, StringComparison.Ordinal));
+        Assert.That(result.IsSuccessful, Is.False);
+        Assert.That(result.History, Is.Null);
+        Assert.That(result.Diagnostics.Select(d => d.Code), Does.Contain("invalid-capture-lineage"));
+    }
+
     [Test]
     public void ReaderRejectsCompanionInputMarkerOutsideSchemaFiveOrWithNativeEvidence()
     {

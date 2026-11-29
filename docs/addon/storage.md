@@ -70,9 +70,45 @@ initializes a sparse `configurations` map plus `nextConfigurationKey`. Normal pr
 collects only conditions without retained fact, request or durable aggregate
 references. Schema 4 to 5 preserves these configuration keys and only corrects
 proven retained salvage groups; unresolved historical aggregates stay unchanged.
-No reset or purge is required for supported schemas. Older Core builds refuse
-schema 5 with the usual unsupported-schema diagnostic. The companion reads 1-5
+No reset or purge is required for supported schemas. Core builds predating
+schema 5 refuse it with the usual unsupported-schema diagnostic. The companion reads 1-5
 and writes 5, including logical restored rows and explicit callback evidence.
+
+### Capture lineage and copied ledgers
+
+Schema 5 optionally records three opaque strings. `captureLineage` belongs to
+the ledger. `captureSession` belongs to a recording session and incorporates its
+local session ID and a fresh nonce. `captureObservation` is assigned to a craft
+at commit and incorporates its local craft ID and a stamp of the initial
+capture. Neither a request nor an additional callback for a retained attempt
+gets a new craft identity. Reload, pruning of unrelated rows, recipe repair and
+additional outputs do not change the identity of a retained observation.
+
+A file copy shares the ledger lineage and all existing observations. There is
+no reliable WoW API that detects which computer opened a copy. Instead, **every
+new recording session** gets a new nonce, including after reload and login.
+The recorder never resumes a session from disk. Two copies can thus write
+under independent session identities without relabeling their shared history.
+An unstamped ledger acquires lineage when its first new session starts; no
+historical session or craft is backfilled. Schema 1–4 migrations are unchanged.
+Stamped sessions require a ledger lineage and valid observation stamps on
+their crafts. Partial or malformed lineage is refused, not treated as legacy.
+
+Nonces sample the existing server wall clock, `GetTimePreciseSec` (or `GetTime`
+where available), and [`math.random`](https://warcraft.wiki.gg/wiki/API:math.random)
+without reseeding. The game has used a secure RNG behind this API, but the
+recorder does not depend on that implementation across clients or Lua harnesses.
+The elapsed clock is optional, local, and not a persistent machine identifier.
+The craft stamp folds in elapsed time and initial facts, including output and
+reagent evidence, so a reused session nonce and local ID alone do not equate
+different captures. It is not a fingerprint for matching across sessions and
+is never recomputed from corrected facts. Clocks can coincide, random draws
+can repeat, and the stamp can collide. Core
+rejects contradictory known facts for a reused full key. Independently issued
+crafts with the same full key and indistinguishable evidence cannot be reliably
+told apart from a replay (or compatible enrichment); the format provides no
+absolute uniqueness or authenticity guarantee. Persisting a newly issued ID
+still depends on WoW writing SavedVariables.
 
 Configuration keys are immutable surrogate identities, not unique hashes of their
 conditions. Numeric persistence can make previously distinct condition snapshots
