@@ -145,6 +145,14 @@ public sealed class HistoryStoreConcurrencyTests
             result => Assert.That(result, Is.EqualTo(new[] { Partial() })));
 
     [Test]
+    public Task ExportSnapshotKeepsCraftsAndDimensionsTogetherAcrossACommit() =>
+        AcrossCommit("Identities", store => store.ReadHistory(), result =>
+        {
+            Assert.That(result.Crafts, Is.EqualTo(new[] { Partial() }));
+            Assert.That(result.Dimensions.Characters.Select(x => x.Game), Is.EqualTo(new[] { Partial().Game }));
+        });
+
+    [Test]
     public Task DimensionsUseOneSnapshotForContextsAndRelatedRows() =>
         AcrossCommit("Contexts", store => store.ReadDimensions(), result =>
         {

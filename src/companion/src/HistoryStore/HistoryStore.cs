@@ -369,30 +369,35 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
         ReadSnapshot(ReadDimensions, cancellationToken);
 
     public IReadOnlyList<CraftObservation> ReadAll(CancellationToken cancellationToken = default)
+        => ReadSnapshot(ReadAllObservations, cancellationToken);
+
+    /// <summary>Reads all canonical observations, attached evidence and dimensions from one committed snapshot.</summary>
+    public CraftHistory ReadHistory(CancellationToken cancellationToken = default) =>
+        ReadSnapshot((transaction, token) =>
+            new CraftHistory(ReadAllObservations(transaction, token), ReadDimensions(transaction, token)), cancellationToken);
+
+    private IReadOnlyList<CraftObservation> ReadAllObservations(DbTransaction transaction, CancellationToken token)
     {
-        return ReadSnapshot<IReadOnlyList<CraftObservation>>((transaction, token) =>
-        {
-            List<CraftIdentity> identities = [];
-            token.ThrowIfCancellationRequested();
-            foreach ((string Origin, string Observation) row in transaction.Connection!.Query<(string, string)>("""
+        List<CraftIdentity> identities = [];
+        token.ThrowIfCancellationRequested();
+        foreach ((string Origin, string Observation) row in transaction.Connection!.Query<(string, string)>("""
                     SELECT CraftIdentity.IdentityOrigin, CraftIdentity.IdentityObservation
                     FROM CraftIdentity
                     JOIN Craft USING (CraftKey)
                     ORDER BY CraftIdentity.IdentityOrigin, CraftIdentity.IdentityObservation
                     """, transaction: transaction, buffered: false))
-            {
-                token.ThrowIfCancellationRequested();
-                identities.Add(new CraftIdentity(row.Origin, row.Observation));
-                token.ThrowIfCancellationRequested();
-            }
+        {
+            token.ThrowIfCancellationRequested();
+            identities.Add(new CraftIdentity(row.Origin, row.Observation));
+            token.ThrowIfCancellationRequested();
+        }
 
-            OnReadCheckpoint("Identities", transaction, token);
-            List<CraftObservation> observations = new(identities.Count);
-            foreach (CraftIdentity identity in identities)
-                observations.Add(Read(identity, transaction, token) ??
-                    throw new InvalidDataException($"Craft '{identity.Origin}/{identity.Observation}' disappeared during a read."));
-            return observations;
-        }, cancellationToken);
+        OnReadCheckpoint("Identities", transaction, token);
+        List<CraftObservation> observations = new(identities.Count);
+        foreach (CraftIdentity identity in identities)
+            observations.Add(Read(identity, transaction, token) ??
+                throw new InvalidDataException($"Craft '{identity.Origin}/{identity.Observation}' disappeared during a read."));
+        return observations;
     }
 
     /// <summary>Returns operational counts without loading craft payloads or migrating the database.</summary>
@@ -940,6 +945,9 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
             return new(CraftWriteStatus.Conflict, null, [], merge.Conflicts);
 
         CraftObservation reconciled = merge.Observations!.Single();
+        IReadOnlyList<HistoryValidationError> validation = HistoryValidator.Validate([reconciled]);
+        if (validation.Count > 0)
+            return new(CraftWriteStatus.Invalid, null, validation, []);
         if (EquivalentIncludingEvidence(existing, reconciled))
             return new(CraftWriteStatus.AlreadyPresent, existing, [], []);
 
@@ -1459,12 +1467,13 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
 
     private static bool EquivalentIncludingEvidence(CraftObservation first, CraftObservation second) =>
         first == second
-        && SequenceEqual(first.OutputEvidence, second.OutputEvidence)
-        && SequenceEqual(first.ConfigurationEvidence, second.ConfigurationEvidence)
-        && SequenceEqual(first.RecipeSchematicEvidence, second.RecipeSchematicEvidence);
+        && (first.Reagents is null || first.Reagents.OrderBy(r => r.ItemId).SequenceEqual(second.Reagents!.OrderBy(r => r.ItemId)))
+        && EvidenceSetEquals(first.OutputEvidence, second.OutputEvidence)
+        && EvidenceSetEquals(first.ConfigurationEvidence, second.ConfigurationEvidence)
+        && EvidenceSetEquals(first.RecipeSchematicEvidence, second.RecipeSchematicEvidence);
 
-    private static bool SequenceEqual<T>(IReadOnlyList<T>? first, IReadOnlyList<T>? second) =>
-        first is null ? second is null : second is not null && first.SequenceEqual(second);
+    private static bool EvidenceSetEquals<T>(IReadOnlyList<T>? first, IReadOnlyList<T>? second) =>
+        first is null ? second is null : second is not null && first.ToHashSet().SetEquals(second);
 
     private static string? Serialize<T>(T? value) =>
         value is null ? null : JsonSerializer.Serialize(value, JsonOptions);

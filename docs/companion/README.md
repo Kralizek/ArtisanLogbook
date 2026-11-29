@@ -11,6 +11,7 @@ long-running local application through `serve`.
 - [Canonical history GraphQL API](graphql.md) — schema, queries, identity, pagination and resource limits.
 - [Browser application foundation](web.md) — embedded SPA, Aspire, typed clients, fixture data and single-executable verification.
 - [CLI and configuration reference](cli.md) — initialization, database paths, importing, status, discovery and exit codes.
+- [History exchange format](history-exchange.md) — offline transfer, wire contract and compatibility limits.
 
 ## Technical reference
 

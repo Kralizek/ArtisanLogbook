@@ -450,6 +450,42 @@ codes are identical to normal mode.
 Diagnostic text, paths, and account labels may contain private source
 information; do not upload raw terminal logs or SavedVariables.
 
+## Portable history
+
+Use the `history` subcommands to move canonical crafting history between
+computers offline. `al` can be used if installed as an alias for `artisanlogbook`.
+
+```sh
+artisanlogbook history export crafts.alhistory
+artisanlogbook history import crafts.alhistory
+artisanlogbook history import crafts.alhistory --database another-history.duckdb
+```
+
+Stop `serve` (or any other Companion/DuckDB writer) on the selected database
+before running either command. Both commands use the [shared history
+database](#database-location) by default and accept `--database <PATH>`. Bundle
+paths are relative to the working directory unless absolute.
+
+Export reads the existing database without creating or changing it. It writes
+one committed snapshot across all game contexts. Use a `.alhistory` filename
+in an existing directory. An existing file is eligible for replacement only
+if it has the current history-bundle version signature; the new file is
+written and flushed before same-directory atomic replacement on filesystems
+that support it.
+
+Import reads the bundle and merges it into the selected history database,
+creating the database if needed. The summary distinguishes inserted, enriched,
+and already-present crafts. A rejected import commits no craft or dimension
+changes. Use the reported craft ID and field (or dimension key) to investigate
+conflicts. For uncertain legacy lineage, keep both sources and inspect them in
+separate databases rather than assuming matching IDs identify the same craft.
+
+`artisanlogbook import` still imports WoW SavedVariables; neither `history`
+command reads them as history or writes them. There is no cloud transport, and
+settings, pins, hidden items, saved investigations, and monitoring state are
+not transferred. See the [format specification](history-exchange.md) for v1
+limits, compatibility, and legacy identity caveats.
+
 ## Status
 
 Status reports existence, schema version, total canonical craft count, oldest
@@ -493,7 +529,7 @@ first if you may need it.
 
 | Code | Meaning |
 |---|---|
-| 0 | Successful init/import/status/erase/help/version, clean serve shutdown; also canceled init/erase and missing-database status/erase |
+| 0 | Successful init/import/history import/history export/status/erase/help/version, clean serve shutdown; also canceled init/erase and missing-database status/erase |
 | 1 | CLI parsing/settings-validation error, missing installation configuration, noninteractive init, or noninteractive erase without `--yes` |
 | 2 | Import rejected: malformed/unsupported source, validation, or conflict |
 | 3 | Failed operation: source read, permissions, database/lock/schema/configuration failure, no ledgers, or incomplete discovery |
