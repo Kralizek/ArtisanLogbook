@@ -97,6 +97,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Alias smoke test failed' }
           node tools/smoke-publish.mjs (Join-Path $install 'artisanlogbook.exe') ../addon/tests/fixtures/legacy/v1-outcome1.lua --skip-browser
           if ($LASTEXITCODE -ne 0) { throw 'Windows executable-only smoke failed' }
+      # Consumed by scripts/Deploy-Companion.ps1 -Branch/-PullRequest; uploaded only after the
+      # Windows build, tests and deployment smoke have passed.
+      - uses: actions/upload-artifact@v6
+        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch'
+        with:
+          name: ArtisanLogbook-companion-win-x64
+          path: ${{ runner.temp }}/ArtisanLogbookCompanion/artisanlogbook.exe
+          if-no-files-found: error
+          retention-days: 14
       - name: Verify independent publish guards
         if: runner.os == 'Linux'
         run: |

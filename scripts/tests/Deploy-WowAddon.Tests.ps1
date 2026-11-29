@@ -8,7 +8,7 @@ New-Item -ItemType Directory -Path $temp | Out-Null
 $ConfigDirectory = Join-Path $temp "config"
 $ConfigPath = Join-Path $ConfigDirectory "deploy.json"
 $script:passed = 0
-$state = @{ dispatches = 0; downloads = 0; copies = 0; sha = "abc123"; missing = $false; wrong = $false }
+$state = @{ dispatches = 0; downloads = 0; copies = 0; sha = "abc123"; missing = $false; wrong = $false; ref = $null; gitCalls = 0; crossRepo = $false; flavors = $null }
 function Assert($Condition, $Message) { if (-not $Condition) { throw $Message } }
 function Test($Name, [scriptblock]$Body) {
     & $Body
@@ -104,6 +104,7 @@ try {
     }
     function git {
         $global:LASTEXITCODE = 0
+        $state.gitCalls++
         if ($args[0] -eq "branch") { return "feature/multi-target-deployment" }
         if ($args[0] -eq "rev-parse") { return "abc123" }
         throw "Unexpected git: $args"
@@ -114,9 +115,20 @@ try {
         if ($args[0] -eq "api" -and $args[1] -match "/artifacts") {
             return '{"artifacts":[{"name":"ArtisanLogbook-addon","expired":false}]}'
         }
+        if ($args[0] -eq "api" -and $args[1] -match "/branches/feature%2Fremote$") { return $state.sha }
+        if ($args[0] -eq "api" -and $args[1] -match "/branches/") { $global:LASTEXITCODE = 1; return }
+        if ($args[0] -eq "api" -and $args[1] -match "/contents/\.flavors\.yml\?ref=$($state.sha)$") {
+            if ($state.flavors) { return $state.flavors }
+            return Get-Content "$PSScriptRoot/../../.flavors.yml"
+        }
+        if ($args[0] -eq "pr" -and $args[1] -eq "view") {
+            if ($args[2] -ne "42") { $global:LASTEXITCODE = 1; return }
+            return (@{ headRefName = "feature/pr"; headRefOid = $state.sha; isCrossRepository = $state.crossRepo; state = "OPEN" } | ConvertTo-Json)
+        }
         if ($args[0] -eq "run" -and $args[1] -eq "list") { return "[]" }
         if ($args[0] -eq "workflow" -and $args[1] -eq "run") {
             $state.dispatches++
+            $state.ref = $args[[array]::IndexOf($args, "--ref") + 1]
             return "https://github.com/Kralizek/ArtisanLogbook/actions/runs/99"
         }
         if ($args[0] -eq "run" -and $args[1] -eq "watch") { return }
@@ -167,6 +179,34 @@ try {
         Throws { & "$PSScriptRoot/../Deploy-WowAddon.ps1" -WowPath $sharedRoot } "does not target commit"
         Assert ($state.copies -eq 0) "Copied from wrong commit"
         $state.sha = "abc123"
+    }
+    Test "branch deploys the remote branch head without the local checkout" {
+        $state.dispatches = 0; $state.copies = 0; $state.gitCalls = 0
+        & "$PSScriptRoot/../Deploy-WowAddon.ps1" -Branch feature/remote -WowPath $sharedRoot
+        Assert ($state.dispatches -eq 1 -and $state.ref -eq "feature/remote" -and $state.copies -eq 6) "Branch deployment failed"
+        Assert ($state.gitCalls -eq 0) "Branch deployment consulted the local checkout"
+        Throws { & "$PSScriptRoot/../Deploy-WowAddon.ps1" -Branch missing -WowPath $sharedRoot } "Unable to find branch"
+    }
+    Test "pull request deploys its head branch" {
+        $state.dispatches = 0; $state.copies = 0; $state.gitCalls = 0
+        & "$PSScriptRoot/../Deploy-WowAddon.ps1" -PullRequest 42 -Addon Core -WowPath $sharedRoot
+        Assert ($state.dispatches -eq 1 -and $state.ref -eq "feature/pr" -and $state.copies -eq 2) "PR deployment failed"
+        Assert ($state.gitCalls -eq 0) "PR deployment consulted the local checkout"
+        Throws { & "$PSScriptRoot/../Deploy-WowAddon.ps1" -PullRequest 7 -WowPath $sharedRoot } "pull request #7"
+    }
+    Test "fork pull requests and ambiguous sources are rejected before dispatch" {
+        $state.dispatches = 0; $state.copies = 0; $state.crossRepo = $true
+        Throws { & "$PSScriptRoot/../Deploy-WowAddon.ps1" -PullRequest 42 -WowPath $sharedRoot } "fork"
+        $state.crossRepo = $false
+        Throws { & "$PSScriptRoot/../Deploy-WowAddon.ps1" -PullRequest 42 -Branch feature/remote -WowPath $sharedRoot } "not both"
+        Assert ($state.dispatches -eq 0 -and $state.copies -eq 0) "Rejected source deployed"
+    }
+    Test "remote deployments use the deployed commit's flavor definitions" {
+        $state.copies = 0
+        $state.flavors = @("flavors:", "  - id: retail", "    version: '12.1.5'")
+        & "$PSScriptRoot/../Deploy-WowAddon.ps1" -Branch feature/remote -WowPath $sharedRoot
+        Assert ($state.copies -eq 3) "Local flavor definitions were used for a remote commit"
+        $state.flavors = $null
     }
     Test "invalid configuration is never overwritten" {
         Set-Content $ConfigPath "{broken"

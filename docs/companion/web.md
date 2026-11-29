@@ -50,6 +50,17 @@ installation. Return to the container and run `aspire run` again. Do not run
 host and container builds simultaneously: generated frontend files and `dist`
 remain shared. No separate checkout or manual dependency repair is needed for
 sequential switching.
+
+To deploy another branch without checking it out, pass `-Branch <name>` or
+`-PullRequest <number>`. Instead of building locally, the script downloads the
+`ArtisanLogbook-companion-win-x64` build of that head commit from a manually
+dispatched **CI Companion** run. It reuses a completed run for the same commit
+or dispatches one on the branch and waits for it (about five minutes). The
+Windows job uploads the build only after its tests and deployment smoke pass,
+and the script checks that the run built the expected commit. Only the GitHub
+CLI is needed on the host, nothing touches the checkout, and Aspire may keep
+running. Fork pull requests and branches created before the upload step existed
+cannot be deployed this way; `-Configuration` applies only to local builds.
 Leave `web` waiting for `web-installer`; do not force Start during installation.
 Aspire's dashboard **Start** command overrides dependency waiting. A Running
 `web-installer` is still installing packages, not ready for Vite. Wait for its

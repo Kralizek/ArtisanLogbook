@@ -4,11 +4,101 @@ param(
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
     [string]$InstallDirectory = (Join-Path $env:LOCALAPPDATA 'Programs\ArtisanLogbook\Companion'),
-    [switch]$NoPathUpdate
+    [switch]$NoPathUpdate,
+    # Deploy the CI build of this remote branch's head instead of building the local checkout.
+    [string]$Branch,
+    # Deploy the CI build of this pull request's head instead of building the local checkout.
+    [int]$PullRequest
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$Repository = 'Kralizek/ArtisanLogbook'
+$Workflow = 'ci-companion.yml'
+$ArtifactName = 'ArtisanLogbook-companion-win-x64'
+
+function ConvertTo-RunTime {
+    param($Value)
+    if ($Value -is [DateTime]) { return [DateTimeOffset]$Value }
+    return [DateTimeOffset]::Parse([string]$Value, [Globalization.CultureInfo]::InvariantCulture,
+        [Globalization.DateTimeStyles]::AssumeUniversal)
+}
+
+function Resolve-RemoteSource {
+    if ($PullRequest) {
+        $json = & gh pr view $PullRequest --repo $Repository --json headRefName,headRefOid,isCrossRepository,state
+        if ($LASTEXITCODE -ne 0) { throw "Unable to find pull request #$PullRequest in $Repository." }
+        $pr = ($json -join "`n") | ConvertFrom-Json
+        if ($pr.isCrossRepository) {
+            # The Windows build is only uploaded by workflow_dispatch, which cannot target fork branches.
+            throw "Pull request #$PullRequest comes from a fork; only branches in $Repository can be deployed."
+        }
+        if ($pr.state -ne 'OPEN') { Write-Warning "Pull request #$PullRequest is $($pr.state.ToLowerInvariant())." }
+        return [pscustomobject]@{ Branch = $pr.headRefName; Sha = $pr.headRefOid; Label = "PR #$PullRequest ($($pr.headRefName))" }
+    }
+    $sha = (& gh api "repos/$Repository/branches/$([uri]::EscapeDataString($Branch))" --jq '.commit.sha' | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $sha) { throw "Unable to find branch '$Branch' in $Repository. Push it before deploying." }
+    return [pscustomobject]@{ Branch = $Branch; Sha = $sha; Label = $Branch }
+}
+
+function Get-DispatchedRuns {
+    param([string]$Sha)
+    $json = & gh run list --repo $Repository --workflow $Workflow --event workflow_dispatch --commit $Sha `
+        --limit 20 --json databaseId,headSha,createdAt,status,conclusion
+    if ($LASTEXITCODE -ne 0) { throw "Unable to list $Workflow runs for $Sha." }
+    return @(($json -join "`n") | ConvertFrom-Json | Where-Object { $_.headSha -eq $Sha } |
+        Sort-Object { ConvertTo-RunTime $_.createdAt } -Descending)
+}
+
+function Test-RunArtifact {
+    param($RunId)
+    $json = & gh api "repos/$Repository/actions/runs/$RunId/artifacts?per_page=100"
+    if ($LASTEXITCODE -ne 0) { throw "Unable to inspect artifacts for workflow run $RunId." }
+    $artifacts = @((($json -join "`n") | ConvertFrom-Json).artifacts)
+    return (@($artifacts | Where-Object { $_.name -eq $ArtifactName -and -not $_.expired }).Count -gt 0)
+}
+
+function Get-CompanionRun {
+    param([Parameter(Mandatory)]$Source)
+
+    # The artifact is uploaded only after the Windows job's build, tests and deployment smoke pass,
+    # so its presence (not the conclusion of the whole run) shows that a usable build exists.
+    foreach ($run in Get-DispatchedRuns -Sha $Source.Sha) {
+        if ($run.status -eq 'completed' -and (Test-RunArtifact $run.databaseId)) {
+            Write-Host "Reusing workflow run $($run.databaseId) for $($Source.Sha)."
+            return $run.databaseId
+        }
+    }
+
+    Write-Host "No reusable Companion build found. Dispatching $Workflow for $($Source.Branch) ($($Source.Sha))..."
+    $dispatchTime = [DateTimeOffset]::UtcNow
+    $output = & gh workflow run $Workflow --repo $Repository --ref $Source.Branch 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "gh workflow run failed with exit code $LASTEXITCODE." }
+    $output | ForEach-Object { Write-Host $_ }
+    $runId = $null
+    foreach ($line in $output) { if ([string]$line -match '/actions/runs/(?<id>\d+)') { $runId = $Matches.id; break } }
+    $deadline = [DateTimeOffset]::UtcNow.AddMinutes(2)
+    while (-not $runId) {
+        if ([DateTimeOffset]::UtcNow -gt $deadline) { throw "Timed out waiting for the dispatched $Workflow run." }
+        Start-Sleep -Seconds 2
+        $run = Get-DispatchedRuns -Sha $Source.Sha | Where-Object {
+            (ConvertTo-RunTime $_.createdAt) -ge $dispatchTime.AddSeconds(-5)
+        } | Select-Object -First 1
+        if ($run) { $runId = $run.databaseId }
+    }
+    Write-Host "Waiting for workflow run $runId..."
+    # Keep watch progress out of this function's return value.
+    & gh run watch $runId --repo $Repository | Out-Host
+    $runSha = (& gh run view $runId --repo $Repository --json headSha --jq '.headSha' | Out-String).Trim()
+    if ($runSha -ne $Source.Sha) {
+        throw "Workflow run $runId built $runSha instead of $($Source.Sha); did the branch move? Existing installation is unchanged."
+    }
+    if (-not (Test-RunArtifact $runId)) {
+        throw "Workflow run $runId finished without a Windows Companion build; see its failed jobs. Existing installation is unchanged."
+    }
+    return $runId
+}
+
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
     throw 'Companion local deployment currently supports Windows only.'
 }
@@ -18,22 +108,21 @@ if (-not [Environment]::Is64BitOperatingSystem) {
 if ([string]::IsNullOrWhiteSpace($InstallDirectory)) {
     throw 'InstallDirectory cannot be empty.'
 }
-
-$project = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\src\companion\src\Cli\Cli.csproj'))
-$companionRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\src\companion'))
-$nugetConfig = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\src\companion\NuGet.Config'))
-if (-not (Test-Path -LiteralPath $project -PathType Leaf)) {
-    throw "Companion project not found: $project"
+if ($Branch -and $PullRequest) {
+    throw 'Use either -Branch or -PullRequest, not both.'
 }
-if (-not (Test-Path -LiteralPath $nugetConfig -PathType Leaf)) {
-    throw "Companion NuGet configuration not found: $nugetConfig"
+$remoteSource = [bool]($Branch -or $PullRequest)
+if ($remoteSource -and $PSBoundParameters.ContainsKey('Configuration')) {
+    throw '-Configuration applies only to local builds; CI builds are Release.'
 }
-foreach ($tool in @('dotnet', 'node', 'npm.cmd')) {
+$requiredTools = if ($remoteSource) { @('gh') } else { @('dotnet', 'node', 'npm.cmd') }
+foreach ($tool in $requiredTools) {
     if (-not (Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue)) {
+        if ($tool -eq 'gh') { throw "Required host tool 'gh' not found. Install the GitHub CLI and run 'gh auth login'." }
         throw "Required host tool '$tool' not found. Install the .NET 10 SDK and Node.js 26.13.1 with npm 11, then open a new PowerShell terminal."
     }
 }
-$dotnet = (Get-Command dotnet -CommandType Application -ErrorAction Stop).Source
+$sourceLabel = 'local checkout'
 $destination = [IO.Path]::GetFullPath($InstallDirectory)
 $parent = Split-Path -Parent $destination
 if (-not $parent) { throw 'InstallDirectory must have a parent directory.' }
@@ -51,19 +140,46 @@ if ((Test-Path -LiteralPath $destination) -and
 [IO.Directory]::CreateDirectory($parent) | Out-Null
 
 try {
-    Write-Host "Publishing Companion ($Configuration, win-x64, self-contained)..."
-    $publishArguments = @(
-        'publish', $project, '--configuration', $Configuration,
-        '--runtime', 'win-x64', '--self-contained', 'true',
-        '-p:CompanionWebDevelopment=false',
-        '-p:PublishSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true',
-        '-p:PublishTrimmed=false', "-p:RestoreConfigFile=$nugetConfig", '--output', $stage
-    )
-    Push-Location $companionRoot
-    try { & $dotnet @publishArguments }
-    finally { Pop-Location }
-    if ($LASTEXITCODE -ne 0) {
-        throw "dotnet publish failed (exit $LASTEXITCODE). Existing installation is unchanged."
+    if ($remoteSource) {
+        $source = Resolve-RemoteSource
+        $sourceLabel = "$($source.Label) ($($source.Sha))"
+        $runId = Get-CompanionRun -Source $source
+        Write-Host "Downloading Companion build from workflow run $runId..."
+        [IO.Directory]::CreateDirectory($stage) | Out-Null
+        & gh run download $runId --repo $Repository --name $ArtifactName --dir $stage
+        if ($LASTEXITCODE -ne 0) {
+            throw "Unable to download the Companion build from run $runId. Existing installation is unchanged."
+        }
+        $unexpected = @(Get-ChildItem -LiteralPath $stage -Force | Where-Object { $_.Name -ne 'artisanlogbook.exe' })
+        if ($unexpected.Count) {
+            throw "Unexpected files in the Companion build: $(($unexpected | ForEach-Object Name) -join ', '). Existing installation is unchanged."
+        }
+    }
+    else {
+        $project = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\src\companion\src\Cli\Cli.csproj'))
+        $companionRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\src\companion'))
+        $nugetConfig = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\src\companion\NuGet.Config'))
+        if (-not (Test-Path -LiteralPath $project -PathType Leaf)) {
+            throw "Companion project not found: $project"
+        }
+        if (-not (Test-Path -LiteralPath $nugetConfig -PathType Leaf)) {
+            throw "Companion NuGet configuration not found: $nugetConfig"
+        }
+        $dotnet = (Get-Command dotnet -CommandType Application -ErrorAction Stop).Source
+        Write-Host "Publishing Companion ($Configuration, win-x64, self-contained)..."
+        $publishArguments = @(
+            'publish', $project, '--configuration', $Configuration,
+            '--runtime', 'win-x64', '--self-contained', 'true',
+            '-p:CompanionWebDevelopment=false',
+            '-p:PublishSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true',
+            '-p:PublishTrimmed=false', "-p:RestoreConfigFile=$nugetConfig", '--output', $stage
+        )
+        Push-Location $companionRoot
+        try { & $dotnet @publishArguments }
+        finally { Pop-Location }
+        if ($LASTEXITCODE -ne 0) {
+            throw "dotnet publish failed (exit $LASTEXITCODE). Existing installation is unchanged."
+        }
     }
     $stagedExe = Join-Path $stage 'artisanlogbook.exe'
     if (-not (Test-Path -LiteralPath $stagedExe -PathType Leaf)) {
@@ -140,7 +256,7 @@ if (-not $NoPathUpdate) {
         Write-Warning "Run '$destination\artisanlogbook.exe' directly."
     }
 }
-Write-Host "Companion installed: $destination"
+Write-Host "Companion installed from ${sourceLabel}: $destination"
 Write-Host 'Run: artisanlogbook init | al import | al status'
 Write-Host 'Open a new terminal to see PATH changes.'
 Write-Host 'Existing settings.json and history.duckdb were not touched.'
