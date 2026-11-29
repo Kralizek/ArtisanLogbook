@@ -91,7 +91,8 @@ try {
             $remote.ref = $a[[array]::IndexOf($a, '--ref') + 1]
             return 'https://github.com/Kralizek/ArtisanLogbook/actions/runs/99'
         }
-        if ($a[0] -eq 'run' -and $a[1] -eq 'watch') { return }
+        if ($a[0] -eq 'run' -and $a[1] -eq 'watch') { return 'Refreshing run status every 3 seconds.' }
+        if ($a[0] -eq 'run' -and $a[1] -eq 'download' -and $a[2] -ne '99' -and $a[2] -ne '7') { throw "Corrupted run id: $($a[2])" }
         if ($a[0] -eq 'run' -and $a[1] -eq 'view') { return $remote.runSha }
         if ($a[0] -eq 'run' -and $a[1] -eq 'download') {
             $remote.downloads++

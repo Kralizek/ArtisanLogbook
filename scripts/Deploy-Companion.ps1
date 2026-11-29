@@ -87,7 +87,8 @@ function Get-CompanionRun {
         if ($run) { $runId = $run.databaseId }
     }
     Write-Host "Waiting for workflow run $runId..."
-    & gh run watch $runId --repo $Repository
+    # Keep watch progress out of this function's return value.
+    & gh run watch $runId --repo $Repository | Out-Host
     $runSha = (& gh run view $runId --repo $Repository --json headSha --jq '.headSha' | Out-String).Trim()
     if ($runSha -ne $Source.Sha) {
         throw "Workflow run $runId built $runSha instead of $($Source.Sha); did the branch move? Existing installation is unchanged."
