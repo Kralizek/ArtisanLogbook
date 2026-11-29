@@ -4,7 +4,13 @@ param(
 
     [string[]]$Flavor,
 
-    [string]$WowPath
+    [string]$WowPath,
+
+    # Deploy the head of this remote branch instead of the local checkout.
+    [string]$Branch,
+
+    # Deploy the head of this pull request's branch instead of the local checkout.
+    [int]$PullRequest
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,10 +22,15 @@ $ConfigDirectory = Join-Path $env:LOCALAPPDATA "ArtisanLogbook"
 $ConfigPath = Join-Path $ConfigDirectory "deploy.json"
 
 function Get-FlavorConfigurations {
-    param([string]$Path = (Join-Path $PSScriptRoot "../.flavors.yml"))
+    param(
+        [string]$Path = (Join-Path $PSScriptRoot "../.flavors.yml"),
+        # Flavor definitions from the deployed commit; defaults to the local file.
+        [string]$Content = $script:flavorContent
+    )
     $id = $null
     $versions = [ordered]@{}
-    foreach ($line in Get-Content $Path) {
+    $lines = if ($Content) { @($Content -split "`r?`n") } else { Get-Content $Path }
+    foreach ($line in $lines) {
         if ($line -match '^\s*-\s+id:\s+([a-z][a-z0-9-]*)\s*(?:#.*)?$') {
             $id = $Matches[1]
             if ($versions.Contains($id)) { throw "Duplicate flavor '$id' in $Path." }
@@ -159,6 +170,49 @@ function Get-CurrentSha {
         throw "Unable to determine the current commit SHA."
     }
     return $sha
+}
+
+function Resolve-DeploymentSource {
+    param([string]$BranchName, [int]$PullRequestNumber)
+
+    if ($BranchName -and $PullRequestNumber) {
+        throw "Use either -Branch or -PullRequest, not both."
+    }
+    if ($PullRequestNumber) {
+        $json = & gh pr view $PullRequestNumber --repo $Repository --json headRefName,headRefOid,isCrossRepository,state
+        if ($LASTEXITCODE -ne 0) { throw "Unable to find pull request #$PullRequestNumber in $Repository." }
+        $pr = ($json -join "`n") | ConvertFrom-Json
+        if ($pr.isCrossRepository) {
+            # The addon artifact is only produced by workflow_dispatch, which cannot target fork branches.
+            throw "Pull request #$PullRequestNumber comes from a fork; only branches in $Repository can be deployed."
+        }
+        if ($pr.state -ne "OPEN") {
+            Write-Warning "Pull request #$PullRequestNumber is $($pr.state.ToLowerInvariant())."
+        }
+        return [pscustomobject]@{
+            Branch = $pr.headRefName
+            Sha = $pr.headRefOid
+            Label = "PR #$PullRequestNumber ($($pr.headRefName))"
+            Remote = $true
+        }
+    }
+    if ($BranchName) {
+        $sha = & gh api "repos/$Repository/branches/$([uri]::EscapeDataString($BranchName))" --jq '.commit.sha'
+        if ($LASTEXITCODE -ne 0 -or -not ($sha -join "").Trim()) {
+            throw "Unable to find branch '$BranchName' in $Repository. Push it before deploying."
+        }
+        return [pscustomobject]@{ Branch = $BranchName; Sha = ($sha -join "").Trim(); Label = $BranchName; Remote = $true }
+    }
+    $current = Get-CurrentBranch
+    return [pscustomobject]@{ Branch = $current; Sha = (Get-CurrentSha); Label = $current; Remote = $false }
+}
+
+function Get-RemoteFlavorContent {
+    param([Parameter(Mandatory)][string]$Sha)
+
+    $content = & gh api "repos/$Repository/contents/.flavors.yml?ref=$Sha" -H "Accept: application/vnd.github.raw"
+    if ($LASTEXITCODE -ne 0) { throw "Unable to read .flavors.yml at commit $Sha." }
+    return ($content -join "`n")
 }
 
 function ConvertTo-DateTimeOffset {
@@ -369,7 +423,14 @@ function Install-AddonArchive {
 if ($MyInvocation.InvocationName -eq ".") { return }
 
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw "GitHub CLI (gh) is required." }
-if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw "Git is required." }
+if (-not $Branch -and -not $PullRequest -and -not (Get-Command git -ErrorAction SilentlyContinue)) { throw "Git is required." }
+
+$deploySource = Resolve-DeploymentSource -BranchName $Branch -PullRequestNumber $PullRequest
+$targetBranch = $deploySource.Branch
+$sha = $deploySource.Sha
+# Validate archives against the flavor definitions of the deployed commit, not the local checkout.
+$script:flavorContent = if ($deploySource.Remote) { Get-RemoteFlavorContent -Sha $sha } else { $null }
+Write-Host "Deploying $($deploySource.Label) at $sha."
 
 $selectedFlavors = @(Get-FlavorConfigurations)
 $script:selectedAddons = @(Get-SelectedAddons)
@@ -388,8 +449,6 @@ foreach ($config in $selectedFlavors) {
 $script:Flavor = $requestedFlavorNames
 $script:Addon = $requestedAddonNames
 
-$branch = Get-CurrentBranch
-$sha = Get-CurrentSha
 $archivePrefix = if ($selectedAddonCount -ne 1) { "ArtisanLogbook-Bundle" } else {
     switch ($script:selectedAddons[0]) {
         "UI" { "ArtisanLogbook" }
@@ -420,16 +479,16 @@ try {
             Write-Host "Reusing existing workflow run $runId for commit $sha."
         }
         else {
-            Write-Host "No reusable package found. Dispatching $Workflow for $branch ($sha)..."
+            Write-Host "No reusable package found. Dispatching $Workflow for $targetBranch ($sha)..."
             $dispatchTime = [DateTimeOffset]::UtcNow
-            $dispatchOutput = & gh workflow run $Workflow --repo $Repository --ref $branch 2>&1
+            $dispatchOutput = & gh workflow run $Workflow --repo $Repository --ref $targetBranch 2>&1
             if ($LASTEXITCODE -ne 0) { throw "gh workflow run failed with exit code $LASTEXITCODE." }
             $dispatchOutput | ForEach-Object { Write-Host $_ }
             foreach ($line in $dispatchOutput) {
                 if ([string]$line -match '/actions/runs/(?<id>\d+)') { $runId = $Matches.id; break }
             }
             if (-not $runId) {
-                $runId = Wait-ForDispatchedRun -Branch $branch -Sha $sha -StartedAfter $dispatchTime
+                $runId = Wait-ForDispatchedRun -Branch $targetBranch -Sha $sha -StartedAfter $dispatchTime
             }
             Write-Host "Waiting for workflow run $runId..."
             Invoke-Gh run watch $runId --repo $Repository --exit-status
@@ -471,7 +530,7 @@ try {
         }
     }
     Write-Host ""
-    Write-Host "Deployed $($script:selectedAddons -join ', ') on $($selectedFlavors.Id -join ', ') from $branch ($sha)."
+    Write-Host "Deployed $($script:selectedAddons -join ', ') on $($selectedFlavors.Id -join ', ') from $($deploySource.Label) ($sha)."
     Write-Host "Switch to World of Warcraft and run /reload for each client."
 }
 finally {

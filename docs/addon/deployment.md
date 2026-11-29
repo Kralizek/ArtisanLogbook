@@ -47,6 +47,21 @@ archives from it. Multi-addon selections use the bundle archive but install
 only the requested addon directories. Multi-flavor deployments use a same-commit
 CI artifact; single-flavor deployments can also reuse a matching release asset.
 
+By default the script deploys the commit checked out locally (`HEAD` of the
+current branch, which must be pushed). To deploy another branch without
+checking it out, name the remote branch or its pull request; both resolve the
+head commit through GitHub and combine with `-Flavor`, `-Addon` and `-WowPath`:
+
+```powershell
+.\scripts\Deploy-WowAddon.ps1 -Branch feature/my-change           # Head of a pushed branch
+.\scripts\Deploy-WowAddon.ps1 -PullRequest 94 -Flavor Retail      # Head of PR #94's branch
+```
+
+Remote deployments validate archives against the `.flavors.yml` of the deployed
+commit rather than the local checkout. Pull requests from forks are rejected
+because the packaging workflow can only be dispatched on branches of this
+repository.
+
 The `-WowPath` option refers to the **WoW installation root**, not
 `Interface/AddOns`. Retail installs under `_retail_/Interface/AddOns`;
 Forever installs under `_forever_/Interface/AddOns`. Every selected client
