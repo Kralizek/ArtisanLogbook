@@ -245,6 +245,64 @@ public sealed class HistoryExchangeTests
         Assert.That(File.ReadAllBytes(savedVariables), Is.EqualTo(savedBytes));
     }
 
+    [TestCase("2222", "11111111111111", TestName = "CaptureForksWithDifferentSessionsSurviveExchange")]
+    [TestCase("1111", "22222222222222", TestName = "CaptureForksWithDifferentObservationStampsSurviveExchange")]
+    public async Task CaptureForksDeduplicateSharedHistoryButKeepDistinctCaptures(string sessionSuffix, string stamp)
+    {
+        string left = await ExportCaptureSnapshot("left", "1111", "11111111111111");
+        string right = await ExportCaptureSnapshot("right", sessionSuffix, stamp);
+        CraftObservation[] expected = Snapshot(Path.Combine(_directory, "left.duckdb")).Crafts
+            .Concat(Snapshot(Path.Combine(_directory, "right.duckdb")).Crafts)
+            .DistinctBy(c => c.Identity).ToArray();
+
+        (int exit, string output) = await Run("history", "import", left);
+        Assert.That(exit, Is.Zero, output);
+        Assert.That(output, Does.Contain("Inserted crafts: 2; already present: 0; enriched: 0"));
+        (exit, output) = await Run("history", "import", right);
+        Assert.That(exit, Is.Zero, output);
+        Assert.That(output, Does.Contain("Inserted crafts: 1; already present: 1; enriched: 0"));
+        (exit, output) = await Run("history", "import", right);
+        Assert.That(exit, Is.Zero, output);
+        Assert.That(output, Does.Contain("Inserted crafts: 0; already present: 2; enriched: 0"));
+
+        IReadOnlyList<CraftObservation> restored = Snapshot(_database).Crafts;
+        CraftObservation[] forks = restored.Where(c => c.Provenance?.LocalCraftId == 2).ToArray();
+        Assert.Multiple(() =>
+        {
+            Assert.That(restored, Is.EquivalentTo(expected));
+            Assert.That(forks, Has.Length.EqualTo(2));
+            Assert.That(forks.Select(c => c.Identity).Distinct().Count(), Is.EqualTo(2));
+            Assert.That(forks.Select(c => c.Provenance!.SourceId).Distinct().Single(),
+                Does.StartWith("wow-capture-v1:"));
+        });
+    }
+
+    [Test]
+    public async Task ReusedFullCaptureIdentityCanEnrichButCannotOverrideKnownFacts()
+    {
+        string partial = await ExportCaptureSnapshot("partial", "1111", "11111111111111", quantity: null);
+        string complete = await ExportCaptureSnapshot("complete", "1111", "11111111111111", quantity: 3);
+        string conflicting = await ExportCaptureSnapshot("conflicting", "1111", "11111111111111", quantity: 7);
+        (int exit, string output) = await Run("history", "import", partial);
+        Assert.That(exit, Is.Zero, output);
+        CraftObservation original = Snapshot(_database).Crafts.Single(c => c.Provenance?.LocalCraftId == 2);
+        Assert.That(original.Outputs, Is.Null);
+
+        (exit, output) = await Run("history", "import", complete);
+        Assert.That(exit, Is.Zero, output);
+        Assert.That(output, Does.Contain("Inserted crafts: 0; already present: 1; enriched: 1"));
+        CraftHistory enriched = Snapshot(_database);
+        CraftObservation restored = enriched.Crafts.Single(c => c.Identity == original.Identity);
+        Assert.That(restored.Outputs!.Single().Quantity, Is.EqualTo(3));
+        Assert.That(restored.Provenance, Is.EqualTo(original.Provenance));
+
+        (exit, output) = await Run("history", "import", conflicting);
+        Assert.That(exit, Is.EqualTo(ExitCodes.Rejected), output);
+        Assert.That(output, Does.Contain($"Craft {original.Identity.ShortId} Outputs:")
+            .And.Contain("No craft or dimension changes were committed"));
+        Assert.That(Encode(Snapshot(_database)), Is.EqualTo(Encode(enriched)));
+    }
+
     [Test]
     public async Task FailedExportDoesNotReplaceExistingFileOrLeaveTemporaryFile()
     {
@@ -276,6 +334,40 @@ public sealed class HistoryExchangeTests
         TestConsole console = new();
         int exit = await CompanionCommandApp.Create(console, _paths, installationHints: []).RunAsync(args);
         return (exit, console.Output);
+    }
+
+    private async Task<string> ExportCaptureSnapshot(string name, string sessionSuffix, string stamp, int? quantity = 1)
+    {
+        string ledger = Path.Combine(_directory, $"{name}.lua");
+        string database = Path.Combine(_directory, $"{name}.duckdb");
+        string bundle = Path.Combine(_directory, $"{name}.alhistory");
+        string measured = quantity is int value ? $", outputItemId = 99, outputQuantity = {value}" : "";
+        File.WriteAllText(ledger, $$"""
+            ArtisanLogbookDB = {
+              schemaVersion = 5, schemaIdentity = "ArtisanLogbookLedger",
+              captureLineage = "00000018000000000000000000000000aaaaaaaaaaaaaaaa",
+              crafts = {
+                { id = 1, sessionId = 1, timestamp = 1800000000, recipeId = 77,
+                  captureObservation = "1-00000000000001", outputItemId = 99, outputQuantity = 1 },
+                { id = 2, sessionId = 2, timestamp = 1800000000, recipeId = 77,
+                  captureObservation = "2-{{stamp}}"{{measured}} }
+              },
+              dimensions = {
+                sessions = {
+                  { id = 1, key = "session-1", projectId = 1, characterDimensionId = 1,
+                    captureSession = "1-00000018000000000000000000000000bbbbbbbbbbbbbbbb" },
+                  { id = 2, key = "session-2", projectId = 1, characterDimensionId = 1,
+                    captureSession = "2-00000018000000000000000000000000aaaaaaaabbbb{{sessionSuffix}}" }
+                },
+                characters = { { id = 1, key = "project:1:region:3:realm:1309:guid:Player-A" } }
+              }
+            }
+            """);
+        (int exit, string output) = await Run("import", ledger, "--database", database);
+        Assert.That(exit, Is.Zero, output);
+        (exit, output) = await Run("history", "export", bundle, "--database", database);
+        Assert.That(exit, Is.Zero, output);
+        return bundle;
     }
 
     private static CraftObservation Craft(string id, GameContext game) =>

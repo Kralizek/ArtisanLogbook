@@ -118,13 +118,21 @@ bundle does not duplicate crafts. Compatible unknown facts can be enriched;
 duplicate identities within a bundle and contradictory known facts across
 histories are rejected without committing any part of the batch.
 
+For [native capture lineage](../addon/storage.md#capture-lineage-and-copied-ledgers)
+introduced in [#95](https://github.com/Kralizek/ArtisanLogbook/pull/95), shared
+crafts retain their identities when a ledger is copied. Different capture
+sessions or observation stamps remain distinct even when local craft IDs and
+other recorded facts match. If the full canonical identity itself is reused
+with indistinguishable evidence, exchange cannot distinguish that from replay.
+
 **Legacy identity limitation:** independently recorded copies of a legacy
 SavedVariables ledger can reuse an origin and local observation ID. Detectable
 contradictions are reported; if the facts are identical or compatible, those
 copies may be indistinguishable from replay or enrichment. C15 faithfully
 preserves identities and cannot repair legacy collisions or recover missing
 crafts. Keep independent originals and use separate databases when lineage is
-uncertain. Durable capture lineage is tracked separately in [#51](https://github.com/Kralizek/ArtisanLogbook/issues/51).
+uncertain. Native capture identities do not retroactively resolve ambiguity
+in legacy data.
 
 Bundles exclude SavedVariables, addon rollups (including aggregate-only
 periods), Companion configuration, monitoring checkpoints, and SQLite
