@@ -5,46 +5,61 @@ history** between computers without a storage provider. See
 [CLI usage](cli.md#portable-history) for export and import. A bundle is not a
 DuckDB database, a SavedVariables file, or a full Companion backup.
 
-## Binary envelope
+## ZIP container
 
-A v1 `.alhistory` file is exactly the following header followed by one
-[Brotli](https://www.rfc-editor.org/rfc/rfc7932) stream. There is no padding,
-archive directory, filename, or trailing data.
+A v1 `.alhistory` file is one ZIP archive (ZIP64 where needed) with exactly
+these file entries. Directory entries are not needed:
 
-| Offset | Bytes | Value |
-|---:|---:|---|
-| 0 | 9 | ASCII `ALHISTORY` |
-| 9 | 1 | Format version, `0x01` |
-| 10 | 4 | Uncompressed payload byte count, unsigned little endian, at most 64 MiB |
-| 14 | 4 | Compressed stream byte count, unsigned little endian, at most 65 MiB |
-| 18 | 32 | Raw SHA-256 digest of the exact uncompressed payload bytes |
-| 50 | variable | Brotli stream, ending at EOF |
+```text
+dimensions/characters.ndjson
+dimensions/recipes.ndjson
+dimensions/professions.ndjson
+dimensions/items.ndjson
+dimensions/expansions.ndjson
+dimensions/reagent-slots.ndjson
+observations/crafts.ndjson
+observations/reagents.ndjson
+observations/outputs.ndjson
+observations/output-evidence.ndjson
+observations/configuration-evidence.ndjson
+observations/schematic-evidence.ndjson
+manifest.json
+```
 
-MiB is 1,048,576 bytes; both lengths have a minimum of **one byte**. The reader
-requires exact compressed consumption and decompressed length, and verifies the
-digest before parsing. SHA-256 detects damage; it does **not** authenticate the
-sender. Bundles are not encrypted and may include private character, session,
-and source evidence. Transfer only to recipients you trust.
+Entries use Deflate or Store; normal and ZIP64 data descriptors are supported.
+Extra fields other than required ZIP64 metadata, multi-disk ZIPs, encryption,
+comments, special files, unknown/duplicate names, and bytes outside the ZIP
+records are not part of this format. Archive paths are never extracted.
+
+The writer writes the manifest last. It is one JSON object (up to 16 KiB) with `format`
+(`"ArtisanLogbookHistory"`), `version` (`1`) and `datasets` (one entry per NDJSON
+file, not including the manifest). Each dataset object has `path`,
+`recordCount` (i64), `uncompressedLength` (i64, bytes), and `sha256` (64 lowercase
+hex digits). Counts and lengths may be zero. SHA-256 covers the exact
+uncompressed bytes, including every terminator. SHA-256 and ZIP CRC detect
+damage; they do **not** authenticate the sender. Archives are not encrypted
+and may contain private character, session, and source evidence.
 
 ## Payload
 
-The payload is RFC 8259 UTF-8 JSON, without a BOM. Every listed property is
-required, case-sensitive, and occurs exactly once. `?` means the value can be
-JSON `null`, not omitted; arrays cannot contain null elements. Readers reject
-unknown members, duplicate members, unsupported enum values and malformed data.
+JSON uses RFC 8259 UTF-8 without a BOM. Each NDJSON line contains one object and
+ends in LF, including the final line. An empty dataset has zero bytes. Every
+listed property is required, case-sensitive, and occurs exactly once. `?` means
+the value can be JSON `null`, not omitted; arrays cannot contain null elements.
+Readers reject unknown members, duplicate members, unsupported enum values and
+malformed data.
 
 ```text
-History   { crafts: Craft[], dimensions: Dimensions }
 Game      { project: i32, progressionTrack: string? }
 Identity  { origin: string, observation: string }
 
 Craft     { identity: Identity, game: Game, recordedAt: timestamp, recipeId: i32?, characterKey: string,
             professionId: i32?, professionExpansionKey: string?, concentrationSpent: i32?, ingenuityRefund: i32?,
             concentrationCurrencyId: i32?, hasIngenuityProc: bool?, hasResourcefulnessProc: bool?,
-            multicraftBonus: i32?, reagents: Reagent[]?, outputs: Output[]?, provenance: Provenance?,
+            multicraftBonus: i32?, reagentsObserved: bool, outputsObserved: bool, provenance: Provenance?,
             inputsComplete: bool?, resourcefulnessComplete: bool?, outputsComplete: bool?,
-            outputEvidence: OutputEvidence[]?, configurationEvidence: Configuration[]?,
-            recipeSchematicEvidence: Schematic[]? }
+            outputEvidenceObserved: bool, configurationEvidenceObserved: bool, schematicEvidenceObserved: bool }
+Association<T> { identity: Identity, value: T }
 Provenance { sourceId: string, localCraftId: i64?, gameOperationId: i64?,
              localRequestId: i64?, sourceSessionId: string?, resourcefulnessEvidence: string? }
 Reagent   { itemId: i32, allocatedQuantity: i64?, returnedQuantity: decimal?, role: Role? }
@@ -57,8 +72,6 @@ Measurements { multicraftBonus: i32?, concentrationSpent: i32?, concentrationCur
 Configuration { sourceId: string, localKey: i64?, payload: string }
 Schematic     { sourceId: string, payload: string }
 
-Dimensions { characters: Character[], recipes: Recipe[], professions: Profession[],
-             items: Item[], expansions: Expansion[], recipeReagentSlots: Slot[] }
 Character  { game: Game, key: string, name: string?, classFile: string? }
 Recipe     { game: Game, id: i32, name: string?, professionId: i32?, professionExpansionKey: string?, maxQuality: i32? }
 Profession { game: Game, id: i32, name: string?, parentId: i32? }
@@ -67,6 +80,12 @@ Expansion  { game: Game, key: string, name: string? }
 Slot       { game: Game, recipeId: i32, dataSlotType: SlotType?, dataSlotIndex: i32, slotIndex: i32?,
              reagentType: Role?, isRequired: bool?, requiredQuantity: i32?, candidateItemIds: i32[]? }
 ```
+
+The six dimension datasets contain `Character`, `Recipe`, `Profession`, `Item`,
+`Expansion` and `Slot` rows, respectively. `observations/crafts.ndjson`
+contains `Craft` rows. The other five observation datasets contain
+`Association<Reagent>`, `Association<Output>`, `Association<OutputEvidence>`,
+`Association<Configuration>` and `Association<Schematic>` rows, respectively.
 
 - `i32` and `i64` are signed JSON integer tokens of the stated bit width. Use
   an integer-aware JSON reader; `i64` is not limited to IEEE-754 safe integers.
@@ -84,39 +103,53 @@ Slot       { game: Game, recipeId: i32, dataSlotType: SlotType?, dataSlotIndex: 
 - Identities are exact opaque strings, including future source-assigned
   observation IDs. Local request, session, craft and operation IDs are source
   evidence, not portable identity keys. Canonical dimension keys are scoped
-  by `Game`; missing display metadata is permitted.
-- `null` represents unknown or unobserved evidence. An empty observed
-  collection (`[]`), a zero measurement, and an observed `false` are known
-  values. A `false` completeness flag reports known incomplete coverage;
-  `null` reports unknown completeness. Callback arrays retain callback order.
-  Configuration and schematic payloads are opaque strings, not executable
-  content, and never promoted to canonical measurements by C15.
+  by `Game`. Dimension metadata is optional; a standalone subset may refer
+  to a valid dimension identity without supplying its catalog row. Every
+  observation association must resolve to a craft **in the archive**.
+- A craft's `*Observed` flag is `false` for an unknown collection, which
+  must have no associated rows, and `true` for a known collection, which may
+  have zero rows. A zero measurement and an observed `false` are distinct
+  from unknown (`null`). A `false` completeness flag reports known
+  incomplete coverage, independently of collection presence. Callbacks within
+  one evidence record retain their original order. Configuration and schematic
+  payloads remain opaque, non-executable evidence.
 
-The Companion writer emits compact JSON in the member order above with
-invariant scalar formatting and standard System.Text.Json escaping. Crafts
-sort by `(origin, observation)`; dimensions sort by `(project, progressionTrack)`
-and then their grain (character/expansion key, numeric ID, or
-`recipeId, dataSlotType, dataSlotIndex` for slots). Reagents and callback returns
-sort by item ID, outputs by item ID then quality, and slot candidates by item
-ID. Attached evidence collections sort by the ordinal text of each encoded
-object. Strings use ordinal UTF-16 code unit order, with null before non-null.
-There is no export timestamp or database-generated key. Readers need not
-reproduce the writer's whitespace, escaping, object member order, order of
-unordered collections, or Brotli compressed bytes.
+Crafts sort strictly by `(origin, observation)`, and their associations are
+grouped in the same craft identity order. Dimensions sort strictly by
+`(project, progressionTrack)` and then by their grain (character/expansion key,
+numeric ID, or `recipeId, dataSlotType, dataSlotIndex` for slots). Strings use
+UTF-8 byte order, null sorts first, and slot types sort `reagent` before
+`modifiedReagent`. This required order allows detection of duplicate identities
+and dangling associations with bounded lookahead. Reagents and callback
+returns are written by item ID, outputs by item ID then quality, and slot
+candidates by item ID. No export timestamp or database key is included.
+Readers do not need to reproduce JSON member order, whitespace, order within
+unordered evidence groups, or the writer's compressed bytes.
 
 ## Compatibility, validation and scope
 
-Companion v1 reads exactly the v1 envelope and schema. An incompatible schema
-or envelope change requires a new version and an explicit reader; unknown
-versions are rejected, not partially interpreted. The v1 implementation
-materializes the snapshot in memory and does not provide incremental export,
-chunking, sync checkpoints, or network transport.
+The development-only v1 Brotli bundles are incompatible. Re-export from the
+original history database with the current Companion. Unknown versions are
+rejected, not partially interpreted.
 
-After decoding, C07 ingests through C03's existing transaction and C01/C02
-validation and reconciliation. The original bundle is not rewritten. Replaying a
-bundle does not duplicate crafts. Compatible unknown facts can be enriched;
-duplicate identities within a bundle and contradictory known facts across
-histories are rejected without committing any part of the batch.
+Export uses one read-only DuckDB snapshot for all datasets. Rows are written
+directly to compressed entries in a temporary archive beside the destination.
+After finalizing and flushing the ZIP, export atomically renames it into place.
+Import stages a private copy of the compressed archive in the system temporary
+directory, never extracts datasets, and verifies all content and associations
+before opening the destination. C07 then replays verified rows through one C03
+transaction using C01/C02 validation and reconciliation. A late conflict or
+cancellation before commit rolls back the entire import, including dimensions.
+Reimports are idempotent and can enrich unknown facts. The source is not rewritten.
+
+There is no aggregate archive byte or row limit. Each NDJSON record may contain
+up to 128 MiB of UTF-8 JSON, excluding its LF. Companion holds stream buffers
+and one craft and its associated rows when reconstructing observations; DuckDB
+has its own query, index, transaction and spill storage requirements. Allow
+space for the compressed temporary copy on import, and for database growth,
+DuckDB temporary files and transaction storage. ZIP64 and filesystem/platform
+limits still apply. The ordered row codec also accepts subsets for future
+synchronization; transport, change selection, and checkpoints are not included.
 
 For [native capture lineage](../addon/storage.md#capture-lineage-and-copied-ledgers)
 introduced in [#95](https://github.com/Kralizek/ArtisanLogbook/pull/95), shared

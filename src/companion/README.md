@@ -10,8 +10,8 @@ The Companion reads source files without modifying them. Importing a snapshot ag
 | --- | --- |
 | `artisanlogbook init` | Configure a WoW installation root interactively |
 | `artisanlogbook import [source-file] [--verbose]` | Import one explicit snapshot, or discover snapshots using configured roots |
-| `artisanlogbook history export <file>` | Write a portable `.alhistory` bundle from the existing history database |
-| `artisanlogbook history import <file>` | Merge a portable history bundle into the local history database |
+| `artisanlogbook history export <file>` | Stream the existing history database to a portable `.alhistory` ZIP archive |
+| `artisanlogbook history import <file>` | Verify a portable history archive and merge it in one transaction |
 | `artisanlogbook status` | Show database status and craft counts without modifying the database |
 | `artisanlogbook serve` | Run the local Companion host until Ctrl+C or termination |
 | `artisanlogbook erase [--yes]` | Permanently delete the history database (after confirmation) so SavedVariables can be reimported |
@@ -21,7 +21,8 @@ The Companion reads source files without modifying them. Importing a snapshot ag
 accept `--database <path>` to override the default database location.
 
 See [portable history](../../docs/companion/cli.md#portable-history) for
-offline transfer. History bundles do not include Companion settings or saved investigations.
+offline transfer. History archives do not include Companion settings or saved
+investigations. Development-only Brotli bundles are incompatible with ZIP v1.
 
 Normal imports show concise change summaries and relevant new diagnostics;
 unchanged successful reimports suppress known historical warnings. Use

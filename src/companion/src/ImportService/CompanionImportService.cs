@@ -24,6 +24,10 @@ public sealed class CompanionImportService
     public CraftHistoryBatchWriteResult ImportCanonicalHistory(CraftHistory history, CancellationToken cancellationToken = default) =>
         _historyStore.WriteBatch(history, cancellationToken);
 
+    public StagedHistoryWriteResult ImportStagedHistory(IEnumerable<CraftDimensions> dimensions,
+        IEnumerable<CraftObservation> crafts, CancellationToken cancellationToken = default) =>
+        _historyStore.WriteStagedHistory(dimensions, crafts, cancellationToken);
+
     /// <summary>Imports one in-memory SavedVariables snapshot without reading or retaining its source.</summary>
     public Task<CompanionImportResult> ImportSavedVariablesAsync(
         string content,

@@ -3,10 +3,12 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 using ArtisanLogbook.Cli;
 using ArtisanLogbook.History;
 using ArtisanLogbook.HistoryExchange;
+using ArtisanLogbook.ImportService;
 using ArtisanLogbook.Runtime;
 
 using NUnit.Framework;
@@ -69,7 +71,15 @@ public sealed class HistoryExchangeTests
             ConfigurationEvidence = [new("recorder:v1", 10, "opaque text \u00e9"), new("recorder:v2", 2, "{ }")],
             RecipeSchematicEvidence = [new("recorder:v1", "historical schematic")]
         };
-        CraftObservation partial = Craft("02-unknown", Future) with { Reagents = [], Outputs = null, InputsComplete = true };
+        CraftObservation partial = Craft("02-unknown", Future) with
+        {
+            Reagents = [],
+            Outputs = [],
+            InputsComplete = true,
+            OutputEvidence = [],
+            ConfigurationEvidence = [],
+            RecipeSchematicEvidence = []
+        };
         CraftDimensions dimensions = new([new(Retail, Character, "Test", "MAGE")],
             [new(Future, 7, "Other context"), new(Retail, 7, "Retail recipe", 3, "midnight", 5)],
             [new(Retail, 3, "Skill", 2)], [new(Retail, 42, "Unreferenced item", 2)],
@@ -101,8 +111,11 @@ public sealed class HistoryExchangeTests
             Assert.That(restoredDetailed.RecipeSchematicEvidence, Is.EqualTo(detailed.RecipeSchematicEvidence));
             Assert.That(restoredPartial.Game, Is.EqualTo(Future));
             Assert.That(restoredPartial.Reagents, Is.Empty);
-            Assert.That(restoredPartial.Outputs, Is.Null);
+            Assert.That(restoredPartial.Outputs, Is.Empty);
             Assert.That(restoredPartial.OutputsComplete, Is.Null);
+            Assert.That(restoredPartial.OutputEvidence, Is.Empty);
+            Assert.That(restoredPartial.ConfigurationEvidence, Is.Empty);
+            Assert.That(restoredPartial.RecipeSchematicEvidence, Is.Empty);
             Assert.That(restored.Dimensions.Items, Does.Contain(dimensions.Items.Single()));
             Assert.That(restored.Dimensions.Recipes, Is.EquivalentTo(dimensions.Recipes));
             Assert.That(restored.Dimensions.RecipeReagentSlots.Single(s => s.Game == Retail).CandidateItemIds, Is.EqualTo(new[] { 6, 9 }));
@@ -177,7 +190,7 @@ public sealed class HistoryExchangeTests
 
         (int exit, string output) = await Run("history", "import", _bundle);
         Assert.That(exit, Is.EqualTo(ExitCodes.Rejected), output);
-        Assert.That(output, Does.Contain(field).And.Contain("No craft or dimension changes were committed"));
+        Assert.That(Regex.Replace(output, @"\s+", " "), Does.Contain(field).And.Contain("No craft or dimension changes were committed"));
         if (scenario != "dimension disagreement")
             Assert.That(output, Does.Contain(existing.Identity.ShortId));
         Assert.That(Encode(Snapshot(_database)), Is.EqualTo(before));
@@ -185,17 +198,30 @@ public sealed class HistoryExchangeTests
 
     [TestCase("truncated", "truncated")]
     [TestCase("corrupt", "SHA-256")]
-    [TestCase("bad compression", "Brotli")]
-    [TestCase("extra compressed bytes", "Brotli")]
-    [TestCase("oversize", "lengths")]
-    [TestCase("trailing bytes", "Unexpected bytes")]
-    [TestCase("foreign", "not an Artisan Logbook history bundle")]
-    [TestCase("future version", "Unsupported history bundle version")]
-    [TestCase("unknown member", "Invalid v1 history payload")]
-    [TestCase("duplicate member", "Invalid v1 history payload")]
-    [TestCase("missing nullable member", "Invalid v1 history payload")]
-    [TestCase("null nested row", "cannot be null")]
+    [TestCase("bad compression", "compression method")]
+    [TestCase("truncated Deflate", "Truncated Deflate")]
+    [TestCase("extra compressed byte", "Trailing compressed bytes")]
+    [TestCase("hidden output", "manifest length or ZIP CRC")]
+    [TestCase("bad count", "Record count")]
+    [TestCase("bad length", "lengths")]
+    [TestCase("trailing bytes", "trailing data")]
+    [TestCase("foreign", "not an Artisan Logbook history archive")]
+    [TestCase("old Brotli", "not an Artisan Logbook history archive")]
+    [TestCase("future version", "Unsupported history archive version")]
+    [TestCase("unknown entry", "Unexpected or duplicate ZIP entry")]
+    [TestCase("duplicate entry", "duplicate ZIP entry")]
+    [TestCase("traversal entry", "Unexpected or duplicate ZIP entry")]
+    [TestCase("symlink entry", "special file")]
+    [TestCase("unknown member", "Invalid v1 history JSON")]
+    [TestCase("duplicate member", "Invalid v1 history JSON")]
+    [TestCase("missing nullable member", "Invalid v1 history JSON")]
+    [TestCase("null nested row", "Invalid v1 history JSON")]
     [TestCase("inexact decimal", "inexact returned")]
+    [TestCase("bad late dataset hash", "schematic-evidence.ndjson")]
+    [TestCase("unknown parent", "Unknown craft reference")]
+    [TestCase("unobserved children", "unobserved collection")]
+    [TestCase("invalid canonical quantity", "nonnegative")]
+    [TestCase("missing final LF", "missing final LF")]
     public async Task RejectsInvalidBundlesBeforeOpeningTheDestination(string scenario, string diagnostic)
     {
         byte[] valid = Encode(new([Craft("candidate", Retail) with { Reagents = [new(9, null, ExactReturn)] }],
@@ -203,20 +229,19 @@ public sealed class HistoryExchangeTests
         byte[] invalid = scenario switch
         {
             "truncated" => valid[..^1],
-            "corrupt" => ReplaceByte(valid, 18, (byte)(valid[18] ^ 1)),
-            "bad compression" => ReplaceByte(valid, 50, 0xff),
-            "extra compressed bytes" => ChangeLength([.. valid, 0], 14, valid.Length - 49),
-            "oversize" => ChangeLength(valid, 10, int.MaxValue),
+            "bad compression" => ReplaceByte(valid, DirectoryOffset(valid) + 10, 0xff),
+            "truncated Deflate" => ResizeManifestCompressedData(valid, -1),
+            "extra compressed byte" => ResizeManifestCompressedData(valid, 1),
             "trailing bytes" => [.. valid, 0],
             "foreign" => Encoding.UTF8.GetBytes("ArtisanLogbookDB = {}\n"),
-            "future version" => ReplaceByte(valid, 9, 2),
-            _ => ChangeJson(valid, scenario)
+            "old Brotli" => [.. "ALHISTORY\u0001"u8, .. new byte[40]],
+            _ => RewriteArchive(valid, scenario)
         };
         File.WriteAllBytes(_bundle, invalid);
 
         (int exit, string output) = await Run("history", "import", _bundle);
         Assert.That(exit, Is.EqualTo(ExitCodes.Rejected), output);
-        Assert.That(output, Does.Contain(diagnostic));
+        Assert.That(Regex.Replace(output, @"\s+", " "), Does.Contain(diagnostic));
         Assert.That(File.Exists(_database), Is.False);
         Assert.That(File.ReadAllBytes(_bundle), Is.EqualTo(invalid));
     }
@@ -356,6 +381,197 @@ public sealed class HistoryExchangeTests
         Assert.That(Directory.EnumerateFiles(_directory, "*.tmp"), Is.Empty);
     }
 
+    [Test]
+    public void StreamedExportUsesOneSnapshotEvenIfAnotherWriteCommitsBetweenDatasets()
+    {
+        using Store store = new(_database);
+        CraftObservation original = Craft("initial", Retail) with { Outputs = [new(5, null, null)] };
+        CraftObservation later = Craft("later", Future);
+        Assert.That(store.WriteBatch(new([original], CraftDimensions.Empty)).IsSuccessful, Is.True);
+        using MemoryStream archive = new();
+        long count = store.ReadHistorySnapshot((rows, token) => HistoryBundle.Write(archive, rows with
+        {
+            Characters = BeforeConcurrentCommit(rows.Characters)
+        }, token));
+
+        archive.Position = 0;
+        using VerifiedHistoryBundle verified = VerifiedHistoryBundle.Stage(archive);
+        Assert.Multiple(() =>
+        {
+            Assert.That(count, Is.EqualTo(1));
+            Assert.That(verified.ReadCrafts().Single().Outputs!.Single().Quantity, Is.Null);
+            Assert.That(verified.ReadDimensions().SelectMany(d => d.Characters).Select(c => c.Game), Is.EqualTo(new[] { Retail }));
+            Assert.That(store.ReadStatus().TotalCraftCount, Is.EqualTo(2));
+            Assert.That(store.Read(original.Identity)!.Outputs!.Single().Quantity, Is.EqualTo(3));
+        });
+
+        IEnumerable<CharacterDimension> BeforeConcurrentCommit(IEnumerable<CharacterDimension> rows)
+        {
+            foreach (CharacterDimension row in rows) yield return row;
+            Assert.That(Task.Run(() => store.WriteBatch(new([original with { Outputs = [new(5, null, 3)] }, later],
+                CraftDimensions.Empty))).GetAwaiter().GetResult().IsSuccessful, Is.True);
+        }
+    }
+
+    [Test]
+    public void LargeDatabaseRoundTripDoesNotRetainTheDatasetInManagedMemory()
+    {
+        const int count = 320;
+        const int rowSize = 320 * 1024;
+        string payload = new('x', rowSize);
+        string target = Path.Combine(_directory, "target.duckdb");
+        long baseline = GC.GetTotalMemory(forceFullCollection: true), largest = baseline;
+
+        using (Store source = new(_database))
+        {
+            Assert.That(source.WriteStagedHistory([], Enumerable.Range(0, count).Select(i =>
+                Craft($"large-{i:D6}", Retail) with { ConfigurationEvidence = [new("source", i + 1, payload)] })).InsertedCrafts,
+                Is.EqualTo(count));
+            using FileStream output = File.Create(_bundle);
+            Assert.That(source.ReadHistorySnapshot((rows, token) => HistoryBundle.Write(output, rows with
+            {
+                ConfigurationEvidence = Sample(rows.ConfigurationEvidence)
+            }, token)), Is.EqualTo(count));
+        }
+
+        using FileStream input = File.OpenRead(_bundle);
+        using (ZipArchive archive = new(input, ZipArchiveMode.Read, leaveOpen: true))
+            Assert.That(archive.GetEntry("observations/configuration-evidence.ndjson")!.Length, Is.GreaterThan(100L * 1024 * 1024));
+        input.Position = 0;
+        using VerifiedHistoryBundle verified = VerifiedHistoryBundle.Stage(input);
+        using Store destination = new(target);
+        Assert.That(new CompanionImportService(destination).ImportStagedHistory(verified.ReadDimensions(), Sample(verified.ReadCrafts()))
+            .InsertedCrafts, Is.EqualTo(count));
+        Assert.That(destination.ReadStatus().TotalCraftCount, Is.EqualTo(count));
+        Assert.That(destination.Read(Craft("large-000319", Retail).Identity)!.ConfigurationEvidence!.Single().Payload,
+            Is.EqualTo(payload));
+        TestContext.WriteLine($"Managed live heap growth across streaming samples: {largest - baseline:N0} bytes.");
+        Assert.That(largest - baseline, Is.LessThan(48L * 1024 * 1024));
+
+        IEnumerable<T> Sample<T>(IEnumerable<T> rows)
+        {
+            int seen = 0;
+            foreach (T row in rows)
+            {
+                if (++seen % 64 == 0) largest = Math.Max(largest, GC.GetTotalMemory(forceFullCollection: true));
+                yield return row;
+            }
+        }
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void LateConflictOrCancellationRollsBackCraftAndDimensionChanges(bool cancel)
+    {
+        using Store store = new(_database);
+        CraftObservation existing = Craft("z-last", Retail);
+        Assert.That(store.WriteBatch(new([existing], CraftDimensions.Empty)).IsSuccessful, Is.True);
+        CraftObservation[] crafts = Enumerable.Range(0, 600).Select(i => Craft($"a-{i:D6}", Future))
+            .Append(existing with { RecipeId = 8 }).ToArray();
+        CraftDimensions dimensions = CraftDimensions.Empty with { Items = [new(Retail, 111, "new dimension")] };
+        using MemoryStream archive = new(Encode(new(crafts, dimensions)));
+        using VerifiedHistoryBundle verified = VerifiedHistoryBundle.Stage(archive);
+        using CancellationTokenSource cancellation = new();
+        CompanionImportService importer = new(store);
+        if (cancel)
+            Assert.Throws<OperationCanceledException>(() => importer.ImportStagedHistory(
+                verified.ReadDimensions(), InterruptBeforeLast(), cancellation.Token));
+        else
+            Assert.That(importer.ImportStagedHistory(verified.ReadDimensions(), verified.ReadCrafts()).CraftConflicts.Single().Field,
+                Is.EqualTo("RecipeId"));
+        Assert.Multiple(() =>
+        {
+            Assert.That(store.ReadStatus().TotalCraftCount, Is.EqualTo(1));
+            Assert.That(store.Read(existing.Identity), Is.EqualTo(existing));
+            Assert.That(store.ReadDimensions().Items, Is.Empty);
+        });
+
+        IEnumerable<CraftObservation> InterruptBeforeLast()
+        {
+            foreach (CraftObservation craft in verified.ReadCrafts())
+            {
+                if (craft.Identity == existing.Identity) cancellation.Cancel();
+                yield return craft;
+            }
+        }
+    }
+
+    [Test]
+    public void CancellationDuringStreamingExportLeavesThePreviousArchive()
+    {
+        byte[] previous = Encode(CraftHistory.Empty);
+        File.WriteAllBytes(_bundle, previous);
+        using Store store = new(_database);
+        Assert.That(store.Write(Craft("pending", Retail)).IsSuccessful, Is.True);
+        using CancellationTokenSource cancellation = new();
+        Assert.Throws<OperationCanceledException>(() => HistoryBundleFile.WriteAtomically(_bundle, output =>
+            store.ReadHistorySnapshot((rows, token) => HistoryBundle.Write(output, rows with
+            {
+                CraftHeaders = CancelAfterFirst(rows.CraftHeaders)
+            }, token), cancellation.Token), cancellation.Token));
+        Assert.That(File.ReadAllBytes(_bundle), Is.EqualTo(previous));
+        Assert.That(Directory.EnumerateFiles(_directory, "*.tmp"), Is.Empty);
+
+        IEnumerable<CraftObservation> CancelAfterFirst(IEnumerable<CraftObservation> rows)
+        {
+            foreach (CraftObservation craft in rows) yield return craft;
+            cancellation.Cancel();
+        }
+    }
+
+    [Test]
+    public void ReadsZip64DirectoryAndMemberDescriptor()
+    {
+        byte[] classic = Encode(new([Craft("zip64", Retail)], CraftDimensions.Empty));
+        int directory = DirectoryOffset(classic);
+        int end = classic.Length - 22;
+        int central = ManifestCentralHeader(classic);
+        int local = BinaryPrimitives.ReadInt32LittleEndian(classic.AsSpan(central + 42));
+        uint crc = BinaryPrimitives.ReadUInt32LittleEndian(classic.AsSpan(central + 16));
+        uint compressed = BinaryPrimitives.ReadUInt32LittleEndian(classic.AsSpan(central + 20));
+        uint uncompressed = BinaryPrimitives.ReadUInt32LittleEndian(classic.AsSpan(central + 24));
+        classic[local + 4] = classic[central + 6] = 45;
+        classic[local + 6] |= 8;
+        classic[central + 8] |= 8;
+        classic.AsSpan(local + 14, 12).Clear();
+        classic.AsSpan(central + 20, 8).Fill(byte.MaxValue);
+        BinaryPrimitives.WriteUInt16LittleEndian(classic.AsSpan(central + 30), 20);
+        BinaryPrimitives.WriteUInt32LittleEndian(classic.AsSpan(end + 16), uint.MaxValue);
+        BinaryPrimitives.WriteUInt32LittleEndian(classic.AsSpan(end + 12), uint.MaxValue);
+        using MemoryStream stream = new();
+        using (BinaryWriter writer = new(stream, Encoding.UTF8, leaveOpen: true))
+        {
+            writer.Write(classic.AsSpan(0, directory));
+            writer.Write(crc);
+            writer.Write((long)compressed);
+            writer.Write((long)uncompressed);
+            long zip64Directory = stream.Position;
+            writer.Write(classic.AsSpan(directory, end - directory));
+            writer.Write((ushort)1);
+            writer.Write((ushort)16);
+            writer.Write((long)uncompressed);
+            writer.Write((long)compressed);
+            long zip64End = stream.Position;
+            writer.Write(0x06064b50u);
+            writer.Write(44L);
+            writer.Write((ushort)45);
+            writer.Write((ushort)45);
+            writer.Write(0L);
+            writer.Write(13L);
+            writer.Write(13L);
+            writer.Write(zip64End - zip64Directory);
+            writer.Write(zip64Directory);
+            writer.Write(0x07064b50u);
+            writer.Write(0u);
+            writer.Write(zip64End);
+            writer.Write(1u);
+            writer.Write(classic.AsSpan(end));
+        }
+        stream.Position = 0;
+        using VerifiedHistoryBundle verified = VerifiedHistoryBundle.Stage(stream);
+        Assert.That(verified.ReadCrafts().Single().Identity.Observation, Is.EqualTo("zip64"));
+    }
+
     private async Task<(int Exit, string Output)> Run(params string[] args)
     {
         TestConsole console = new();
@@ -425,47 +641,134 @@ public sealed class HistoryExchangeTests
         return bytes;
     }
 
-    private static byte[] ChangeLength(byte[] bytes, int position, int value)
+    private static int DirectoryOffset(byte[] bundle) =>
+        BinaryPrimitives.ReadInt32LittleEndian(bundle.AsSpan(bundle.Length - 6));
+
+    private static int ManifestCentralHeader(byte[] bundle) =>
+        bundle.Length - 22 - "manifest.json".Length - 46;
+
+    private static void AdjustManifestZipSize(byte[] bundle, int adjustment, bool compressed)
     {
-        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(position), value);
-        return bytes;
+        int central = ManifestCentralHeader(bundle);
+        int local = BinaryPrimitives.ReadInt32LittleEndian(bundle.AsSpan(central + 42));
+        Span<byte> directorySize = bundle.AsSpan(central + (compressed ? 20 : 24));
+        Span<byte> headerSize = bundle.AsSpan(local + (compressed ? 18 : 22));
+        int size = BinaryPrimitives.ReadInt32LittleEndian(directorySize) + adjustment;
+        BinaryPrimitives.WriteInt32LittleEndian(directorySize, size);
+        BinaryPrimitives.WriteInt32LittleEndian(headerSize, size);
     }
 
-    private static byte[] ChangeJson(byte[] bundle, string scenario)
+    private static byte[] ResizeManifestCompressedData(byte[] bundle, int adjustment)
     {
-        using MemoryStream input = new(bundle, 50, bundle.Length - 50);
-        using BrotliStream decompress = new(input, CompressionMode.Decompress);
-        JsonNode json = JsonNode.Parse(decompress)!;
-        JsonObject craft = json["crafts"]![0]!.AsObject();
+        int directory = DirectoryOffset(bundle);
+        byte[] changed = adjustment == 1 ? [.. bundle.AsSpan(0, directory), 0, .. bundle.AsSpan(directory)] :
+            [.. bundle.AsSpan(0, directory - 1), .. bundle.AsSpan(directory)];
+        BinaryPrimitives.WriteInt32LittleEndian(changed.AsSpan(changed.Length - 6), directory + adjustment);
+        AdjustManifestZipSize(changed, adjustment, compressed: true);
+        return changed;
+    }
+
+    private static byte[] RewriteArchive(byte[] bundle, string scenario)
+    {
+        const string manifestPath = "manifest.json", craftsPath = "observations/crafts.ndjson",
+            reagentsPath = "observations/reagents.ndjson";
+        using MemoryStream input = new(bundle);
+        using ZipArchive source = new(input, ZipArchiveMode.Read);
+        Dictionary<string, string> files = source.Entries.ToDictionary(e => e.FullName, e =>
+        {
+            using StreamReader reader = new(e.Open());
+            return reader.ReadToEnd();
+        });
+        JsonNode manifest = JsonNode.Parse(files[manifestPath])!;
+        JsonNode craft = JsonNode.Parse(files[craftsPath])!;
+        JsonNode reagent = JsonNode.Parse(files[reagentsPath])!;
+        JsonNode Dataset(string name) => manifest["datasets"]!.AsArray().Single(d => (string?)d!["path"] == name)!;
+
+        void Change(string name, string text)
+        {
+            files[name] = text;
+            byte[] bytes = Encoding.UTF8.GetBytes(text);
+            JsonNode dataset = Dataset(name);
+            dataset["uncompressedLength"] = bytes.Length;
+            dataset["sha256"] = Convert.ToHexStringLower(SHA256.HashData(bytes));
+        }
+
         switch (scenario)
         {
+            case "corrupt":
+                Dataset(craftsPath)["sha256"] = new string('0', 64);
+                break;
+            case "bad late dataset hash":
+                Dataset("observations/schematic-evidence.ndjson")["sha256"] = new string('0', 64);
+                break;
+            case "bad count":
+                Dataset(craftsPath)["recordCount"] = 2;
+                break;
+            case "bad length":
+                Dataset(craftsPath)["uncompressedLength"] = 1;
+                break;
+            case "future version":
+                manifest["version"] = 2;
+                break;
             case "unknown member":
-                craft.Add("futureField", 1);
+                craft["futureField"] = 1;
+                Change(craftsPath, craft.ToJsonString() + "\n");
+                break;
+            case "duplicate member":
+                Change(craftsPath, craft.ToJsonString().Insert(1, "\"recipeId\":7,") + "\n");
                 break;
             case "missing nullable member":
-                craft.Remove("outputsComplete");
+                craft.AsObject().Remove("outputsComplete");
+                Change(craftsPath, craft.ToJsonString() + "\n");
                 break;
             case "null nested row":
-                craft["reagents"]![0] = null;
+                reagent["value"] = null;
+                Change(reagentsPath, reagent.ToJsonString() + "\n");
                 break;
             case "inexact decimal":
-                craft["reagents"]![0]!["returnedQuantity"] = "0.12345678901234567890123456781";
+                reagent["value"]!["returnedQuantity"] = "0.12345678901234567890123456781";
+                Change(reagentsPath, reagent.ToJsonString() + "\n");
+                break;
+            case "unknown parent":
+                reagent["identity"]!["observation"] = "rewritten";
+                Change(reagentsPath, reagent.ToJsonString() + "\n");
+                break;
+            case "unobserved children":
+                craft["reagentsObserved"] = false;
+                Change(craftsPath, craft.ToJsonString() + "\n");
+                break;
+            case "invalid canonical quantity":
+                reagent["value"]!["returnedQuantity"] = "-1";
+                Change(reagentsPath, reagent.ToJsonString() + "\n");
+                break;
+            case "missing final LF":
+                Change(craftsPath, craft.ToJsonString());
                 break;
         }
 
-        string text = json.ToJsonString();
-        if (scenario == "duplicate member")
-            text = text.Insert(1, "\"crafts\":[],");
-        byte[] payload = Encoding.UTF8.GetBytes(text);
+        files[manifestPath] = manifest.ToJsonString() + (scenario == "hidden output" ? " " : "");
         using MemoryStream output = new();
-        output.Write(new byte[50]);
-        using (BrotliStream compress = new(output, CompressionMode.Compress, leaveOpen: true))
-            compress.Write(payload);
-        byte[] rebuilt = output.ToArray();
-        "ALHISTORY\u0001"u8.CopyTo(rebuilt);
-        ChangeLength(rebuilt, 10, payload.Length);
-        ChangeLength(rebuilt, 14, rebuilt.Length - 50);
-        SHA256.HashData(payload, rebuilt.AsSpan(18, 32));
-        return rebuilt;
+        using (ZipArchive target = new(output, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            foreach ((string path, string text) in files)
+            {
+                string name = path != craftsPath ? path : scenario switch
+                {
+                    "unknown entry" => "observations/unknown.ndjson",
+                    "traversal entry" => "observations/../crafts.ndjson",
+                    "duplicate entry" => reagentsPath,
+                    _ => path
+                };
+                ZipArchiveEntry entry = target.CreateEntry(name);
+                if (path == craftsPath && scenario == "symlink entry")
+                    entry.ExternalAttributes = unchecked((int)0xa0000000);
+                using StreamWriter writer = new(entry.Open(), new UTF8Encoding(false));
+                writer.Write(text);
+            }
+        }
+        byte[] changed = output.ToArray();
+        if (scenario == "hidden output")
+            AdjustManifestZipSize(changed, -1, compressed: false);
+        return changed;
     }
 }

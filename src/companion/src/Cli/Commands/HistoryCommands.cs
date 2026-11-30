@@ -16,11 +16,11 @@ namespace ArtisanLogbook.Cli.Commands;
 public class HistoryFileSettings : DatabaseSettings
 {
     [CommandArgument(0, "<FILE>")]
-    [Description("Path to a portable .alhistory bundle (relative to the working directory).")]
+    [Description("Path to a portable .alhistory archive (relative to the working directory).")]
     public string File { get; init; } = null!;
 
     public override ValidationResult Validate() =>
-        string.IsNullOrWhiteSpace(File) ? ValidationResult.Error("Specify a history bundle file.") : base.Validate();
+        string.IsNullOrWhiteSpace(File) ? ValidationResult.Error("Specify a history archive file.") : base.Validate();
 }
 
 public sealed class HistoryExportSettings : HistoryFileSettings
@@ -40,11 +40,13 @@ public sealed class HistoryExportCommand(ApplicationPaths paths, IAnsiConsole co
         if (string.Equals(destination, database, StringComparison.OrdinalIgnoreCase))
             throw new IOException("The export destination must not be the history database.");
 
-        CraftHistory history;
-        using (Store store = new(database, readOnly: true))
-            history = store.ReadHistory();
-        HistoryBundleFile.WriteAtomically(destination, stream => HistoryBundle.Write(stream, history));
-        console.WriteLine($"Exported {history.Crafts.Count} canonical crafts to {destination}.");
+        using HistoryTransferCancellation cancellation = new();
+        using Store store = new(database, readOnly: true);
+        long count = 0;
+        HistoryBundleFile.WriteAtomically(destination, stream =>
+            count = store.ReadHistorySnapshot((rows, token) => HistoryBundle.Write(stream, rows, token), cancellation.Token),
+            cancellation.Token);
+        console.WriteLine($"Exported {count} canonical crafts to {destination}.");
         return ExitCodes.Success;
     }
 }
@@ -64,19 +66,23 @@ public sealed class HistoryImportCommand(ApplicationPaths paths, IAnsiConsole co
                 (pathComparer.Equals(name, "ArtisanLogbook_Core.lua") || pathComparer.Equals(name, "ArtisanLogbook_Core.lua.bak")))
             throw new IOException("Select a dedicated history database, not the bundle, SavedVariables, or application settings/state.");
 
-        CraftHistory history;
+        using HistoryTransferCancellation cancellation = new();
+        VerifiedHistoryBundle verified;
         try
         {
             using FileStream input = File.OpenRead(source);
-            history = HistoryBundle.Read(input);
+            verified = VerifiedHistoryBundle.Stage(input, cancellation.Token);
         }
         catch (InvalidDataException exception)
         {
             return Reject(exception.Message);
         }
 
+        using VerifiedHistoryBundle staged = verified;
+        cancellation.Token.ThrowIfCancellationRequested();
         using Store store = new(database);
-        CraftHistoryBatchWriteResult result = new CompanionImportService(store).ImportCanonicalHistory(history);
+        StagedHistoryWriteResult result = new CompanionImportService(store).ImportStagedHistory(
+            staged.ReadDimensions(cancellation.Token), staged.ReadCrafts(cancellation.Token), cancellation.Token);
         if (!result.IsSuccessful)
         {
             foreach (HistoryValidationError error in result.ValidationErrors)
@@ -106,4 +112,35 @@ public sealed class HistoryImportCommand(ApplicationPaths paths, IAnsiConsole co
     }
 
     private static string CraftLabel(CraftIdentity? identity) => identity is null ? "History" : $"Craft {identity.ShortId}";
+}
+
+internal sealed class HistoryTransferCancellation : IDisposable
+{
+    private readonly CancellationTokenSource _source = new();
+    private readonly Lock _gate = new();
+    private bool _disposed;
+
+    public HistoryTransferCancellation() => Console.CancelKeyPress += Cancel;
+
+    public CancellationToken Token => _source.Token;
+
+    private void Cancel(object? sender, ConsoleCancelEventArgs args)
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            args.Cancel = true;
+            _source.Cancel();
+        }
+    }
+
+    public void Dispose()
+    {
+        Console.CancelKeyPress -= Cancel;
+        lock (_gate)
+        {
+            _disposed = true;
+            _source.Dispose();
+        }
+    }
 }

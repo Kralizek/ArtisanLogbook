@@ -246,23 +246,14 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
 
             using DbTransaction transaction = _writerConnection.BeginTransaction();
             CraftDimensions existingDimensions = ReadDimensions(transaction);
-            CraftHistoryMergeResult dimensionMerge = CraftHistoryReconciler.Merge(
-                new CraftHistory([], existingDimensions),
-                new CraftHistory([], history.Dimensions));
+            var (dimensionMerge, insertedDimensions, enrichedDimensions) =
+                MergeDimensions(existingDimensions, history.Dimensions, transaction);
             if (!dimensionMerge.IsSuccessful)
             {
                 transaction.Rollback();
                 return new(0, 0, 0, 0, 0, dimensionMerge.ValidationErrors ?? [],
                     dimensionMerge.CraftConflicts, dimensionMerge.DimensionConflicts);
             }
-
-            CraftDimensions reconciledDimensions = dimensionMerge.History!.Dimensions;
-            bool dimensionsChanged = !SerializeDimensions(existingDimensions)
-                .Equals(SerializeDimensions(reconciledDimensions), StringComparison.Ordinal);
-            (int insertedDimensions, int enrichedDimensions) = CountDimensionChanges(
-                existingDimensions, reconciledDimensions);
-            if (dimensionsChanged)
-                StoreDimensions(reconciledDimensions, transaction);
 
             int insertedCrafts = 0;
             int alreadyPresentCrafts = 0;
@@ -374,12 +365,11 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
     /// <summary>Reads all canonical observations, attached evidence and dimensions from one committed snapshot.</summary>
     public CraftHistory ReadHistory(CancellationToken cancellationToken = default) =>
         ReadSnapshot((transaction, token) =>
-            new CraftHistory(ReadHistoryObservations(transaction, token), ReadDimensions(transaction, token)), cancellationToken);
+            new CraftHistory(ReadHistoryObservations(transaction, token).ToArray(), ReadDimensions(transaction, token)), cancellationToken);
 
-    private IReadOnlyList<CraftObservation> ReadHistoryObservations(DbTransaction transaction, CancellationToken token)
+    private IEnumerable<CraftObservation> ReadHistoryObservations(DbTransaction transaction, CancellationToken token)
     {
         const int batchSize = 256;
-        List<CraftObservation> observations = [];
         long after = 0;
         while (true)
         {
@@ -393,17 +383,17 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
                 token.ThrowIfCancellationRequested();
                 rows.Add(row);
             }
-            if (rows.Count == 0) return observations;
+            if (rows.Count == 0) yield break;
             OnReadCheckpoint("HistoryBatchHeaders", transaction, token);
             long[] keys = rows.Select(row => row.CraftKey).ToArray();
             var (reagents, outputs) = ReadCraftChildren(keys, transaction, token);
             foreach (CraftRow row in rows)
             {
                 token.ThrowIfCancellationRequested();
-                observations.Add(MaterializeObservation(row, new(row.IdentityOrigin, row.IdentityObservation),
-                    reagents.GetValueOrDefault(row.CraftKey) ?? [], outputs.GetValueOrDefault(row.CraftKey) ?? []));
+                yield return MaterializeObservation(row, new(row.IdentityOrigin, row.IdentityObservation),
+                    reagents.GetValueOrDefault(row.CraftKey) ?? [], outputs.GetValueOrDefault(row.CraftKey) ?? []);
             }
-            if (rows.Count < batchSize) return observations;
+            if (rows.Count < batchSize) yield break;
             after = rows[^1].CraftKey;
         }
     }
@@ -890,7 +880,14 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
             """
         ];
 
-    private const string CraftReadSql = """
+    private const string CraftReadSql = CraftHeaderSql + """
+                Craft.OutputEvidenceJson,
+                Craft.ConfigurationEvidenceJson,
+                Craft.EvidenceFormatVersion,
+                Craft.RecipeSchematicEvidenceJson
+            """ + "\n" + CraftReadFrom;
+
+    private const string CraftHeaderSql = """
             SELECT
                 Craft.CraftKey,
                 CraftIdentity.IdentityOrigin,
@@ -914,10 +911,9 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
                 Craft.ReagentsObserved,
                 Craft.OutputsObserved,
                 Craft.ProvenanceJson,
-                Craft.OutputEvidenceJson,
-                Craft.ConfigurationEvidenceJson,
-                Craft.EvidenceFormatVersion,
-                Craft.RecipeSchematicEvidenceJson
+            """ + "\n";
+
+    private const string CraftReadFrom = """
             FROM Craft
             JOIN CraftIdentity USING (CraftKey)
             JOIN GameContext USING (ContextKey)
@@ -1027,6 +1023,20 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
         Count(existing.RecipeReagentSlots, reconciled.RecipeReagentSlots,
             x => (x.Game, x.RecipeId, x.DataSlotType, x.DataSlotIndex));
         return (inserted, enriched);
+    }
+
+    private (CraftHistoryMergeResult Merge, int Inserted, int Enriched) MergeDimensions(
+        CraftDimensions existing, CraftDimensions incoming, DbTransaction transaction, bool ensureReferences = true)
+    {
+        CraftHistoryMergeResult merge = CraftHistoryReconciler.Merge(new([], existing), new([], incoming));
+        if (!merge.IsSuccessful)
+            return (merge, 0, 0);
+
+        CraftDimensions reconciled = merge.History!.Dimensions;
+        var (inserted, enriched) = CountDimensionChanges(existing, reconciled);
+        if (inserted != 0 || enriched != 0)
+            StoreDimensions(reconciled, transaction, ensureReferences);
+        return (merge, inserted, enriched);
     }
 
     private IReadOnlyList<CraftReagent> ReadReagents(long craftKey, DbTransaction transaction, CancellationToken cancellationToken)
@@ -1259,18 +1269,7 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
             """, transaction: transaction, buffered: false))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            RecipeReagentDataSlotType? dataSlotType = row.DataSlotTypeKey == UnknownDataSlotType
-                ? null
-                : EnumValue<RecipeReagentDataSlotType>(row.DataSlotTypeKey - 1, "data-slot type");
-            slots.Add(new(Game(row.ContextKey), row.RecipeId, dataSlotType, row.DataSlotIndex,
-                row.SlotIndex,
-                row.ReagentType is short type ? EnumValue<RecipeReagentType>(type, nameof(RecipeReagentType)) : null,
-                row.IsRequired,
-                row.RequiredQuantity,
-                row.CandidateItemIdsJson is null
-                    ? null
-                    : JsonSerializer.Deserialize<int[]>(row.CandidateItemIdsJson, JsonOptions) ??
-                      throw new InvalidDataException("Recipe reagent candidate IDs are invalid JSON.")));
+            slots.Add(MaterializeSlot(row, Game(row.ContextKey)));
             cancellationToken.ThrowIfCancellationRequested();
         }
 
@@ -1281,7 +1280,7 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
         };
     }
 
-    private void StoreDimensions(CraftDimensions dimensions, DbTransaction transaction)
+    private void StoreDimensions(CraftDimensions dimensions, DbTransaction transaction, bool ensureReferences = true)
     {
         foreach (GameContext game in dimensions.Characters.Select(x => x.Game)
             .Concat(dimensions.Recipes.Select(x => x.Game))
@@ -1325,14 +1324,6 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
                 recipe.ProfessionExpansionKey,
                 recipe.MaxQuality
             }, transaction);
-        foreach (RecipeDimension recipe in dimensions.Recipes)
-        {
-            if (recipe.ProfessionId is int professionId)
-                EnsureProfession(recipe.Game, professionId, transaction);
-            if (recipe.ProfessionExpansionKey is string expansionKey)
-                EnsureExpansion(recipe.Game, expansionKey, transaction);
-        }
-
         foreach (ProfessionDimension profession in dimensions.Professions)
         {
             transaction.Connection!.Execute("""
@@ -1347,8 +1338,6 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
                 profession.Name,
                 profession.ParentId
             }, transaction);
-            if (profession.ParentId is int parentId)
-                EnsureProfession(profession.Game, parentId, transaction);
         }
 
         foreach (ItemDimension item in dimensions.Items)
@@ -1368,9 +1357,6 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
 
         foreach (RecipeReagentSlot slot in dimensions.RecipeReagentSlots)
         {
-            EnsureRecipe(slot.Game, slot.RecipeId, transaction);
-            foreach (int candidateItemId in slot.CandidateItemIds ?? [])
-                EnsureItem(slot.Game, candidateItemId, transaction);
             transaction.Connection!.Execute("""
                 INSERT INTO RecipeReagent (
                     ContextKey, RecipeId, DataSlotTypeKey, DataSlotIndex, SlotIndex, ReagentType,
@@ -1396,6 +1382,29 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
                 CandidateItemIdsJson = slot.CandidateItemIds is null ? null :
                         JsonSerializer.Serialize(slot.CandidateItemIds.Order().ToArray(), JsonOptions)
             }, transaction);
+        }
+
+        if (ensureReferences)
+            EnsureDimensionReferences(dimensions, transaction);
+    }
+
+    private void EnsureDimensionReferences(CraftDimensions dimensions, DbTransaction transaction)
+    {
+        foreach (RecipeDimension recipe in dimensions.Recipes)
+        {
+            if (recipe.ProfessionId is int professionId)
+                EnsureProfession(recipe.Game, professionId, transaction);
+            if (recipe.ProfessionExpansionKey is string expansionKey)
+                EnsureExpansion(recipe.Game, expansionKey, transaction);
+        }
+        foreach (ProfessionDimension profession in dimensions.Professions)
+            if (profession.ParentId is int parentId)
+                EnsureProfession(profession.Game, parentId, transaction);
+        foreach (RecipeReagentSlot slot in dimensions.RecipeReagentSlots)
+        {
+            EnsureRecipe(slot.Game, slot.RecipeId, transaction);
+            foreach (int candidateItemId in slot.CandidateItemIds ?? [])
+                EnsureItem(slot.Game, candidateItemId, transaction);
         }
     }
 
@@ -1594,7 +1603,7 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
             throw new InvalidOperationException("The history store was opened read-only.");
     }
 
-    private sealed class RecipeSlotRow
+    private class RecipeSlotRow
     {
         public string ContextKey { get; set; } = null!;
         public int RecipeId { get; set; }

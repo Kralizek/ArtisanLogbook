@@ -22,13 +22,22 @@ its snapshot: craft headers, reagent/output rows, evidence, identities, dimensio
 contexts, and status aggregates remain consistent across subsequent statements,
 even if an import commits between them. A read sees committed state at its
 snapshot, never an uncommitted or partially materialized observation. `ReadHistory`
-materializes all observations, source evidence, and dimensions together for
-portable export. It reads craft headers and evidence in bounded keyset batches
-and fetches each batch's reagent and output rows with two grouped queries.
+materializes all observations, source evidence, and dimensions together. It
+reads craft headers and evidence in bounded keyset batches and fetches each
+batch's reagent and output rows with two grouped queries. Portable export
+instead uses `ReadHistorySnapshot`: the callback streams ordered dataset
+queries one at a time inside the same transaction, without materializing a
+`CraftHistory` or opening additional readers.
 A later
 operation can see a newly committed batch; rollback, cancellation, conflicts,
 and database errors do not publish partial batches. Separate public read calls
 are separate snapshots, not a combined transaction.
+
+`WriteStagedHistory` reconciles verified, repeatable dimension batches and a
+forward-only sequence of unique crafts with the same C01/C02 rules as
+`WriteBatch`. It holds writer admission through one commit or rollback,
+reads only affected dimension identities, and reports aggregate counts
+without retaining per-observation results.
 
 Ordinary reads and writes use Dapper directly with the owning connection and
 transaction; row collections are consumed within that scope with cancellation

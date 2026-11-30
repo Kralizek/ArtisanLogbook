@@ -1,23 +1,41 @@
-using System.Buffers;
-using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
 using ArtisanLogbook.History;
 
+using ICSharpCode.SharpZipLib.Checksum;
+
+using static ArtisanLogbook.HistoryExchange.HistoryPayloadV1;
+
 namespace ArtisanLogbook.HistoryExchange;
 
-/// <summary>Encodes and decodes canonical history without owning a source or destination store.</summary>
+/// <summary>Portable v1 archive codec; does not open or modify authoritative history.</summary>
 public static class HistoryBundle
 {
-    private static ReadOnlySpan<byte> Magic => "ALHISTORY"u8;
-    private const byte Version = 1;
-    private const int HeaderSize = 9 + 1 + 4 + 4 + 32;
-    private const int MaxPayloadSize = 64 * 1024 * 1024;
-    private const int MaxCompressedSize = 65 * 1024 * 1024;
-    private static readonly JsonSerializerOptions Json = new()
+    internal const int Version = 1;
+    internal const int MaximumRowBytes = 128 * 1024 * 1024;
+    internal const string Format = "ArtisanLogbookHistory";
+    internal const string ManifestPath = "manifest.json";
+    internal const string Characters = "dimensions/characters.ndjson";
+    internal const string Recipes = "dimensions/recipes.ndjson";
+    internal const string Professions = "dimensions/professions.ndjson";
+    internal const string Items = "dimensions/items.ndjson";
+    internal const string Expansions = "dimensions/expansions.ndjson";
+    internal const string Slots = "dimensions/reagent-slots.ndjson";
+    internal const string Crafts = "observations/crafts.ndjson";
+    internal const string Reagents = "observations/reagents.ndjson";
+    internal const string Outputs = "observations/outputs.ndjson";
+    internal const string Callbacks = "observations/output-evidence.ndjson";
+    internal const string Configurations = "observations/configuration-evidence.ndjson";
+    internal const string Schematics = "observations/schematic-evidence.ndjson";
+
+    internal static readonly string[] Datasets =
+        [Characters, Recipes, Professions, Items, Expansions, Slots, Crafts, Reagents, Outputs, Callbacks, Configurations, Schematics];
+
+    internal static readonly JsonSerializerOptions Json = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
@@ -27,81 +45,192 @@ public static class HistoryBundle
         MaxDepth = 24
     };
 
-    public static void Write(Stream destination, CraftHistory history)
+    internal static readonly UTF8Encoding Utf8 = new(false, true);
+    internal sealed record Dataset(string Path, long RecordCount, long UncompressedLength, string Sha256);
+    internal sealed record Manifest(string Format, int Version, Dataset[] Datasets);
+
+    /// <summary>
+    /// Writes each forward-only sequence directly to its ZIP member. The source must use the
+    /// v1 key ordering and contain coherent canonical records. Returns the craft count.
+    /// </summary>
+    public static long Write(Stream destination, CanonicalHistoryRows rows, CancellationToken cancellationToken = default)
     {
-        byte[] payload = JsonSerializer.SerializeToUtf8Bytes(HistoryPayloadV1.From(history, Json), Json);
-        if (payload.Length > MaxPayloadSize)
-            throw new InvalidDataException("History exceeds the 64 MiB uncompressed bundle limit.");
+        cancellationToken.ThrowIfCancellationRequested();
+        using ZipArchive archive = new(destination, ZipArchiveMode.Create, leaveOpen: true);
+        List<Dataset> manifest = [];
+        Add(Characters, rows.Characters.Select(c => new Character(Game.From(c.Game), c.Identity.Key, c.Name, c.ClassFile)));
+        Add(Recipes, rows.Recipes.Select(r => new Recipe(Game.From(r.Game), r.Id, r.Name, r.ProfessionId, r.ProfessionExpansionKey, r.MaxQuality)));
+        Add(Professions, rows.Professions.Select(p => new Profession(Game.From(p.Game), p.Id, p.Name, p.ParentId)));
+        Add(Items, rows.Items.Select(i => new Item(Game.From(i.Game), i.Id, i.Name, i.Quality)));
+        Add(Expansions, rows.Expansions.Select(e => new Expansion(Game.From(e.Game), e.Key, e.Name)));
+        Add(Slots, rows.ReagentSlots.Select(From));
+        long craftCount = Add(Crafts, rows.CraftHeaders.Select(Craft.From));
+        Add(Reagents, Associate(rows.Reagents, Reagent.From));
+        Add(Outputs, Associate(rows.Outputs, Output.From));
+        Add(Callbacks, Associate(rows.OutputEvidence, CallbackEvidence.From));
+        Add(Configurations, Associate(rows.ConfigurationEvidence, ConfigurationRow));
+        Add(Schematics, Associate(rows.SchematicEvidence, SchematicRow));
+        cancellationToken.ThrowIfCancellationRequested();
+        using (Stream stream = CreateEntry(archive, ManifestPath).Open())
+            JsonSerializer.Serialize(stream, new Manifest(Format, Version, [.. manifest]), Json);
+        return craftCount;
 
-        byte[] compressed = new byte[BrotliEncoder.GetMaxCompressedLength(payload.Length)];
-        if (!BrotliEncoder.TryCompress(payload, compressed, out int compressedLength, quality: 4, window: 22) ||
-            compressedLength > MaxCompressedSize)
-            throw new InvalidDataException("History exceeds the 65 MiB compressed bundle limit.");
-
-        Span<byte> header = stackalloc byte[HeaderSize];
-        Magic.CopyTo(header);
-        header[9] = Version;
-        BinaryPrimitives.WriteInt32LittleEndian(header[10..], payload.Length);
-        BinaryPrimitives.WriteInt32LittleEndian(header[14..], compressedLength);
-        SHA256.HashData(payload, header[18..]);
-        destination.Write(header);
-        destination.Write(compressed.AsSpan(0, compressedLength));
+        long Add<T>(string name, IEnumerable<T> records)
+        {
+            long count = 0, bytes = 0;
+            using Stream stream = CreateEntry(archive, name).Open();
+            using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            foreach (T record in records)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                byte[] line = JsonSerializer.SerializeToUtf8Bytes(record, Json);
+                if (line.Length > MaximumRowBytes)
+                    throw new InvalidDataException($"A record in '{name}' exceeds the 128 MiB NDJSON record limit.");
+                stream.Write(line);
+                stream.Write("\n"u8);
+                hash.AppendData(line);
+                hash.AppendData("\n"u8);
+                bytes += line.LongLength + 1;
+                count++;
+            }
+            manifest.Add(new(name, count, bytes, Convert.ToHexStringLower(hash.GetHashAndReset())));
+            return count;
+        }
     }
 
-    public static CraftHistory Read(Stream source)
+    /// <summary>Convenience for small, already materialized canonical subsets.</summary>
+    public static long Write(Stream destination, CraftHistory history, CancellationToken cancellationToken = default)
     {
-        Span<byte> header = stackalloc byte[HeaderSize];
-        ReadExactly(source, header[..10]);
-        if (!header[..9].SequenceEqual(Magic))
-            throw new InvalidDataException("This is not an Artisan Logbook history bundle.");
-        if (header[9] != Version)
-            throw new InvalidDataException($"Unsupported history bundle version {header[9]}. Update Companion or export a v{Version} bundle.");
-        ReadExactly(source, header[10..]);
+        cancellationToken.ThrowIfCancellationRequested();
+        CraftObservation[] crafts = history.Crafts.OrderBy(c => c.Identity, Comparer<CraftIdentity>.Create(CompareIdentity)).ToArray();
+        CraftDimensions d = history.Dimensions;
+        return Write(destination, new CanonicalHistoryRows(
+            ByGame(d.Characters, c => c.Game).ThenBy(c => c.Identity.Key, TextOrder),
+            ByGame(d.Recipes, r => r.Game).ThenBy(r => r.Id),
+            ByGame(d.Professions, p => p.Game).ThenBy(p => p.Id),
+            ByGame(d.Items, i => i.Game).ThenBy(i => i.Id),
+            ByGame(d.Expansions, e => e.Game).ThenBy(e => e.Key, TextOrder),
+            ByGame(d.RecipeReagentSlots, s => s.Game).ThenBy(s => s.RecipeId).ThenBy(s => s.DataSlotType).ThenBy(s => s.DataSlotIndex),
+            crafts,
+            Children(c => c.Reagents?.OrderBy(r => r.ItemId)),
+            Children(c => c.Outputs?.OrderBy(o => o.ItemId).ThenBy(o => o.Quality)),
+            Children(c => EvidenceOrder(c.OutputEvidence, CallbackEvidence.From)),
+            Children(c => EvidenceOrder(c.ConfigurationEvidence, ConfigurationRow)),
+            Children(c => EvidenceOrder(c.RecipeSchematicEvidence, SchematicRow))), cancellationToken);
 
-        int payloadLength = BinaryPrimitives.ReadInt32LittleEndian(header[10..]);
-        int compressedLength = BinaryPrimitives.ReadInt32LittleEndian(header[14..]);
-        if (payloadLength is <= 0 or > MaxPayloadSize || compressedLength is <= 0 or > MaxCompressedSize)
-            throw new InvalidDataException("Invalid history bundle lengths (limits: 64 MiB JSON, 65 MiB compressed).");
-
-        byte[] compressed = new byte[compressedLength];
-        ReadExactly(source, compressed);
-        if (source.ReadByte() != -1)
-            throw new InvalidDataException("Unexpected bytes after the history bundle.");
-
-        // The extra byte lets the decoder distinguish an exact fit from excess output.
-        byte[] expanded = new byte[payloadLength + 1];
-        using BrotliDecoder decoder = new();
-        if (decoder.Decompress(compressed, expanded, out int consumed, out int written) != OperationStatus.Done ||
-            consumed != compressedLength || written != payloadLength)
-            throw new InvalidDataException("Invalid or truncated Brotli history payload, or a length mismatch.");
-
-        ReadOnlySpan<byte> payload = expanded.AsSpan(0, payloadLength);
-        Span<byte> digest = stackalloc byte[32];
-        SHA256.HashData(payload, digest);
-        if (!digest.SequenceEqual(header[18..]))
-            throw new InvalidDataException("History bundle SHA-256 integrity check failed; obtain a fresh copy.");
-
-        try
-        {
-            return (JsonSerializer.Deserialize<HistoryPayloadV1>(payload, Json) ??
-                throw new JsonException("History payload cannot be null.")).ToHistory();
-        }
-        catch (Exception exception) when (exception is JsonException or ArgumentException)
-        {
-            throw new InvalidDataException($"Invalid v{Version} history payload: {exception.Message}", exception);
-        }
+        IEnumerable<(CraftIdentity, T)> Children<T>(Func<CraftObservation, IEnumerable<T>?> select) =>
+            crafts.SelectMany(c => (select(c) ?? []).Select(x => (c.Identity, x)));
     }
 
     public static bool HasCurrentVersionSignature(Stream source)
     {
-        Span<byte> signature = stackalloc byte[Magic.Length + 1];
-        return source.ReadAtLeast(signature, signature.Length, false) == signature.Length &&
-            signature[..^1].SequenceEqual(Magic) && signature[^1] == Version;
+        try
+        {
+            _ = ReadManifest(source, HistoryZipLayout.Read(source));
+            return true;
+        }
+        catch (InvalidDataException)
+        {
+            return false;
+        }
     }
 
-    private static void ReadExactly(Stream source, Span<byte> buffer)
+    internal static Dictionary<string, Dataset> ReadManifest(Stream archive,
+        Dictionary<string, HistoryZipLayout.Entry> entries)
     {
-        if (source.ReadAtLeast(buffer, buffer.Length, false) != buffer.Length)
-            throw new InvalidDataException("The history bundle is truncated.");
+        HistoryZipLayout.Entry entry = entries[ManifestPath];
+        if (entry.Uncompressed is <= 0 or > 16 * 1024)
+            throw new InvalidDataException("Invalid history archive manifest length.");
+        HistoryZipMember member = new(archive, entry);
+        byte[] bytes = new byte[entry.Uncompressed];
+        int position = 0;
+        while (position < bytes.Length)
+        {
+            int read = member.Read(bytes, position, bytes.Length - position);
+            if (read == 0) break;
+            position += read;
+        }
+        Crc32 crc = new();
+        crc.Update(bytes);
+        if (position != bytes.Length || member.Read(new byte[1], 0, 1) != 0 || crc.Value != entry.Crc)
+            throw new InvalidDataException("Invalid history archive manifest length or ZIP CRC.");
+        Manifest manifest = Decode<Manifest>(bytes, ManifestPath);
+        if (manifest.Format != Format)
+            throw new InvalidDataException("This ZIP is not an Artisan Logbook history archive.");
+        if (manifest.Version != Version)
+            throw new InvalidDataException($"Unsupported history archive version {manifest.Version}. Update Companion or export a v{Version} archive.");
+        Dictionary<string, Dataset> result = new(StringComparer.Ordinal);
+        foreach (Dataset dataset in manifest.Datasets)
+        {
+            if (dataset is null || !Datasets.Contains(dataset.Path, StringComparer.Ordinal) ||
+                !result.TryAdd(dataset.Path, dataset) || dataset.RecordCount < 0 ||
+                dataset.UncompressedLength != entries[dataset.Path].Uncompressed ||
+                dataset.Sha256.Length != 64 || !dataset.Sha256.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
+                throw new InvalidDataException("Invalid history archive manifest inventory, record counts, lengths or SHA-256 hashes.");
+        }
+        if (result.Count != Datasets.Length)
+            throw new InvalidDataException("Invalid history archive manifest inventory: missing datasets.");
+        return result;
+    }
+
+    internal static T Decode<T>(ReadOnlySpan<byte> bytes, string location) where T : class
+    {
+        try
+        {
+            _ = Utf8.GetCharCount(bytes);
+            return JsonSerializer.Deserialize<T>(bytes, Json) ?? throw new JsonException("A row cannot be null.");
+        }
+        catch (Exception exception) when (exception is JsonException or DecoderFallbackException)
+        {
+            throw new InvalidDataException($"Invalid v1 history JSON in {location}: {exception.Message}", exception);
+        }
+    }
+
+    internal static int CompareIdentity(CraftIdentity left, CraftIdentity right)
+    {
+        int order = CompareText(left.Origin, right.Origin);
+        return order != 0 ? order : CompareText(left.Observation, right.Observation);
+    }
+
+    internal static int CompareGame(GameContext left, GameContext right)
+    {
+        int order = left.Project.CompareTo(right.Project);
+        return order != 0 ? order : CompareText(left.ProgressionTrack, right.ProgressionTrack);
+    }
+
+    internal static int CompareText(string? left, string? right)
+    {
+        if (left is null) return right is null ? 0 : -1;
+        if (right is null) return 1;
+        // UTF-8 byte order is scalar order, unlike UTF-16 at the surrogate boundary.
+        int prefix = left.AsSpan().CommonPrefixLength(right);
+        if (prefix == left.Length || prefix == right.Length)
+            return left.Length.CompareTo(right.Length);
+        int a = left[prefix], b = right[prefix];
+        if (a is >= 0xd800 and <= 0xdbff) a += 0x10000;
+        if (b is >= 0xd800 and <= 0xdbff) b += 0x10000;
+        return a.CompareTo(b);
+    }
+
+    private static readonly IComparer<string?> TextOrder = Comparer<string?>.Create(CompareText);
+
+    private static IOrderedEnumerable<T> ByGame<T>(IEnumerable<T> rows, Func<T, GameContext> game) =>
+        rows.OrderBy(game, Comparer<GameContext>.Create(CompareGame));
+
+    private static IEnumerable<T>? EvidenceOrder<T, TWire>(IEnumerable<T>? rows, Func<T, TWire> map) =>
+        rows?.OrderBy(r => JsonSerializer.Serialize(map(r), Json), StringComparer.Ordinal);
+
+    private static Configuration ConfigurationRow(CraftConfigurationEvidence e) => new(e.SourceId, e.LocalKey, e.Payload);
+    private static Schematic SchematicRow(CraftRecipeSchematicEvidence e) => new(e.SourceId, e.Payload);
+
+    private static IEnumerable<Association<TWire>> Associate<T, TWire>(IEnumerable<(CraftIdentity Identity, T Value)> rows,
+        Func<T, TWire> map) where TWire : class =>
+        rows.Select(row => new Association<TWire>(Identity.From(row.Identity), map(row.Value)));
+
+    private static ZipArchiveEntry CreateEntry(ZipArchive archive, string name)
+    {
+        ZipArchiveEntry entry = archive.CreateEntry(name, CompressionLevel.Fastest);
+        entry.LastWriteTime = new DateTimeOffset(1980, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        return entry;
     }
 }
