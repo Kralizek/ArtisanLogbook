@@ -10,7 +10,7 @@ The store keeps one dedicated writer connection alive for its entire lifetime.
 are unchanged. Schema initialization/validation finishes before the constructor
 returns. No migration or schema change is required for existing schema-v2 files.
 
-`Read`, `ReadAll`, `ReadDimensions`, `ReadStatus`, `QueryCrafts`, and `SchemaVersion` each open
+`Read`, `ReadAll`, `ReadHistory`, `ReadDimensions`, `ReadStatus`, `QueryCrafts`, and `SchemaVersion` each open
 and dispose their own connection. No connection is exposed to callers or shared
 between operations. Readers on a writable store use the same ordinary access
 mode as the writer, not a separately opened physically read-only database.
@@ -21,7 +21,11 @@ Every read operation uses an explicit DuckDB transaction. The first query fixes
 its snapshot: craft headers, reagent/output rows, evidence, identities, dimension
 contexts, and status aggregates remain consistent across subsequent statements,
 even if an import commits between them. A read sees committed state at its
-snapshot, never an uncommitted or partially materialized observation. A later
+snapshot, never an uncommitted or partially materialized observation. `ReadHistory`
+materializes all observations, source evidence, and dimensions together for
+portable export. It reads craft headers and evidence in bounded keyset batches
+and fetches each batch's reagent and output rows with two grouped queries.
+A later
 operation can see a newly committed batch; rollback, cancellation, conflicts,
 and database errors do not publish partial batches. Separate public read calls
 are separate snapshots, not a combined transaction.

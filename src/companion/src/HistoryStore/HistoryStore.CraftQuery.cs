@@ -160,11 +160,9 @@ public sealed partial class HistoryStore
         }
     }
 
-    private static IReadOnlyList<CraftQueryProjection> MaterializeCraftProjections(
-        IReadOnlyList<CanonicalCraftRow> rows, DbTransaction transaction, CancellationToken token)
+    private static (Dictionary<long, List<CraftReagent>> Reagents, Dictionary<long, List<CraftOutput>> Outputs)
+        ReadCraftChildren(long[] keys, DbTransaction transaction, CancellationToken token)
     {
-        if (rows.Count == 0) return [];
-        long[] keys = rows.Select(row => row.CraftKey).Distinct().ToArray();
         Dictionary<long, List<CraftReagent>> reagents = [];
         foreach ((long CraftKey, int ItemId, long? Allocated, string? Returned, short? Role) row in
             transaction.Connection!.Query<(long, int, long?, string?, short?)>("""
@@ -191,6 +189,15 @@ public sealed partial class HistoryStore
                 outputs.Add(row.CraftKey, items = []);
             items.Add(new(row.ItemId, row.Quality, row.Quantity));
         }
+        return (reagents, outputs);
+    }
+
+    private static IReadOnlyList<CraftQueryProjection> MaterializeCraftProjections(
+        IReadOnlyList<CanonicalCraftRow> rows, DbTransaction transaction, CancellationToken token)
+    {
+        if (rows.Count == 0) return [];
+        var (reagents, outputs) = ReadCraftChildren(rows.Select(row => row.CraftKey).Distinct().ToArray(),
+            transaction, token);
         List<CraftQueryProjection> crafts = new(rows.Count);
         foreach (CanonicalCraftRow row in rows)
         {

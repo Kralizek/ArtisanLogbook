@@ -369,30 +369,67 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
         ReadSnapshot(ReadDimensions, cancellationToken);
 
     public IReadOnlyList<CraftObservation> ReadAll(CancellationToken cancellationToken = default)
+        => ReadSnapshot(ReadAllObservations, cancellationToken);
+
+    /// <summary>Reads all canonical observations, attached evidence and dimensions from one committed snapshot.</summary>
+    public CraftHistory ReadHistory(CancellationToken cancellationToken = default) =>
+        ReadSnapshot((transaction, token) =>
+            new CraftHistory(ReadHistoryObservations(transaction, token), ReadDimensions(transaction, token)), cancellationToken);
+
+    private IReadOnlyList<CraftObservation> ReadHistoryObservations(DbTransaction transaction, CancellationToken token)
     {
-        return ReadSnapshot<IReadOnlyList<CraftObservation>>((transaction, token) =>
+        const int batchSize = 256;
+        List<CraftObservation> observations = [];
+        long after = 0;
+        while (true)
         {
-            List<CraftIdentity> identities = [];
             token.ThrowIfCancellationRequested();
-            foreach ((string Origin, string Observation) row in transaction.Connection!.Query<(string, string)>("""
+            List<CraftRow> rows = [];
+            foreach (CraftRow row in transaction.Connection!.Query<CraftRow>(CraftReadSql + """
+
+                    WHERE Craft.CraftKey > $after ORDER BY Craft.CraftKey LIMIT $batchSize
+                    """, new { after, batchSize }, transaction, buffered: false))
+            {
+                token.ThrowIfCancellationRequested();
+                rows.Add(row);
+            }
+            if (rows.Count == 0) return observations;
+            OnReadCheckpoint("HistoryBatchHeaders", transaction, token);
+            long[] keys = rows.Select(row => row.CraftKey).ToArray();
+            var (reagents, outputs) = ReadCraftChildren(keys, transaction, token);
+            foreach (CraftRow row in rows)
+            {
+                token.ThrowIfCancellationRequested();
+                observations.Add(MaterializeObservation(row, new(row.IdentityOrigin, row.IdentityObservation),
+                    reagents.GetValueOrDefault(row.CraftKey) ?? [], outputs.GetValueOrDefault(row.CraftKey) ?? []));
+            }
+            if (rows.Count < batchSize) return observations;
+            after = rows[^1].CraftKey;
+        }
+    }
+
+    private IReadOnlyList<CraftObservation> ReadAllObservations(DbTransaction transaction, CancellationToken token)
+    {
+        List<CraftIdentity> identities = [];
+        token.ThrowIfCancellationRequested();
+        foreach ((string Origin, string Observation) row in transaction.Connection!.Query<(string, string)>("""
                     SELECT CraftIdentity.IdentityOrigin, CraftIdentity.IdentityObservation
                     FROM CraftIdentity
                     JOIN Craft USING (CraftKey)
                     ORDER BY CraftIdentity.IdentityOrigin, CraftIdentity.IdentityObservation
                     """, transaction: transaction, buffered: false))
-            {
-                token.ThrowIfCancellationRequested();
-                identities.Add(new CraftIdentity(row.Origin, row.Observation));
-                token.ThrowIfCancellationRequested();
-            }
+        {
+            token.ThrowIfCancellationRequested();
+            identities.Add(new CraftIdentity(row.Origin, row.Observation));
+            token.ThrowIfCancellationRequested();
+        }
 
-            OnReadCheckpoint("Identities", transaction, token);
-            List<CraftObservation> observations = new(identities.Count);
-            foreach (CraftIdentity identity in identities)
-                observations.Add(Read(identity, transaction, token) ??
-                    throw new InvalidDataException($"Craft '{identity.Origin}/{identity.Observation}' disappeared during a read."));
-            return observations;
-        }, cancellationToken);
+        OnReadCheckpoint("Identities", transaction, token);
+        List<CraftObservation> observations = new(identities.Count);
+        foreach (CraftIdentity identity in identities)
+            observations.Add(Read(identity, transaction, token) ??
+                throw new InvalidDataException($"Craft '{identity.Origin}/{identity.Observation}' disappeared during a read."));
+        return observations;
     }
 
     /// <summary>Returns operational counts without loading craft payloads or migrating the database.</summary>
@@ -853,12 +890,11 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
             """
         ];
 
-    private CraftObservation? Read(CraftIdentity identity, DbTransaction transaction, CancellationToken cancellationToken = default)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        CraftRow? row = transaction.Connection!.QuerySingleOrDefault<CraftRow>("""
+    private const string CraftReadSql = """
             SELECT
                 Craft.CraftKey,
+                CraftIdentity.IdentityOrigin,
+                CraftIdentity.IdentityObservation,
                 GameContext.ProjectId,
                 GameContext.ProgressionTrack,
                 Craft.RecordedAt,
@@ -885,18 +921,30 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
             FROM Craft
             JOIN CraftIdentity USING (CraftKey)
             JOIN GameContext USING (ContextKey)
+            """;
+
+    private CraftObservation? Read(CraftIdentity identity, DbTransaction transaction, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        CraftRow? row = transaction.Connection!.QuerySingleOrDefault<CraftRow>(CraftReadSql + """
+
             WHERE CraftIdentity.IdentityOrigin = $Origin AND CraftIdentity.IdentityObservation = $Observation
             """, new { identity.Origin, identity.Observation }, transaction);
         cancellationToken.ThrowIfCancellationRequested();
         if (row is null) return null;
 
         OnReadCheckpoint("Craft", transaction, cancellationToken);
+        return MaterializeObservation(row, identity, ReadReagents(row.CraftKey, transaction, cancellationToken),
+            ReadOutputs(row.CraftKey, transaction, cancellationToken));
+    }
+
+    private static CraftObservation MaterializeObservation(CraftRow row, CraftIdentity identity,
+        IReadOnlyList<CraftReagent> reagentRows, IReadOnlyList<CraftOutput> outputRows)
+    {
         if (row.EvidenceFormatVersion != EvidenceFormatVersion)
             throw new InvalidDataException(
                 $"Craft evidence format {row.EvidenceFormatVersion} is not supported; expected {EvidenceFormatVersion}.");
 
-        IReadOnlyList<CraftReagent> reagentRows = ReadReagents(row.CraftKey, transaction, cancellationToken);
-        IReadOnlyList<CraftOutput> outputRows = ReadOutputs(row.CraftKey, transaction, cancellationToken);
         if ((!row.ReagentsObserved && reagentRows.Count != 0) || (!row.OutputsObserved && outputRows.Count != 0))
             throw new InvalidDataException(
                 $"Craft '{identity.Origin}/{identity.Observation}' has child rows for an unobserved collection.");
@@ -940,6 +988,9 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
             return new(CraftWriteStatus.Conflict, null, [], merge.Conflicts);
 
         CraftObservation reconciled = merge.Observations!.Single();
+        IReadOnlyList<HistoryValidationError> validation = HistoryValidator.Validate([reconciled]);
+        if (validation.Count > 0)
+            return new(CraftWriteStatus.Invalid, null, validation, []);
         if (EquivalentIncludingEvidence(existing, reconciled))
             return new(CraftWriteStatus.AlreadyPresent, existing, [], []);
 
@@ -1459,12 +1510,13 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
 
     private static bool EquivalentIncludingEvidence(CraftObservation first, CraftObservation second) =>
         first == second
-        && SequenceEqual(first.OutputEvidence, second.OutputEvidence)
-        && SequenceEqual(first.ConfigurationEvidence, second.ConfigurationEvidence)
-        && SequenceEqual(first.RecipeSchematicEvidence, second.RecipeSchematicEvidence);
+        && (first.Reagents is null || first.Reagents.OrderBy(r => r.ItemId).SequenceEqual(second.Reagents!.OrderBy(r => r.ItemId)))
+        && EvidenceSetEquals(first.OutputEvidence, second.OutputEvidence)
+        && EvidenceSetEquals(first.ConfigurationEvidence, second.ConfigurationEvidence)
+        && EvidenceSetEquals(first.RecipeSchematicEvidence, second.RecipeSchematicEvidence);
 
-    private static bool SequenceEqual<T>(IReadOnlyList<T>? first, IReadOnlyList<T>? second) =>
-        first is null ? second is null : second is not null && first.SequenceEqual(second);
+    private static bool EvidenceSetEquals<T>(IReadOnlyList<T>? first, IReadOnlyList<T>? second) =>
+        first is null ? second is null : second is not null && first.ToHashSet().SetEquals(second);
 
     private static string? Serialize<T>(T? value) =>
         value is null ? null : JsonSerializer.Serialize(value, JsonOptions);
@@ -1558,6 +1610,8 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
     private sealed class CraftRow
     {
         public long CraftKey { get; set; }
+        public string IdentityOrigin { get; set; } = null!;
+        public string IdentityObservation { get; set; } = null!;
         public int ProjectId { get; set; }
         public string? ProgressionTrack { get; set; }
         public string RecordedAt { get; set; } = null!;

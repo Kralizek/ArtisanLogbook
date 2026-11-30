@@ -145,6 +145,30 @@ public sealed class HistoryStoreConcurrencyTests
             result => Assert.That(result, Is.EqualTo(new[] { Partial() })));
 
     [Test]
+    public Task ExportSnapshotKeepsCraftsAndDimensionsTogetherAcrossACommit() =>
+        AcrossCommit("HistoryBatchHeaders", store => store.ReadHistory(), result =>
+        {
+            Assert.That(result.Crafts, Is.EqualTo(new[] { Partial() }));
+            Assert.That(result.Dimensions.Characters.Select(x => x.Game), Is.EqualTo(new[] { Partial().Game }));
+        });
+
+    [Test]
+    public void ExportSnapshotReadsEveryBatchWithoutLosingChildrenOrEvidence()
+    {
+        CraftObservation[] crafts = Enumerable.Range(0, 257).Select(Observation).ToArray();
+        crafts[255] = crafts[255] with { Reagents = [], Outputs = null };
+        CraftConfigurationEvidence evidence = new("source", 1, "configuration");
+        crafts[256] = crafts[256] with { ConfigurationEvidence = [evidence] };
+        using Store store = new(_path);
+        Assert.That(store.WriteBatch(new(crafts, CraftDimensions.Empty)).IsSuccessful, Is.True);
+
+        CraftHistory snapshot = store.ReadHistory();
+        Assert.That(snapshot.Crafts, Is.EquivalentTo(crafts));
+        Assert.That(snapshot.Crafts.Single(c => c.Identity == crafts[256].Identity).ConfigurationEvidence,
+            Is.EqualTo(new[] { evidence }));
+    }
+
+    [Test]
     public Task DimensionsUseOneSnapshotForContextsAndRelatedRows() =>
         AcrossCommit("Contexts", store => store.ReadDimensions(), result =>
         {

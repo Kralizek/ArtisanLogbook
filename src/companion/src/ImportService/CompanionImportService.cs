@@ -8,7 +8,7 @@ using HistoryStoreClient = ArtisanLogbook.HistoryStore.HistoryStore;
 
 namespace ArtisanLogbook.ImportService;
 
-/// <summary>Orchestrates SavedVariables parsing, validation, reconciliation, and atomic persistence.</summary>
+/// <summary>Orchestrates history ingestion and SavedVariables parsing.</summary>
 public sealed class CompanionImportService
 {
     private readonly HistoryStoreClient _historyStore;
@@ -19,6 +19,10 @@ public sealed class CompanionImportService
         _historyStore = historyStore ?? throw new ArgumentNullException(nameof(historyStore));
         _snapshots = snapshots ?? new();
     }
+
+    /// <summary>Validates and reconciles decoded canonical history in one store transaction.</summary>
+    public CraftHistoryBatchWriteResult ImportCanonicalHistory(CraftHistory history, CancellationToken cancellationToken = default) =>
+        _historyStore.WriteBatch(history, cancellationToken);
 
     /// <summary>Imports one in-memory SavedVariables snapshot without reading or retaining its source.</summary>
     public Task<CompanionImportResult> ImportSavedVariablesAsync(
@@ -46,7 +50,7 @@ public sealed class CompanionImportService
 
         try
         {
-            CraftHistoryBatchWriteResult persisted = _historyStore.WriteBatch(history, cancellationToken);
+            CraftHistoryBatchWriteResult persisted = ImportCanonicalHistory(history, cancellationToken);
             if (!persisted.IsSuccessful)
             {
                 bool dimensionConflict = persisted.DimensionConflicts.Count > 0;

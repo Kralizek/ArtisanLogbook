@@ -1,6 +1,6 @@
 # Companion Import Service
 
-`ArtisanLogbook.Companion.ImportService` is the C07 orchestration boundary for SavedVariables-to-history imports. It depends only on Core, SavedVariables (C04), and HistoryStore (C03); it does not depend on a host, CLI, HTTP service, UI, or file watcher.
+`ArtisanLogbook.Companion.ImportService` is the C07 orchestration boundary for history imports. It depends only on Core, SavedVariables (C04), and HistoryStore (C03); it does not depend on a host, CLI, HTTP service, UI, or file watcher. Call `ImportCanonicalHistory` for an already decoded `CraftHistory`, such as a [portable bundle](../../../../docs/companion/history-exchange.md). It uses the same validated and reconciled C03 batch transaction as SavedVariables imports.
 
 ## Public API
 
