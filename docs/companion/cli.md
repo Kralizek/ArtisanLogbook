@@ -474,10 +474,14 @@ written and flushed before same-directory atomic replacement on filesystems
 that support it.
 
 Import reads the bundle and merges it into the selected history database,
-creating the database if needed. The summary distinguishes inserted, enriched,
-and already-present crafts. A rejected import commits no craft or dimension
-changes. Use the reported craft ID and field (or dimension key) to investigate
-conflicts. For uncertain legacy lineage, keep both sources and inspect them in
+creating the database if needed. A database override does not require a
+specific extension, but must not point at the bundle, SavedVariables, or
+reserved Companion settings and state files. The summary distinguishes
+inserted, enriched, and already-present crafts. Dimension counts cover
+explicit bundle metadata, not placeholders created for craft references.
+A rejected import commits no craft or dimension changes. Use the reported
+craft ID and field (or dimension key) to investigate conflicts. For uncertain
+legacy lineage, keep both sources and inspect them in
 separate databases rather than assuming matching IDs identify the same craft.
 
 `artisanlogbook import` still imports WoW SavedVariables; neither `history`

@@ -374,7 +374,39 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
     /// <summary>Reads all canonical observations, attached evidence and dimensions from one committed snapshot.</summary>
     public CraftHistory ReadHistory(CancellationToken cancellationToken = default) =>
         ReadSnapshot((transaction, token) =>
-            new CraftHistory(ReadAllObservations(transaction, token), ReadDimensions(transaction, token)), cancellationToken);
+            new CraftHistory(ReadHistoryObservations(transaction, token), ReadDimensions(transaction, token)), cancellationToken);
+
+    private IReadOnlyList<CraftObservation> ReadHistoryObservations(DbTransaction transaction, CancellationToken token)
+    {
+        const int batchSize = 256;
+        List<CraftObservation> observations = [];
+        long after = 0;
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            List<CraftRow> rows = [];
+            foreach (CraftRow row in transaction.Connection!.Query<CraftRow>(CraftReadSql + """
+
+                    WHERE Craft.CraftKey > $after ORDER BY Craft.CraftKey LIMIT $batchSize
+                    """, new { after, batchSize }, transaction, buffered: false))
+            {
+                token.ThrowIfCancellationRequested();
+                rows.Add(row);
+            }
+            if (rows.Count == 0) return observations;
+            OnReadCheckpoint("HistoryBatchHeaders", transaction, token);
+            long[] keys = rows.Select(row => row.CraftKey).ToArray();
+            var (reagents, outputs) = ReadCraftChildren(keys, transaction, token);
+            foreach (CraftRow row in rows)
+            {
+                token.ThrowIfCancellationRequested();
+                observations.Add(MaterializeObservation(row, new(row.IdentityOrigin, row.IdentityObservation),
+                    reagents.GetValueOrDefault(row.CraftKey) ?? [], outputs.GetValueOrDefault(row.CraftKey) ?? []));
+            }
+            if (rows.Count < batchSize) return observations;
+            after = rows[^1].CraftKey;
+        }
+    }
 
     private IReadOnlyList<CraftObservation> ReadAllObservations(DbTransaction transaction, CancellationToken token)
     {
@@ -858,12 +890,11 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
             """
         ];
 
-    private CraftObservation? Read(CraftIdentity identity, DbTransaction transaction, CancellationToken cancellationToken = default)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        CraftRow? row = transaction.Connection!.QuerySingleOrDefault<CraftRow>("""
+    private const string CraftReadSql = """
             SELECT
                 Craft.CraftKey,
+                CraftIdentity.IdentityOrigin,
+                CraftIdentity.IdentityObservation,
                 GameContext.ProjectId,
                 GameContext.ProgressionTrack,
                 Craft.RecordedAt,
@@ -890,18 +921,30 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
             FROM Craft
             JOIN CraftIdentity USING (CraftKey)
             JOIN GameContext USING (ContextKey)
+            """;
+
+    private CraftObservation? Read(CraftIdentity identity, DbTransaction transaction, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        CraftRow? row = transaction.Connection!.QuerySingleOrDefault<CraftRow>(CraftReadSql + """
+
             WHERE CraftIdentity.IdentityOrigin = $Origin AND CraftIdentity.IdentityObservation = $Observation
             """, new { identity.Origin, identity.Observation }, transaction);
         cancellationToken.ThrowIfCancellationRequested();
         if (row is null) return null;
 
         OnReadCheckpoint("Craft", transaction, cancellationToken);
+        return MaterializeObservation(row, identity, ReadReagents(row.CraftKey, transaction, cancellationToken),
+            ReadOutputs(row.CraftKey, transaction, cancellationToken));
+    }
+
+    private static CraftObservation MaterializeObservation(CraftRow row, CraftIdentity identity,
+        IReadOnlyList<CraftReagent> reagentRows, IReadOnlyList<CraftOutput> outputRows)
+    {
         if (row.EvidenceFormatVersion != EvidenceFormatVersion)
             throw new InvalidDataException(
                 $"Craft evidence format {row.EvidenceFormatVersion} is not supported; expected {EvidenceFormatVersion}.");
 
-        IReadOnlyList<CraftReagent> reagentRows = ReadReagents(row.CraftKey, transaction, cancellationToken);
-        IReadOnlyList<CraftOutput> outputRows = ReadOutputs(row.CraftKey, transaction, cancellationToken);
         if ((!row.ReagentsObserved && reagentRows.Count != 0) || (!row.OutputsObserved && outputRows.Count != 0))
             throw new InvalidDataException(
                 $"Craft '{identity.Origin}/{identity.Observation}' has child rows for an unobserved collection.");
@@ -1567,6 +1610,8 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
     private sealed class CraftRow
     {
         public long CraftKey { get; set; }
+        public string IdentityOrigin { get; set; } = null!;
+        public string IdentityObservation { get; set; } = null!;
         public int ProjectId { get; set; }
         public string? ProgressionTrack { get; set; }
         public string RecordedAt { get; set; } = null!;

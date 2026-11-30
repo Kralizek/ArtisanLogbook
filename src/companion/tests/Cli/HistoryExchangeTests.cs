@@ -245,6 +245,33 @@ public sealed class HistoryExchangeTests
         Assert.That(File.ReadAllBytes(savedVariables), Is.EqualTo(savedBytes));
     }
 
+    [Test]
+    public async Task HistoryDatabaseOverrideChecksReservedPathsWithoutRequiringAnExtension()
+    {
+        string custom = Path.Combine(_directory, "history.sqlite3");
+        Seed(custom, new([Craft("original", Retail)], CraftDimensions.Empty));
+        File.WriteAllBytes(_bundle, Encode(new([Craft("incoming", Retail)], CraftDimensions.Empty)));
+        (int exit, string output) = await Run("history", "import", _bundle, "--database", custom);
+        Assert.That(exit, Is.Zero, output);
+        Assert.That(Snapshot(custom).Crafts, Has.Count.EqualTo(2));
+
+        foreach (string reserved in new[] { _paths.SettingsFile, _paths.ApplicationStateDatabase,
+                     ApplicationPaths.MonitoringCheckpointFile(_database), _bundle })
+        {
+            (exit, output) = await Run("history", "import", _bundle, "--database", reserved);
+            Assert.That(exit, Is.EqualTo(ExitCodes.Failed), output);
+            Assert.That(output, Does.Contain("Select a dedicated history database"));
+            if (reserved != _bundle)
+                Assert.That(File.Exists(reserved), Is.False);
+        }
+
+        string unrelated = Path.Combine(_directory, "renamed-settings");
+        File.WriteAllText(unrelated, """{"unrelated":true}""");
+        (exit, output) = await Run("history", "import", _bundle, "--database", unrelated);
+        Assert.That(exit, Is.EqualTo(ExitCodes.Failed), output);
+        Assert.That(File.ReadAllText(unrelated), Is.EqualTo("""{"unrelated":true}"""));
+    }
+
     [TestCase("2222", "11111111111111", TestName = "CaptureForksWithDifferentSessionsSurviveExchange")]
     [TestCase("1111", "22222222222222", TestName = "CaptureForksWithDifferentObservationStampsSurviveExchange")]
     public async Task CaptureForksDeduplicateSharedHistoryButKeepDistinctCaptures(string sessionSuffix, string stamp)

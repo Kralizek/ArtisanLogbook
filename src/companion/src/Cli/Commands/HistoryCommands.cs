@@ -55,11 +55,13 @@ public sealed class HistoryImportCommand(ApplicationPaths paths, IAnsiConsole co
     {
         string source = paths.ResolveSource(settings.File);
         string database = paths.ResolveDatabase(settings.Database);
-        if (string.Equals(source, database, StringComparison.OrdinalIgnoreCase) ||
-            database.EndsWith(".lua", StringComparison.OrdinalIgnoreCase) ||
-            database.EndsWith(".lua.bak", StringComparison.OrdinalIgnoreCase) ||
-            database.EndsWith(".sqlite3", StringComparison.OrdinalIgnoreCase) ||
-            database.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+        StringComparer pathComparer = InstallationDiscovery.PathComparer;
+        if (pathComparer.Equals(source, database) ||
+            pathComparer.Equals(paths.SettingsFile, database) ||
+            pathComparer.Equals(paths.ApplicationStateDatabase, database) ||
+            pathComparer.Equals(ApplicationPaths.MonitoringCheckpointFile(paths.ResolveDatabase(null)), database) ||
+            Path.GetFileName(database) is string name &&
+                (pathComparer.Equals(name, "ArtisanLogbook_Core.lua") || pathComparer.Equals(name, "ArtisanLogbook_Core.lua.bak")))
             throw new IOException("Select a dedicated history database, not the bundle, SavedVariables, or application settings/state.");
 
         CraftHistory history;
