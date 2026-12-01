@@ -202,7 +202,8 @@ public static class HistoryBundle
     {
         if (left is null) return right is null ? 0 : -1;
         if (right is null) return 1;
-        // UTF-8 byte order is scalar order, unlike UTF-16 at the surrogate boundary.
+        // A shared high surrogate is already in the prefix, so its low surrogates compare directly.
+        // Otherwise rank a differing high surrogate after all BMP characters, as UTF-8 does.
         int prefix = left.AsSpan().CommonPrefixLength(right);
         if (prefix == left.Length || prefix == right.Length)
             return left.Length.CompareTo(right.Length);

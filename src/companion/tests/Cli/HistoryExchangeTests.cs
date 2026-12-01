@@ -136,6 +136,36 @@ public sealed class HistoryExchangeTests
             restored.Dimensions with { Items = restored.Dimensions.Items.Reverse().ToArray() }))));
     }
 
+    [TestCase(false)]
+    [TestCase(true)]
+    public void SupplementaryUnicodeKeysFollowUtf8Order(bool fromDatabase)
+    {
+        string[] keys = ["key", "key\uE000", "key\U00010000", "key\U00010001", "key\U00010400"];
+        CraftHistory history = new(keys.Reverse().Select((key, index) =>
+            Craft(key, new(Future.Project, key)) with { Reagents = [new(9, index + 1, null)] }).ToArray(),
+            CraftDimensions.Empty);
+        using MemoryStream archive = new();
+        if (fromDatabase)
+        {
+            using Store store = new(_database);
+            Assert.That(store.WriteBatch(history).IsSuccessful, Is.True);
+            store.ReadHistorySnapshot((rows, token) => HistoryBundle.Write(archive, rows, token));
+        }
+        else
+        {
+            HistoryBundle.Write(archive, history);
+        }
+
+        archive.Position = 0;
+        using VerifiedHistoryBundle verified = VerifiedHistoryBundle.Stage(archive);
+        CraftObservation[] crafts = verified.ReadCrafts().ToArray();
+        Assert.That(crafts.Select(c => c.Identity.Observation), Is.EqualTo(keys));
+        Assert.That(crafts.Select(c => c.Reagents!.Single().AllocatedQuantity), Is.EqualTo(new long[] { 5, 4, 3, 2, 1 }));
+        if (fromDatabase)
+            Assert.That(verified.ReadDimensions().SelectMany(d => d.Characters).Select(c => c.Game.ProgressionTrack),
+                Is.EqualTo(keys));
+    }
+
     [Test]
     public async Task OverlappingHistoryEnrichesOnlyUnknownFactsAndKeepsExistingEvidence()
     {
@@ -205,6 +235,11 @@ public sealed class HistoryExchangeTests
     [TestCase("foreign", "not an Artisan Logbook history archive")]
     [TestCase("old Brotli", "not an Artisan Logbook history archive")]
     [TestCase("future version", "Unsupported history archive version")]
+    [TestCase("null manifest format", "manifest.json")]
+    [TestCase("null manifest datasets", "manifest.json")]
+    [TestCase("null manifest dataset", "manifest inventory")]
+    [TestCase("null manifest path", "manifest.json")]
+    [TestCase("null manifest hash", "manifest.json")]
     [TestCase("unknown entry", "Unexpected or duplicate ZIP entry")]
     [TestCase("duplicate entry", "duplicate ZIP entry")]
     [TestCase("traversal entry", "Unexpected or duplicate ZIP entry")]
@@ -236,6 +271,11 @@ public sealed class HistoryExchangeTests
             _ => RewriteArchive(valid, scenario)
         };
         File.WriteAllBytes(_bundle, invalid);
+        if (scenario.StartsWith("null manifest", StringComparison.Ordinal))
+        {
+            using MemoryStream archive = new(invalid);
+            Assert.That(HistoryBundle.HasCurrentVersionSignature(archive), Is.False);
+        }
 
         (int exit, string output) = await Run("history", "import", _bundle);
         Assert.That(exit, Is.EqualTo(ExitCodes.Rejected), output);
@@ -707,6 +747,21 @@ public sealed class HistoryExchangeTests
                 break;
             case "future version":
                 manifest["version"] = 2;
+                break;
+            case "null manifest format":
+                manifest["format"] = null;
+                break;
+            case "null manifest datasets":
+                manifest["datasets"] = null;
+                break;
+            case "null manifest dataset":
+                manifest["datasets"]![0] = null;
+                break;
+            case "null manifest path":
+                Dataset(craftsPath)["path"] = null;
+                break;
+            case "null manifest hash":
+                Dataset(craftsPath)["sha256"] = null;
                 break;
             case "unknown member":
                 craft["futureField"] = 1;
