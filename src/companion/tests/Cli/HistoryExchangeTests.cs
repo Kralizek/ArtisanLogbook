@@ -75,10 +75,7 @@ public sealed class HistoryExchangeTests
         {
             Reagents = [],
             Outputs = [],
-            InputsComplete = true,
-            OutputEvidence = [],
-            ConfigurationEvidence = [],
-            RecipeSchematicEvidence = []
+            InputsComplete = true
         };
         CraftDimensions dimensions = new([new(Retail, Character, "Test", "MAGE")],
             [new(Future, 7, "Other context"), new(Retail, 7, "Retail recipe", 3, "midnight", 5)],
@@ -113,9 +110,9 @@ public sealed class HistoryExchangeTests
             Assert.That(restoredPartial.Reagents, Is.Empty);
             Assert.That(restoredPartial.Outputs, Is.Empty);
             Assert.That(restoredPartial.OutputsComplete, Is.Null);
-            Assert.That(restoredPartial.OutputEvidence, Is.Empty);
-            Assert.That(restoredPartial.ConfigurationEvidence, Is.Empty);
-            Assert.That(restoredPartial.RecipeSchematicEvidence, Is.Empty);
+            Assert.That(restoredPartial.OutputEvidence, Is.Null);
+            Assert.That(restoredPartial.ConfigurationEvidence, Is.Null);
+            Assert.That(restoredPartial.RecipeSchematicEvidence, Is.Null);
             Assert.That(restored.Dimensions.Items, Does.Contain(dimensions.Items.Single()));
             Assert.That(restored.Dimensions.Recipes, Is.EquivalentTo(dimensions.Recipes));
             Assert.That(restored.Dimensions.RecipeReagentSlots.Single(s => s.Game == Retail).CandidateItemIds, Is.EqualTo(new[] { 6, 9 }));
@@ -220,6 +217,7 @@ public sealed class HistoryExchangeTests
     [TestCase("bad late dataset hash", "schematic-evidence.ndjson")]
     [TestCase("unknown parent", "Unknown craft reference")]
     [TestCase("unobserved children", "unobserved collection")]
+    [TestCase("invalid empty evidence", "An evidence collection cannot be empty")]
     [TestCase("invalid canonical quantity", "nonnegative")]
     [TestCase("missing final LF", "missing final LF")]
     public async Task RejectsInvalidBundlesBeforeOpeningTheDestination(string scenario, string diagnostic)
@@ -735,6 +733,10 @@ public sealed class HistoryExchangeTests
                 break;
             case "unobserved children":
                 craft["reagentsObserved"] = false;
+                Change(craftsPath, craft.ToJsonString() + "\n");
+                break;
+            case "invalid empty evidence":
+                craft["outputEvidenceObserved"] = true;
                 Change(craftsPath, craft.ToJsonString() + "\n");
                 break;
             case "invalid canonical quantity":

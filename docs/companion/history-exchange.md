@@ -108,7 +108,9 @@ contains `Craft` rows. The other five observation datasets contain
   observation association must resolve to a craft **in the archive**.
 - A craft's `*Observed` flag is `false` for an unknown collection, which
   must have no associated rows, and `true` for a known collection, which may
-  have zero rows. A zero measurement and an observed `false` are distinct
+  have zero rows for reagents and outputs. Present attached evidence
+  collections must contain evidence under the canonical model's validation
+  rules. A zero measurement and an observed `false` are distinct
   from unknown (`null`). A `false` completeness flag reports known
   incomplete coverage, independently of collection presence. Callbacks within
   one evidence record retain their original order. Configuration and schematic
