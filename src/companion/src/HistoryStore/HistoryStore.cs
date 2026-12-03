@@ -72,7 +72,7 @@ public sealed record CraftHistoryBatchWriteResult(
 /// <summary>Persists canonical craft observations in a local DuckDB database.</summary>
 public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
 {
-    private const int CurrentSchemaVersion = 2;
+    private const int CurrentSchemaVersion = 3;
     private const int EvidenceFormatVersion = 1;
     private const int UnknownDataSlotType = 0;
     private static readonly IReadOnlyDictionary<string, string[]> RequiredColumns =
@@ -344,7 +344,7 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
                 return new(DimensionWriteStatus.AlreadyPresent, existing, [], []);
             }
 
-            StoreDimensions(reconciled, transaction);
+            StoreDimensions(existing, reconciled, transaction);
             CraftDimensions persisted = ReadDimensions(transaction);
             operation.Token.ThrowIfCancellationRequested();
             transaction.Commit();
@@ -575,7 +575,7 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
 
     private const string IncompleteSchemaMessage =
         "The existing DuckDB file does not contain the complete supported Artisan Logbook schema. " +
-        "Erase it (artisanlogbook erase) and reimport SavedVariables to rebuild history.";
+        "Preserve the database for recovery; migration requires an intact supported schema.";
 
     private static bool InspectExistingDatabase(string databasePath)
     {
@@ -625,10 +625,13 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
             versionRows = reader.GetInt64(0);
             version = reader.GetInt32(1);
         }
-        if (versionRows != 1 || version != CurrentSchemaVersion)
+        if (versionRows != 1 || version is not (2 or CurrentSchemaVersion))
             throw new InvalidOperationException(
                 $"Database schema version {version} is unsupported; expected {CurrentSchemaVersion}. " +
-                "Use a new database path and reimport SavedVariables. Old development databases are not migrated.");
+                "Only schema v2 supports migration. Older development schemas are not migrated; preserve the database for recovery.");
+
+        if (version == CurrentSchemaVersion)
+            ValidateChangeSchema(connection);
 
         Dictionary<string, HashSet<string>> columns = new(StringComparer.OrdinalIgnoreCase);
         using (DbCommand command = connection.CreateCommand())
@@ -689,6 +692,8 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
         ValidateInitializedSchema(_writerConnection);
         AddMissingAdditiveColumns(_writerConnection);
         AddMissingCraftShortIds(_writerConnection);
+        if (_writerConnection.ExecuteScalar<int>("SELECT MAX(Version) FROM __HistoryStoreMigration") == 2)
+            MigrateChangeJournal();
     }
 
     private static void AddMissingCraftShortIds(DuckDBConnection connection)
@@ -877,7 +882,10 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
                 FOREIGN KEY (CraftKey) REFERENCES CraftIdentity(CraftKey),
                 CHECK (QualityKey = COALESCE(Quality, -1))
             )
-            """
+            """,
+            RevisionTableSql,
+            "INSERT INTO HistoryRevision VALUES (1, 0)",
+            ChangeTableSql
         ];
 
     private const string CraftReadSql = CraftHeaderSql + """
@@ -976,6 +984,7 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
         if (existing is null)
         {
             StoreObservation(observation, transaction, isUpdate: false);
+            RecordCraftChange(observation, transaction);
             return new(CraftWriteStatus.Inserted, observation, [], []);
         }
 
@@ -991,37 +1000,52 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
             return new(CraftWriteStatus.AlreadyPresent, existing, [], []);
 
         StoreObservation(reconciled, transaction, isUpdate: true);
+        RecordCraftChange(reconciled, transaction);
         return new(CraftWriteStatus.Enriched, reconciled, [], []) { PreviousObservation = existing };
     }
 
     private static (int Inserted, int Enriched) CountDimensionChanges(
         CraftDimensions existing,
-        CraftDimensions reconciled)
+        CraftDimensions reconciled,
+        Action<HistoryEntityType, GameContext, string, int?, int?>? record = null)
     {
         int inserted = 0;
         int enriched = 0;
 
-        void Count<T, TKey>(IEnumerable<T> before, IEnumerable<T> after, Func<T, TKey> key)
+        void Count<T, TKey>(IEnumerable<T> before, IEnumerable<T> after, Func<T, TKey> key,
+            HistoryEntityType kind, Func<T, GameContext> game, Func<T, string> canonicalKey,
+            Func<T, int?>? slotType = null, Func<T, int?>? slotIndex = null)
             where TKey : notnull
         {
             Dictionary<TKey, T> previous = before.ToDictionary(key);
             foreach (T item in after)
             {
-                if (!previous.TryGetValue(key(item), out T? prior))
+                bool added = !previous.TryGetValue(key(item), out T? prior);
+                bool changed = !added && !JsonSerializer.Serialize(prior, JsonOptions)
+                    .Equals(JsonSerializer.Serialize(item, JsonOptions), StringComparison.Ordinal);
+                if (added)
                     inserted++;
-                else if (!JsonSerializer.Serialize(prior, JsonOptions)
-                    .Equals(JsonSerializer.Serialize(item, JsonOptions), StringComparison.Ordinal))
+                else if (changed)
                     enriched++;
+                if (added || changed)
+                    record?.Invoke(kind, game(item), canonicalKey(item), slotType?.Invoke(item), slotIndex?.Invoke(item));
             }
         }
 
-        Count(existing.Characters, reconciled.Characters, x => (x.Game, x.Identity.Key));
-        Count(existing.Recipes, reconciled.Recipes, x => (x.Game, x.Id));
-        Count(existing.Professions, reconciled.Professions, x => (x.Game, x.Id));
-        Count(existing.Items, reconciled.Items, x => (x.Game, x.Id));
-        Count(existing.Expansions, reconciled.Expansions, x => (x.Game, x.Key));
+        Count(existing.Characters, reconciled.Characters, x => (x.Game, x.Identity.Key),
+            HistoryEntityType.Character, x => x.Game, x => x.Identity.Key);
+        Count(existing.Recipes, reconciled.Recipes, x => (x.Game, x.Id),
+            HistoryEntityType.Recipe, x => x.Game, x => x.Id.ToString(CultureInfo.InvariantCulture));
+        Count(existing.Professions, reconciled.Professions, x => (x.Game, x.Id),
+            HistoryEntityType.Profession, x => x.Game, x => x.Id.ToString(CultureInfo.InvariantCulture));
+        Count(existing.Items, reconciled.Items, x => (x.Game, x.Id),
+            HistoryEntityType.Item, x => x.Game, x => x.Id.ToString(CultureInfo.InvariantCulture));
+        Count(existing.Expansions, reconciled.Expansions, x => (x.Game, x.Key),
+            HistoryEntityType.Expansion, x => x.Game, x => x.Key);
         Count(existing.RecipeReagentSlots, reconciled.RecipeReagentSlots,
-            x => (x.Game, x.RecipeId, x.DataSlotType, x.DataSlotIndex));
+            x => (x.Game, x.RecipeId, x.DataSlotType, x.DataSlotIndex),
+            HistoryEntityType.RecipeReagentSlot, x => x.Game, x => x.RecipeId.ToString(CultureInfo.InvariantCulture),
+            x => x.DataSlotType is null ? UnknownDataSlotType : (int)x.DataSlotType + 1, x => x.DataSlotIndex);
         return (inserted, enriched);
     }
 
@@ -1035,7 +1059,7 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
         CraftDimensions reconciled = merge.History!.Dimensions;
         var (inserted, enriched) = CountDimensionChanges(existing, reconciled);
         if (inserted != 0 || enriched != 0)
-            StoreDimensions(reconciled, transaction, ensureReferences);
+            StoreDimensions(existing, reconciled, transaction, ensureReferences);
         return (merge, inserted, enriched);
     }
 
@@ -1280,8 +1304,10 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
         };
     }
 
-    private void StoreDimensions(CraftDimensions dimensions, DbTransaction transaction, bool ensureReferences = true)
+    private void StoreDimensions(CraftDimensions existing, CraftDimensions dimensions, DbTransaction transaction, bool ensureReferences = true)
     {
+        CountDimensionChanges(existing, dimensions, (kind, game, key, slotType, slotIndex) =>
+            RecordChange(kind, game, key, null, slotType, slotIndex, transaction));
         foreach (GameContext game in dimensions.Characters.Select(x => x.Game)
             .Concat(dimensions.Recipes.Select(x => x.Game))
             .Concat(dimensions.Professions.Select(x => x.Game))
@@ -1442,47 +1468,62 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
 
     private void EnsureCharacter(GameContext game, CharacterIdentity character, DbTransaction transaction)
     {
-        transaction.Connection!.Execute("""
+        string? inserted = transaction.Connection!.QuerySingleOrDefault<string>("""
             INSERT INTO Character (ContextKey, IdentityKey)
             VALUES ($ContextKey, $IdentityKey)
             ON CONFLICT DO NOTHING
+            RETURNING IdentityKey
             """, new { ContextKey = ContextKey(game), IdentityKey = character.Key }, transaction);
+        if (inserted is not null)
+            RecordChange(HistoryEntityType.Character, game, inserted, null, null, null, transaction);
     }
 
     private void EnsureRecipe(GameContext game, int recipeId, DbTransaction transaction)
     {
-        transaction.Connection!.Execute("""
+        int? inserted = transaction.Connection!.QuerySingleOrDefault<int?>("""
             INSERT INTO Recipe (ContextKey, RecipeId)
             VALUES ($ContextKey, $recipeId)
             ON CONFLICT DO NOTHING
+            RETURNING RecipeId
             """, new { ContextKey = ContextKey(game), recipeId }, transaction);
+        if (inserted is not null)
+            RecordChange(HistoryEntityType.Recipe, game, recipeId.ToString(CultureInfo.InvariantCulture), null, null, null, transaction);
     }
 
     private void EnsureProfession(GameContext game, int professionId, DbTransaction transaction)
     {
-        transaction.Connection!.Execute("""
+        int? inserted = transaction.Connection!.QuerySingleOrDefault<int?>("""
             INSERT INTO Profession (ContextKey, ProfessionId)
             VALUES ($ContextKey, $professionId)
             ON CONFLICT DO NOTHING
+            RETURNING ProfessionId
             """, new { ContextKey = ContextKey(game), professionId }, transaction);
+        if (inserted is not null)
+            RecordChange(HistoryEntityType.Profession, game, professionId.ToString(CultureInfo.InvariantCulture), null, null, null, transaction);
     }
 
     private void EnsureItem(GameContext game, int itemId, DbTransaction transaction)
     {
-        transaction.Connection!.Execute("""
+        int? inserted = transaction.Connection!.QuerySingleOrDefault<int?>("""
             INSERT INTO Item (ContextKey, ItemId)
             VALUES ($ContextKey, $itemId)
             ON CONFLICT DO NOTHING
+            RETURNING ItemId
             """, new { ContextKey = ContextKey(game), itemId }, transaction);
+        if (inserted is not null)
+            RecordChange(HistoryEntityType.Item, game, itemId.ToString(CultureInfo.InvariantCulture), null, null, null, transaction);
     }
 
     private void EnsureExpansion(GameContext game, string expansionKey, DbTransaction transaction)
     {
-        transaction.Connection!.Execute("""
+        string? inserted = transaction.Connection!.QuerySingleOrDefault<string>("""
             INSERT INTO Expansion (ContextKey, ExpansionKey)
             VALUES ($ContextKey, $expansionKey)
             ON CONFLICT DO NOTHING
+            RETURNING ExpansionKey
             """, new { ContextKey = ContextKey(game), expansionKey }, transaction);
+        if (inserted is not null)
+            RecordChange(HistoryEntityType.Expansion, game, inserted, null, null, null, transaction);
     }
 
     private static object CraftValues(CraftObservation observation, long craftKey) => new

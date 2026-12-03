@@ -1,6 +1,6 @@
 # Companion History Store
 
-`HistoryStore` is the C03 authoritative local history store. It uses embedded DuckDB and the database-independent C01/C02 contracts in Core. The host supplies a database file path; a writer creates its parent directory and initializes the complete schema v2 directly. Existing files are first inspected read-only and accepted for writing only when they have the complete supported schema; schema creation and its version marker commit atomically only for a new or genuinely empty database. Foreign and unsupported files are rejected without modification. Old C03 development databases are unsupported; select a new database path and reimport SavedVariables. Dispose the store to drain reads and close its connections. Writes on one store instance are serialized, while reads own independent connections; callers should use a single writer per database because separate instances do not coordinate writes.
+`HistoryStore` is the C03 authoritative local history store. It uses embedded DuckDB and the database-independent C01/C02 contracts in Core. The host supplies a database file path; a writer creates its parent directory and initializes the complete schema v3 directly. Existing files are first inspected read-only. Intact schema-v2 files migrate non-destructively, with existing history backfilled into the durable change journal; foreign and unsupported files are rejected without modification. Schema creation or journal migration and its version marker commit atomically. Dispose the store to drain reads and close its connections. Writes on one store instance are serialized, while reads own independent connections; callers should use a single writer per database because separate instances do not coordinate writes.
 
 ## Connections, consistency, and shutdown
 
@@ -8,7 +8,10 @@ The store keeps one dedicated writer connection alive for its entire lifetime.
 `Write`, `WriteBatch`, and `WriteDimensions` share this connection under a
 `System.Threading.Lock`; their reconciliation rules and transaction boundaries
 are unchanged. Schema initialization/validation finishes before the constructor
-returns. No migration or schema change is required for existing schema-v2 files.
+returns. Schema-v2 files are upgraded on writable open; read-only opens never migrate.
+`GetCurrentRevision` and `ReadChangesSince` expose durable local revisions and
+bounded canonical change pages. See the [change tracking contract](../../../../docs/companion/history-changes.md)
+for allocation, migration/bootstrap, pagination and snapshot guarantees.
 
 `Read`, `ReadAll`, `ReadHistory`, `ReadDimensions`, `ReadStatus`, `QueryCrafts`, and `SchemaVersion` each open
 and dispose their own connection. No connection is exposed to callers or shared
@@ -345,7 +348,7 @@ ReadAll 4,066 ms; 500 open/count/dispose 266 ms; 500 reused counts 237 ms;
 single shared-environment sample, not a new statistical comparison; the original
 results above are preserved.
 
-## Physical schema (version 2)
+## Physical schema (version 3)
 
 The initial schema persists every current `CraftDimensions` collection, canonical observations, and slot-level recipe requirements:
 
@@ -362,6 +365,8 @@ The initial schema persists every current `CraftDimensions` collection, canonica
 | `Craft` | Mutable craft attributes, context, character/recipe IDs, recorded timestamp, tri-state outcomes/completeness, and versioned provenance/evidence JSON. |
 | `CraftReagent` | Craft × item allocations, returned quantities and the nullable slot `Role` (C01 `RecipeReagentType`) identified by that craft's own evidence. Returned decimals are invariant text to preserve .NET decimal precision and scale. |
 | `CraftOutput` | Craft × item × quality output facts, including nullable quality and quantity. |
+| `HistoryRevision` | Transactional singleton local revision allocator. |
+| `HistoryChange` | Revision-ordered canonical entity identities; no duplicate fact payloads. |
 
 `CraftIdentity` keeps C01/C02 identity separate from the database surrogate. `Craft` holds the mutable payload and references the immutable identity key; reagent and output rows have physical foreign keys to that key. This avoids DuckDB's limitation that a referenced parent row cannot be updated: the store can transactionally replace child facts and enrich `Craft` without changing the referenced identity. Insert and enrichment failures roll back the parent, dimensions, and all child facts. Tests verify FK rejection of orphan children and rollback after child insertion failures.
 
@@ -379,7 +384,9 @@ These transient reporting facts do not add database records, reads, schema
 changes, or new reconciliation/identity rules.
 
 The internal `__HistoryStoreMigration` table records the initialized schema
-version. No compatibility migrations are provided for old development databases.
+version. Schema v2 migrates to v3 by backfilling existing canonical identities
+into `HistoryChange` and initializing the transactional `HistoryRevision` row.
+No compatibility migrations are provided for earlier development databases.
 Unsupported schemas are rejected, not deleted or overwritten. Provenance,
 callback evidence, and configuration evidence retain their C01 typed payloads
 and versioned JSON representation.
