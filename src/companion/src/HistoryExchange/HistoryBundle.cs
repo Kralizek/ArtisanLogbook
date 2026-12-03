@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
@@ -46,6 +47,10 @@ public static class HistoryBundle
     };
 
     internal static readonly UTF8Encoding Utf8 = new(false, true);
+    private static readonly JsonSerializerOptions StreamingJson = new(Json)
+    {
+        Converters = { new SegmentedStringConverter() }
+    };
     internal sealed record Dataset(string Path, long RecordCount, long UncompressedLength, string Sha256);
     internal sealed record Manifest(string Format, int Version, Dataset[] Datasets);
 
@@ -77,23 +82,19 @@ public static class HistoryBundle
 
         long Add<T>(string name, IEnumerable<T> records)
         {
-            long count = 0, bytes = 0;
+            long count = 0;
             using Stream stream = CreateEntry(archive, name).Open();
             using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            RecordWriter output = new(stream, hash, name, cancellationToken);
             foreach (T record in records)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                byte[] line = JsonSerializer.SerializeToUtf8Bytes(record, Json);
-                if (line.Length > MaximumRowBytes)
-                    throw new InvalidDataException($"A record in '{name}' exceeds the 128 MiB NDJSON record limit.");
-                stream.Write(line);
+                output.Serialize(record);
                 stream.Write("\n"u8);
-                hash.AppendData(line);
                 hash.AppendData("\n"u8);
-                bytes += line.LongLength + 1;
                 count++;
             }
-            manifest.Add(new(name, count, bytes, Convert.ToHexStringLower(hash.GetHashAndReset())));
+            manifest.Add(new(name, count, output.BytesWritten + count, Convert.ToHexStringLower(hash.GetHashAndReset())));
             return count;
         }
     }
@@ -114,9 +115,9 @@ public static class HistoryBundle
             crafts,
             Children(c => c.Reagents?.OrderBy(r => r.ItemId)),
             Children(c => c.Outputs?.OrderBy(o => o.ItemId).ThenBy(o => o.Quality)),
-            Children(c => EvidenceOrder(c.OutputEvidence, CallbackEvidence.From)),
-            Children(c => EvidenceOrder(c.ConfigurationEvidence, ConfigurationRow)),
-            Children(c => EvidenceOrder(c.RecipeSchematicEvidence, SchematicRow))), cancellationToken);
+            Children(c => EvidenceOrder(c.Identity, c.OutputEvidence, CallbackEvidence.From, Callbacks, cancellationToken)),
+            Children(c => EvidenceOrder(c.Identity, c.ConfigurationEvidence, ConfigurationRow, Configurations, cancellationToken)),
+            Children(c => EvidenceOrder(c.Identity, c.RecipeSchematicEvidence, SchematicRow, Schematics, cancellationToken))), cancellationToken);
 
         IEnumerable<(CraftIdentity, T)> Children<T>(Func<CraftObservation, IEnumerable<T>?> select) =>
             crafts.SelectMany(c => (select(c) ?? []).Select(x => (c.Identity, x)));
@@ -218,8 +219,73 @@ public static class HistoryBundle
     private static IOrderedEnumerable<T> ByGame<T>(IEnumerable<T> rows, Func<T, GameContext> game) =>
         rows.OrderBy(game, Comparer<GameContext>.Create(CompareGame));
 
-    private static IEnumerable<T>? EvidenceOrder<T, TWire>(IEnumerable<T>? rows, Func<T, TWire> map) =>
-        rows?.OrderBy(r => JsonSerializer.Serialize(map(r), Json), StringComparer.Ordinal);
+    private static IEnumerable<T>? EvidenceOrder<T, TWire>(CraftIdentity identity, IEnumerable<T>? rows, Func<T, TWire> map,
+        string name, CancellationToken token) where TWire : class =>
+        rows?.OrderBy(r =>
+        {
+            TWire value = map(r);
+            // Sorting this small-subset overload also serializes evidence; validate before allocating its key.
+            new RecordWriter(Stream.Null, null, name, token).Serialize(new Association<TWire>(Identity.From(identity), value));
+            return JsonSerializer.Serialize(value, Json);
+        }, StringComparer.Ordinal);
+
+    private sealed class RecordWriter(Stream stream, IncrementalHash? hash, string name, CancellationToken token) : IBufferWriter<byte>
+    {
+        private byte[] _buffer = new byte[32 * 1024];
+        private int _rowBytes;
+        public long BytesWritten { get; private set; }
+
+        public void Serialize<T>(T record)
+        {
+            _rowBytes = 0;
+            using Utf8JsonWriter writer = new(this, new JsonWriterOptions { MaxDepth = Json.MaxDepth });
+            JsonSerializer.Serialize(writer, record, StreamingJson);
+            writer.Flush();
+        }
+
+        public void Advance(int count)
+        {
+            token.ThrowIfCancellationRequested();
+            if (count > MaximumRowBytes - _rowBytes)
+                throw TooLarge();
+            ReadOnlySpan<byte> bytes = _buffer.AsSpan(0, count);
+            stream.Write(bytes);
+            hash?.AppendData(bytes);
+            _rowBytes += count;
+            BytesWritten += count;
+        }
+
+        public Memory<byte> GetMemory(int sizeHint = 0)
+        {
+            if (sizeHint > MaximumRowBytes)
+                throw TooLarge();
+            if (sizeHint > _buffer.Length)
+                Array.Resize(ref _buffer, sizeHint);
+            return _buffer;
+        }
+
+        public Span<byte> GetSpan(int sizeHint = 0) => GetMemory(sizeHint).Span;
+
+        private InvalidDataException TooLarge() =>
+            new($"A record in '{name}' exceeds the 128 MiB NDJSON record limit.");
+    }
+
+    private sealed class SegmentedStringConverter : JsonConverter<string>
+    {
+        public override string? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+            reader.GetString();
+
+        public override void Write(Utf8JsonWriter writer, string value, JsonSerializerOptions options)
+        {
+            ReadOnlySpan<char> remaining = value;
+            while (remaining.Length > 4096)
+            {
+                writer.WriteStringValueSegment(remaining[..4096], isFinalSegment: false);
+                remaining = remaining[4096..];
+            }
+            writer.WriteStringValueSegment(remaining, isFinalSegment: true);
+        }
+    }
 
     private static Configuration ConfigurationRow(CraftConfigurationEvidence e) => new(e.SourceId, e.LocalKey, e.Payload);
     private static Schematic SchematicRow(CraftRecipeSchematicEvidence e) => new(e.SourceId, e.Payload);

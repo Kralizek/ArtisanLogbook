@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
@@ -449,6 +450,95 @@ public sealed class HistoryExchangeTests
             Assert.That(Task.Run(() => store.WriteBatch(new([original with { Outputs = [new(5, null, 3)] }, later],
                 CraftDimensions.Empty))).GetAwaiter().GetResult().IsSuccessful, Is.True);
         }
+    }
+
+    [Test]
+    public void StreamedStringsKeepTheExistingJsonEncodingAcrossSegmentBoundaries()
+    {
+        string payload = new string('x', 4095) + "\U00010000" + new string('y', 4095) +
+            "\n\"\\\u0001\u00e9\uD800";
+        CraftObservation craft = Craft("segments", Retail) with
+        {
+            ConfigurationEvidence = [new("source", null, payload)]
+        };
+        using MemoryStream input = new(Encode(new([craft], CraftDimensions.Empty)));
+        using ZipArchive archive = new(input, ZipArchiveMode.Read);
+        using StreamReader reader = new(archive.GetEntry("observations/configuration-evidence.ndjson")!.Open());
+        string expected = JsonSerializer.Serialize(new
+        {
+            identity = new { origin = craft.Identity.Origin, observation = craft.Identity.Observation },
+            value = new { sourceId = "source", localKey = (long?)null, payload }
+        }) + "\n";
+        Assert.That(reader.ReadToEnd(), Is.EqualTo(expected));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void OversizedEvidenceIsRejectedDuringSerializationWithoutAllocatingTheRecord(bool fromSnapshot)
+    {
+        string payload = new('\u0001', 128 * 1024 * 1024 / 6 + 1);
+        CraftObservation craft = Craft("oversized", Retail) with
+        {
+            ConfigurationEvidence = [new("source", null, "small")]
+        };
+        using Store store = new(_database);
+        Assert.That(store.Write(craft).IsSuccessful, Is.True);
+        byte[] previous = Encode(CraftHistory.Empty);
+        File.WriteAllBytes(_bundle, previous);
+
+        long baseline = GC.GetAllocatedBytesForCurrentThread();
+        InvalidDataException? error = Assert.Throws<InvalidDataException>(() =>
+            HistoryBundleFile.WriteAtomically(_bundle, output =>
+            {
+                if (fromSnapshot)
+                    store.ReadHistorySnapshot((rows, token) => HistoryBundle.Write(output, rows with
+                    {
+                        ConfigurationEvidence = rows.ConfigurationEvidence.Select(row =>
+                            (row.Identity, row.Value with { Payload = payload }))
+                    }, token));
+                else
+                    HistoryBundle.Write(output, new CraftHistory(
+                        [craft with { ConfigurationEvidence = [new("source", null, payload)] }], CraftDimensions.Empty));
+            }));
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - baseline;
+        TestContext.WriteLine($"Allocated while rejecting oversized evidence: {allocated:N0} bytes.");
+        Assert.Multiple(() =>
+        {
+            Assert.That(error!.Message, Does.Contain("observations/configuration-evidence.ndjson").And.Contain("128 MiB"));
+            Assert.That(allocated, Is.LessThan(16L * 1024 * 1024));
+            Assert.That(File.ReadAllBytes(_bundle), Is.EqualTo(previous));
+            Assert.That(Directory.EnumerateFiles(_directory, "*.tmp"), Is.Empty);
+            Assert.That(store.Read(craft.Identity), Is.EqualTo(craft));
+        });
+    }
+
+    [TestCase(0)]
+    [TestCase(1)]
+    public void RecordLimitCountsEncodedBytesAndExcludesTheLineTerminator(int excessBytes)
+    {
+        const int limit = 128 * 1024 * 1024;
+        int overhead = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            game = new { project = 1, progressionTrack = (string?)null },
+            key = Character.Key,
+            name = "",
+            classFile = (string?)null
+        }).Length;
+        int payloadBytes = limit - overhead + excessBytes;
+        string name = new string('\u0001', payloadBytes / 6) + new string('x', payloadBytes % 6);
+        CanonicalHistoryRows rows = new([new(Retail, Character, name)], [], [], [], [], [], [], [], [], [], [], []);
+        using FileStream output = File.Create(_bundle);
+        if (excessBytes != 0)
+        {
+            Assert.Throws<InvalidDataException>(() => HistoryBundle.Write(output, rows));
+            return;
+        }
+
+        Assert.That(HistoryBundle.Write(output, rows), Is.Zero);
+        output.Close();
+        using FileStream input = File.OpenRead(_bundle);
+        using ZipArchive archive = new(input, ZipArchiveMode.Read);
+        Assert.That(archive.GetEntry("dimensions/characters.ndjson")!.Length, Is.EqualTo(limit + 1L));
     }
 
     [Test]

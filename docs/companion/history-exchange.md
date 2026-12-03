@@ -145,8 +145,10 @@ cancellation before commit rolls back the entire import, including dimensions.
 Reimports are idempotent and can enrich unknown facts. The source is not rewritten.
 
 There is no aggregate archive byte or row limit. Each NDJSON record may contain
-up to 128 MiB of UTF-8 JSON, excluding its LF. Companion holds stream buffers
-and one craft and its associated rows when reconstructing observations; DuckDB
+up to 128 MiB of UTF-8 JSON, excluding its LF. Export enforces this limit while
+serializing, including string escaping, without allocating a complete encoded
+record. Companion holds stream buffers and one craft and its associated rows
+when reconstructing observations; DuckDB
 has its own query, index, transaction and spill storage requirements. Allow
 space for the compressed temporary copy on import, and for database growth,
 DuckDB temporary files and transaction storage. ZIP64 and filesystem/platform
