@@ -48,10 +48,10 @@ public static class CompanionCommandApp
             {
                 history.SetDescription("Transfer canonical crafting history offline.");
                 history.AddCommand<HistoryExportCommand>("export")
-                    .WithDescription("Export a read-only history snapshot to a portable bundle.")
+                    .WithDescription("Stream a read-only history snapshot to a portable ZIP archive.")
                     .WithExample(["history", "export", "crafts.alhistory"]);
                 history.AddCommand<HistoryImportCommand>("import")
-                    .WithDescription("Merge a portable history bundle into the local history database.")
+                    .WithDescription("Verify a portable history archive and merge it into the local database.")
                     .WithExample(["history", "import", "crafts.alhistory"]);
             });
             config.AddCommand<StatusCommand>("status")

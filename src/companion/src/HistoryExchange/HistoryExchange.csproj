@@ -5,6 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="SharpZipLib" />
     <ProjectReference Include="../Core/Core.csproj" />
   </ItemGroup>
 </Project>

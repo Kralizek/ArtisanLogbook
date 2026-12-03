@@ -463,26 +463,29 @@ artisanlogbook history import crafts.alhistory --database another-history.duckdb
 
 Stop `serve` (or any other Companion/DuckDB writer) on the selected database
 before running either command. Both commands use the [shared history
-database](#database-location) by default and accept `--database <PATH>`. Bundle
+database](#database-location) by default and accept `--database <PATH>`. Archive
 paths are relative to the working directory unless absolute.
 
 Export reads the existing database without creating or changing it. It writes
-one committed snapshot across all game contexts. Use a `.alhistory` filename
+one committed snapshot across all game contexts as a ZIP of streaming NDJSON
+datasets. Use a `.alhistory` filename
 in an existing directory. An existing file is eligible for replacement only
-if it has the current history-bundle version signature; the new file is
+if it is identifiable as a current v1 history ZIP; the new file is
 written and flushed before same-directory atomic replacement on filesystems
 that support it.
 
-Import reads the bundle and merges it into the selected history database,
-creating the database if needed. A database override does not require a
-specific extension, but must not point at the bundle, SavedVariables, or
+Import verifies a private temporary copy of the archive before opening the
+selected history database, then merges it in one transaction. A database
+override does not require a specific extension, but must not point at the archive, SavedVariables, or
 reserved Companion settings and state files. The summary distinguishes
 inserted, enriched, and already-present crafts. Dimension counts cover
-explicit bundle metadata, not placeholders created for craft references.
+explicit archive metadata, not placeholders created for craft references.
 A rejected import commits no craft or dimension changes. Use the reported
 craft ID and field (or dimension key) to investigate conflicts. For uncertain
 legacy lineage, keep both sources and inspect them in
 separate databases rather than assuming matching IDs identify the same craft.
+Ctrl+C cancels the transfer before final rename or commit. Development-only v1
+Brotli bundles are incompatible; re-export them from their source database.
 
 `artisanlogbook import` still imports WoW SavedVariables; neither `history`
 command reads them as history or writes them. There is no cloud transport, and
