@@ -45,7 +45,7 @@ public sealed class HistoryStoreStatusTests
         HistoryStoreStatus status = store.ReadStatus();
         Assert.Multiple(() =>
         {
-            Assert.That(status.SchemaVersion, Is.EqualTo(2));
+            Assert.That(status.SchemaVersion, Is.EqualTo(3));
             Assert.That(status.TotalCraftCount, Is.Zero);
             Assert.That(status.OldestCraft, Is.Null);
             Assert.That(status.NewestCraft, Is.Null);
@@ -113,7 +113,7 @@ public sealed class HistoryStoreStatusTests
         }
 
         using Store store = new(_database);
-        Assert.That(store.ReadStatus().SchemaVersion, Is.EqualTo(2));
+        Assert.That(store.ReadStatus().SchemaVersion, Is.EqualTo(3));
     }
 
     [Test]

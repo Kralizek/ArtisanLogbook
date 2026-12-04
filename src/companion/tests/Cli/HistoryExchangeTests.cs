@@ -120,9 +120,18 @@ public sealed class HistoryExchangeTests
             Assert.That(File.ReadAllBytes(source), Is.EqualTo(sourceBefore));
         });
 
+        long importedRevision;
+        using (Store imported = new(_database, readOnly: true))
+        {
+            importedRevision = imported.GetCurrentRevision();
+            Assert.That(imported.ReadChangesSince(0).History.Crafts.Select(c => c.Identity),
+                Is.EquivalentTo(new[] { detailed.Identity, partial.Identity }));
+        }
         (exit, output) = await Run("history", "import", _bundle);
         Assert.That(exit, Is.Zero, output);
         Assert.That(output, Does.Contain("Inserted crafts: 0; already present: 2; enriched: 0"));
+        using (Store replayed = new(_database, readOnly: true))
+            Assert.That(replayed.GetCurrentRevision(), Is.EqualTo(importedRevision));
         string secondBundle = Path.Combine(_directory, "restored.alhistory");
         Assert.That((await Run("history", "export", secondBundle)).Exit, Is.Zero);
         Assert.That(File.ReadAllBytes(secondBundle), Is.EqualTo(File.ReadAllBytes(_bundle)));

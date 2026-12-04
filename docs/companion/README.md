@@ -16,6 +16,7 @@ long-running local application through `serve`.
 ## Technical reference
 
 - [Component and capability catalog](components.md) — frozen C01–C15 and CAP-01–CAP-27 responsibilities; implementation terminology and boundaries.
+- [Durable history changes](history-changes.md) — C03 revisions, migration baseline, incremental pages and snapshot consistency for C08.
 
 Implementation-facing contracts remain close to the source:
 
