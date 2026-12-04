@@ -493,6 +493,54 @@ settings, pins, hidden items, saved investigations, and monitoring state are
 not transferred. See the [format specification](history-exchange.md) for v1
 limits, compatibility, and legacy identity caveats.
 
+## Synchronization
+
+`sync` incrementally synchronizes this installation's history with other
+installations through a shared, **trusted** directory. Each installation
+publishes immutable batches of its own changes and imports the batches of
+others. See [incremental synchronization](synchronization.md) for the protocol,
+guarantees and security model.
+
+```sh
+artisanlogbook sync --directory /mnt/shared/artisan-sync
+artisanlogbook sync --directory ../shared --database another-history.duckdb
+artisanlogbook sync status
+```
+
+`--directory` is required and must already exist. Use the same directory on
+every computer, for example a mounted local or network folder. Stop `serve`
+(or any other DuckDB writer) first. `--database` selects the history database
+as for other commands. `--target-batch-mib <1-1024>` sets the target archive
+size of published batches (default 8); a single larger record is still
+published. `--reinitialize` is needed only to start a new namespace in a
+previously used directory whose marker file is missing. Without it, a missing
+marker is treated as an unmounted or incomplete location and nothing is
+published.
+
+The summary reports:
+
+- published batches and changes;
+- imported batches, canonical changes and inserted, enriched and already-present
+  crafts and dimensions;
+- conflicting, rejected, gapped and incomplete batches;
+- pending prepared batches and unpublished changes;
+- the publication and per-stream consumption checkpoints.
+
+Run `sync` again until it completes cleanly after other computers have
+published. Ctrl+C stops at a safe point; rerunning resumes without losing
+prepared work.
+
+`sync status` reads only local synchronization state (it opens neither the
+history database nor the shared directory). It prints:
+
+- the device ID and bound locations;
+- publication streams and pending batches;
+- consumption checkpoints;
+- recorded issues.
+
+Synchronization state lives under the data directory in `synchronization/`. Do
+not copy it to another installation. Synchronization never runs automatically.
+
 ## Status
 
 Status reports existence, schema version, total canonical craft count, oldest
@@ -536,15 +584,15 @@ first if you may need it.
 
 | Code | Meaning |
 |---|---|
-| 0 | Successful init/import/history import/history export/status/erase/help/version, clean serve shutdown; also canceled init/erase and missing-database status/erase |
+| 0 | Successful init/import/history import/history export/status/erase/help/version, completed sync or sync status, clean serve shutdown; also canceled init/erase and missing-database status/erase |
 | 1 | CLI parsing/settings-validation error, missing installation configuration, noninteractive init, or noninteractive erase without `--yes` |
-| 2 | Import rejected: malformed/unsupported source, validation, or conflict |
-| 3 | Failed operation: source read, permissions, database/lock/schema/configuration failure, no ledgers, or incomplete discovery |
+| 2 | Import rejected: malformed/unsupported source, validation, or conflict; sync completed with outstanding conflicts, rejected, gapped or incomplete batches, or an unsupported shared directory |
+| 3 | Failed operation: source read, permissions, database/lock/schema/configuration failure, no ledgers, incomplete discovery, or unavailable synchronization storage |
 
 ## Operational boundaries
 
 Only `serve` starts the local application host and can monitor source files.
-No command synchronizes automatically or recovers aggregate-only history that
+Synchronization runs only through `sync`. No command synchronizes automatically or recovers aggregate-only history that
 has already lost per-craft detail. Only one process should write to a DuckDB file at a time.
 Do not delete a database's write-ahead log to resolve a lock; use `erase` only
 to discard history intentionally.

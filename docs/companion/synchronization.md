@@ -1,0 +1,367 @@
+# Incremental synchronization
+
+C08 synchronizes independently evolving Companion histories through shared
+storage. Each installation publishes **immutable, append-only batches** of its
+own C03 changes and imports other installations' batches through the existing
+C15 verification and C07/C02 reconciliation path. The shared location is a
+transport and replica. It is not a second history model: there is no shared
+"current history" file, no last-writer-wins rule and no new archive format.
+
+The first storage provider (C05) is a local or mounted directory.
+Synchronization runs only when invoked with
+[`artisanlogbook sync`](cli.md#synchronization); `serve` never starts it.
+
+```text
+PC A: C03 journal -> C08 publisher --\                /--> C08 consumer -> C07/C02 -> PC B C03
+                                       > C05 storage <
+PC B: C03 journal -> C08 publisher --/                \--> C08 consumer -> C07/C02 -> PC A C03
+```
+
+## Identities
+
+| Identity | Owner and lifetime |
+| --- | --- |
+| Device | Random GUID created on the first synchronization and stored in local synchronization state. It identifies the publishing installation. |
+| Database | Random GUID stored in the C03 `HistoryDatabase` table. It is created with the database, or added when a writer first opens an older database. A copied or restored file keeps it; a new or erased database gets a new one. |
+| Namespace | Random GUID in the shared location's marker file. It is created by the first installation that synchronizes with an empty location. Each installation binds the location's full path to the namespace it saw. |
+| Stream | Random GUID for one publication sequence of one (device, namespace, database) incarnation. Revisions are ordered only within one stream. |
+| Batch | (stream, sequence), where sequence is a 1-based contiguous number within the stream. |
+
+Revisions from different databases are never compared. Consumption cursors are
+kept per (namespace, local database, remote stream). Two devices holding copies
+of the same DuckDB file publish separate streams, because each device creates
+its own stream.
+
+The database ID is the only C03 change. It is an additive singleton table,
+created in the writer's bootstrap, and leaves the schema version unchanged.
+Read-only opens of a database that has never had a writer report that it has no
+identity yet. `HistoryStore.GetDatabaseId()` exposes the identity.
+
+### Replaced, restored and cloned state
+
+- **New or erased database.** It has a new database ID, so it gets a new
+  publication stream and fresh consumption cursors from sequence 1. Earlier
+  checkpoints belong to the old ID and cannot skip the new database's history.
+  Remote batches, including those of this installation's earlier streams, are
+  imported into it again.
+- **Restored or rolled-back database (same ID).** Revision numbers and journal
+  entries cannot detect this: a restored copy that records the same crafts
+  again reaches the same revisions with identical journal entries, possibly
+  with different facts. Instead, C08 records a C03 [revision
+  mark](history-changes.md#revision-marks), a random token stored in the
+  database for its current revision, in the same local transaction as every
+  outbox entry and every consumption-cursor advance. The latest mark is this
+  database's **anchor**. It is taken after the history it covers: after an
+  import commits, and at or after the end of a prepared range. So every
+  publication and consumption checkpoint refers to history at or before the
+  anchor. Before each cycle uses its checkpoints, the database must still
+  contain the anchor. A file only contains it if it descends from the state
+  in which the mark was written, and so holds the same revisions through it.
+  Otherwise the stream is retired, the database's consumption cursors, issues
+  and anchor are reset, remote batches are replayed into it, and its history is
+  published again in a new stream from revision zero. A warning reports this.
+  The check can retire a stream unnecessarily, for example after restoring a
+  backup taken just before an anchor was written. That only republishes
+  history; it never skips any.
+- **Cloned installation (database and synchronization state copied).** Both
+  copies share a device ID and streams. Before excluding its own stream from
+  discovery, a copy checks for remote descriptors beyond its publication
+  checkpoint. An exact match for its pending descriptor is normal crash
+  recovery; any further sequence or a mismatch indicates divergence. This
+  detects advancement even if the copy has no local changes. A collision
+  during publication also triggers a fork and never overwrites remote bytes.
+  The copy takes a new device ID and atomically retires all its old publication
+  streams and pending entries, across namespaces and databases. It starts
+  each replacement stream from revision zero when next synchronizing that
+  database and namespace. Consumption cursors remain valid, and batches in
+  the old streams are consumed normally.
+
+## Protocol v1 and storage layout
+
+```text
+<root>/artisan-logbook-sync.json                     namespace marker
+<root>/streams/<stream-guid-N>/000000000001.alhistory  C15 v1 payload
+<root>/streams/<stream-guid-N>/000000000001.json       batch descriptor (commit marker)
+<root>/streams/<stream-guid-N>/000000000002.alhistory
+...
+```
+
+Each publisher writes only inside its own stream folder. There is no shared
+counter, and no wall-clock time is used for ordering or correctness.
+
+The **marker** is UTF-8 JSON:
+
+```json
+{ "format": "ArtisanLogbookSync", "version": 1, "kind": "namespace", "namespace": "<guid>" }
+```
+
+The **descriptor** of each batch is written after its payload:
+
+```json
+{
+  "format": "ArtisanLogbookSync", "version": 1, "kind": "batch",
+  "namespace": "<guid>", "device": "<guid>", "database": "<guid>", "stream": "<guid>",
+  "sequence": 3, "fromRevision": 120, "throughRevision": 180,
+  "payload": { "format": "alhistory-v1", "length": 48213, "sha256": "<64 lowercase hex>" }
+}
+```
+
+- The batch covers the publisher's revisions in `(fromRevision, throughRevision]`.
+  Sequence 1 starts at revision 0, and each batch starts where its predecessor
+  ended.
+- Metadata is limited to 16 KiB and decoded strictly. Readers reject unknown
+  versions, kinds or members, missing members, malformed GUIDs, ranges and
+  digests, a namespace or location mismatch, and a change of publisher within a
+  stream. They do not guess compatibility.
+- The payload is an unmodified [C15 v1 archive](history-exchange.md) of the
+  current canonical crafts and dimensions named by the batch's journal entries.
+  Synchronization metadata is never added to canonical records.
+- A batch and its files are immutable once published.
+
+## Publication
+
+1. **Fix the window.** Capture the current revision as the upper bound. Changes
+   committed during the cycle get later revisions and are published by the next
+   cycle.
+2. **Flush.** Complete any pending publication from an earlier, interrupted
+   cycle (see below).
+3. **Read a page.** Read `ReadChangesSince(published, pageSize, throughRevision:
+   upper)` and serialize its `History` with the C15 codec to a private outbox
+   file.
+4. **Size the batch.** If the archive exceeds the target size (default 8 MiB)
+   and the page has more than one journal entry, halve the page and retry.
+   Canonical records are never split. A single entry that is still larger is
+   published alone as an oversized batch and counted in the summary; it is
+   never skipped. Small batches let the page size grow again, up to the C03
+   page maximum.
+5. **Record the outbox entry.** Durably record the batch identity, revision
+   range, payload length, SHA-256 and exact descriptor bytes before any remote
+   write, together with a new anchor (a C03 mark of the current revision).
+6. **Publish.** Publish the payload with publish-if-absent, then the descriptor
+   with publish-if-absent. If an object already exists, verify it against the
+   recorded length and digest, or compare its bytes exactly; it is never
+   replaced.
+7. **Advance.** In one local transaction, advance the checkpoint to
+   `throughRevision`, move to the next sequence and remove the outbox entry.
+
+**Guarantee:** the publication checkpoint never advances before both the
+payload and the descriptor are published and verified. An unpublished range
+stays eligible for retry. Retrying always publishes the prepared bytes, never a
+fresh serialization of a range that may have been enriched since, so a sequence
+can never be published with two different contents.
+
+Changes learned from remote imports are journaled when they change local
+canonical state, and they are published like any other change. This lets
+A → B → C deliver A's facts to C even if C never reads A's stream. Each learner
+republishes such facts once. Echo loops cannot occur because:
+
+- replaying an already-present observation creates no revision;
+- repeated compatible imports are no-ops;
+- published revisions are never published again.
+
+## Consumption
+
+For each remote stream other than the local active stream, in a
+deterministically sorted order (listing order has no meaning):
+
+1. List descriptors with a sequence greater than the cursor. The next one must
+   be exactly `cursor + 1`. A missing sequence is reported as a **gap**, and
+   later batches of that stream wait. Gaps are never skipped.
+2. Decode and validate the descriptor against its location, the namespace, the
+   cursor's revision and the stream's publisher. Check the listed payload
+   length.
+3. Stream the payload once into `VerifiedHistoryBundle.Stage`, which builds a
+   private verified copy, while checking the declared length and SHA-256.
+4. Import with `CompanionImportService.ImportStagedHistory` in a single C03
+   transaction.
+5. Only after the import commits, advance the cursor to (sequence,
+   throughRevision).
+
+**Guarantee:** a batch is never marked consumed before its canonical import
+commits.
+
+The following problems stop that stream at the affected batch, record a
+persistent issue and are retried on every later cycle:
+
+- invalid metadata;
+- a corrupt or mismatching payload;
+- a validation failure;
+- a C02 **conflict** between contradictory known facts. A late conflict rolls
+  back the whole batch.
+
+Unrelated local history and other streams are unaffected. A descriptor without
+its payload is reported as incomplete; the stream waits rather than skipping
+it. Conflicts are never resolved automatically. Diagnostics name the stream,
+sequence, publishing device, craft identity or dimension key, and reason. They
+never include evidence payloads.
+
+## Cycle and concurrency
+
+One cycle runs these steps in order:
+
+1. Take the local lock.
+2. Open the state and resolve the device, database and revision.
+3. Resolve the namespace.
+4. Resolve the publication stream.
+5. **Consume** remote batches, checking the local stream for unexpected
+   advancement before excluding it.
+6. **Publish** local changes, including enrichment imported in step 5.
+
+Consuming first means that one cycle publishes what it just learned. A single
+cycle does not wait for global quiescence. Once writes stop and storage is
+available, repeated cycles converge.
+
+An exclusive lock file in the local state directory prevents overlapping
+cycles for the same installation. A second concurrent invocation fails
+immediately. No distributed lock is needed, because publishers never write the
+same keys unless their state was cloned (see above).
+
+Results:
+
+- **Completed**: everything was consumed and published.
+- **CompletedWithIssues**: a conflict, invalid batch, gap or incomplete batch is
+  outstanding.
+- **StorageUnavailable**: transport or outbox integrity failed. Progress
+  already checkpointed is kept, and the outcome is never reported as success.
+
+Cancellation is honoured between and inside steps without losing pending work.
+
+## Durable local state
+
+Synchronization state lives in `<data directory>/synchronization/`:
+
+- `synchronization.sqlite3`: SQLite with WAL, `synchronous=FULL` and atomic
+  transactions;
+- `synchronization.lock`;
+- `outbox/`.
+
+It holds:
+
+- the device ID and location → namespace bindings;
+- publication streams: namespace, database, published revision, next sequence,
+  active or retired;
+- the anchor (latest C03 revision mark) per (namespace, local database);
+- at most one pending publication per stream, with its exact descriptor bytes
+  and outbox payload file;
+- consumption cursors per (namespace, local database, remote stream), including
+  the remote device and database;
+- recoverable issues per remote stream, with an attempt count and a bounded
+  message.
+
+It is separate from C10's `application-state.sqlite3`, which only the serving
+host owns. Synchronization is a CLI operation with its own lock and lifecycle.
+`--database` does not relocate this state, because checkpoints are keyed by
+database ID. Never copy this directory between installations; if you do, fork
+handling applies.
+
+## Crash and failure recovery
+
+| Interruption | Recovery |
+| --- | --- |
+| Before the outbox entry is recorded | Nothing durable; the range is prepared again. |
+| Outbox recorded, nothing remote | The prepared file's length and SHA-256 are checked before it is published unchanged. A corrupt file blocks publication and the pending entry remains available for retry after repair. |
+| Payload published, descriptor missing | Consumers report "incomplete" and wait; the publisher verifies the existing payload and then writes the descriptor. |
+| Both published, checkpoint not advanced | The publisher verifies both objects byte-for-byte or by digest and advances. No second publication occurs. |
+| Outbox file lost, nothing remote | Another device may already have consumed the batch before storage rolled back. The stream is retired and the history is republished from revision zero under a new stream ID, without reusing the sequence or changing the device ID. |
+| Outbox file lost, matching descriptor exists | The publisher verifies the remote payload length and digest before advancing. If the payload is missing or invalid, synchronization stops without advancing; restore the outbox or repair the trusted storage before retrying. |
+| Import committed, cursor not advanced | The batch is replayed. Reconciliation is idempotent (already present), then the cursor advances together with a new anchor. A mark written without its cursor is harmless: the previous anchor is still present. |
+| Local database restored or rolled back | The anchor is missing, so the stream is retired, cursors are reset, remote batches are replayed and the history is republished from revision zero. |
+| Restore while an unpublished batch is pending | Retiring the stream atomically removes its pending entry; the outbox file is deleted and is never published. Pending recovery is limited to the currently active stream. |
+| Interrupted copy or cancellation | A temporary file is never visible as a batch; pending and checkpoint state are unchanged. |
+| Storage unavailable (offline) | Local recording continues; outstanding changes are published on a later cycle. |
+
+## Local-directory provider (C05)
+
+The engine depends only on `ISyncStorage`:
+
+- `ListAsync(folder)`: entries with name, length and folder flag;
+- `OpenReadAsync(key)`: null if absent;
+- `PublishIfAbsentAsync(key, content)`: returns Published or AlreadyExists.
+
+Keys are relative segments matching `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`, with no
+trailing dot and at most 8 segments. Traversal, rooted paths, separators,
+drive prefixes and hidden names are rejected before any filesystem access.
+
+`LocalDirectoryStorage`:
+
+- requires an existing root directory;
+- writes each object to a uniquely named temporary file in the target folder
+  (never listed as a batch), flushes it to disk, then publishes it with a
+  non-overwriting rename (`File.Move(..., overwrite: false)`);
+- removes the temporary file after failure or cancellation;
+- does not list or follow symbolic links or other reparse points, and rejects
+  opening one;
+- maps missing roots, permission failures and I/O errors to "storage
+  unavailable" without exposing payload contents.
+
+**Atomicity assumption:** a same-directory, non-replacing rename on a local
+filesystem (NTFS, ext4, APFS) publishes a complete file or nothing. Network
+shares, FAT volumes and cloud-sync folders such as a OneDrive desktop folder may
+provide weaker guarantees, such as partially uploaded files appearing or
+conflicting copies being created. Length and digest checks detect, but cannot
+prevent, such artifacts. These assumptions do not carry over to cloud
+providers.
+
+## Security
+
+Batches contain character identities, source lineage and evidence. Incoming
+markers, descriptors and payloads are treated as untrusted:
+
+- metadata is bounded and strictly decoded;
+- payloads are verified by C15 before any canonical change;
+- storage keys cannot escape the root.
+
+C15 and the descriptor digest provide **integrity only**. Version 1 has **no
+sender authentication and no encryption**. Anyone who can write to the
+directory can publish batches that will be imported, subject to C02 conflict
+rules. Anyone who can read it can read the synchronized history. Use only a
+**trusted directory** that you control. This milestone does not provide secure
+cloud synchronization and defines no custom cryptography. Logs and summaries
+contain identifiers, counts and conflict fields, never evidence payloads.
+
+## Performance observations
+
+These measurements come from the acceptance test with 3,000 crafts over two
+game contexts and 3,332 journal entries, in a development container:
+
+- With a 128 KiB target, publication produced 7 batches (136 KiB) in under 1 s.
+- B imported them in about 70 s. The local C03 write of the same crafts took
+  about 49 s, so import time is dominated by existing per-observation C02/C03
+  reconciliation, not by C08.
+- Replaying B's republished batches on A (all already present) took about 14 s.
+
+Memory is bounded by one page and one staged archive. Discovery lists the stream
+folders and then each stream's folder, so listing cost grows with the number of
+historical batches. There is no compaction yet.
+
+## Limitations
+
+- Manual invocation only: no scheduler, no background worker and no web UI.
+- `sync` needs exclusive DuckDB access, so stop `serve` first.
+- A restore of the database without the matching synchronization state
+  republishes that database's full history in a new stream (see above).
+- Remote-learned facts are republished once per learner, which increases
+  storage use proportionally to the number of devices.
+- There is no journal pruning or batch garbage collection. Each listing reads
+  all files of each stream.
+- Conflicts block their stream until the underlying history is corrected
+  outside synchronization.
+- Settings, pins, investigations, monitoring state and SavedVariables are not
+  synchronized.
+
+## Adding Microsoft Graph (OneDrive)
+
+A Graph provider implements `ISyncStorage` only. The engine, protocol and
+reconciliation stay unchanged. It needs:
+
+- OAuth (MSAL) sign-in and secure token storage, outside C08;
+- a configurable app folder as the root;
+- `PublishIfAbsentAsync` using upload sessions for large payloads, with
+  `@microsoft.graph.conflictBehavior=fail` mapped to AlreadyExists;
+- paging over `children` listings, mapping 404 to "absent" and
+  throttling/5xx/network failures to `StorageUnavailableException`;
+- documentation of its own atomicity: an upload session commits the item only
+  when it completes;
+- a decision on whether authenticated access to a private app folder is a
+  sufficient trust boundary, or whether signed or encrypted payloads are needed
+  first. Any such addition requires a new protocol version.

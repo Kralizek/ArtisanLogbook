@@ -113,6 +113,25 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
         )
         """;
 
+    // A random identifier of this database incarnation. It is created with the database (or, for databases created
+    // before it existed, when a writer opens them) and never changes, so a copied or restored file keeps it while a
+    // new or erased database gets a new one. Synchronization uses it to avoid comparing revisions across databases.
+    private const string HistoryDatabaseTable = """
+        CREATE TABLE IF NOT EXISTS HistoryDatabase (
+            Id INTEGER PRIMARY KEY CHECK (Id = 1),
+            DatabaseId VARCHAR NOT NULL
+        )
+        """;
+
+    // Random tokens recorded against revisions on request (see MarkCurrentRevision). Only this database file and its
+    // copies contain them, so a restored or rolled-back file that reaches the same revision again does not.
+    private const string HistoryRevisionMarkTable = """
+        CREATE TABLE IF NOT EXISTS HistoryRevisionMark (
+            Revision BIGINT PRIMARY KEY,
+            Token VARCHAR NOT NULL
+        )
+        """;
+
     // Nullable columns added within the current schema version. A writer adds missing ones in place, so existing
     // history is kept; their rows read as not recorded.
     private static readonly (string Table, string Column, string Type)[] AdditiveColumns =
@@ -686,12 +705,14 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
                 CurrentSchemaVersion,
                 DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
             transaction.Commit();
+            AddMissingDatabaseId(_writerConnection);
             return;
         }
 
         ValidateInitializedSchema(_writerConnection);
         AddMissingAdditiveColumns(_writerConnection);
         AddMissingCraftShortIds(_writerConnection);
+        AddMissingDatabaseId(_writerConnection);
         if (_writerConnection.ExecuteScalar<int>("SELECT MAX(Version) FROM __HistoryStoreMigration") == 2)
             MigrateChangeJournal();
     }
@@ -710,6 +731,14 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
             missing.Select(row => new { ShortId = CraftShortIds.Of(row.Origin, row.Observation), row.CraftKey }),
             transaction);
         transaction.Commit();
+    }
+
+    private static void AddMissingDatabaseId(DuckDBConnection connection)
+    {
+        connection.Execute(HistoryDatabaseTable);
+        connection.Execute("INSERT INTO HistoryDatabase (Id, DatabaseId) VALUES (1, $Id) ON CONFLICT DO NOTHING",
+            new { Id = Guid.NewGuid().ToString("D") });
+        connection.Execute(HistoryRevisionMarkTable);
     }
 
     private static void AddMissingAdditiveColumns(DuckDBConnection connection)
