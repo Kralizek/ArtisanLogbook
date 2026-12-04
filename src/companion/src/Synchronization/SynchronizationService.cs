@@ -232,7 +232,12 @@ public sealed class SynchronizationService
                 "into it (it was restored or rolled back). It is published again as a new stream and remote batches " +
                 "are replayed into it.");
             if (active is not null)
-                state.RetireStream(active.StreamId, "Local history was restored or rolled back.", resetConsumption: true);
+            {
+                PendingPublication? pending = state.RetireStream(active.StreamId,
+                    "Local history was restored or rolled back.", resetConsumption: true);
+                if (pending is not null)
+                    TryDelete(Path.Combine(state.OutboxDirectory, pending.PayloadFile));
+            }
             else
                 state.ResetConsumption(_namespace, _database);
             return state.CreateStream(_namespace, _database);
@@ -506,7 +511,7 @@ public sealed class SynchronizationService
         private async Task<bool> FlushPendingAsync()
         {
             bool continued = true;
-            foreach (PendingPublication pending in state.GetPending(_namespace))
+            foreach (PendingPublication pending in state.GetPendingForStream(_stream.StreamId))
             {
                 token.ThrowIfCancellationRequested();
                 string file = Path.Combine(state.OutboxDirectory, pending.PayloadFile);
@@ -545,8 +550,10 @@ public sealed class SynchronizationService
         {
             if (++_forks > MaximumForksPerCycle)
                 throw new InvalidOperationException("Publication forked repeatedly; synchronization stopped.");
-            state.RetireStream(_stream.StreamId, "Another installation published to this stream (cloned state).",
-                resetConsumption: false);
+            PendingPublication? pending = state.RetireStream(_stream.StreamId,
+                "Another installation published to this stream (cloned state).", resetConsumption: false);
+            if (pending is not null)
+                TryDelete(Path.Combine(state.OutboxDirectory, pending.PayloadFile));
             _device = Guid.NewGuid();
             state.ReplaceDevice(_device);
             _stream = state.CreateStream(_namespace, _database);
@@ -562,7 +569,15 @@ public sealed class SynchronizationService
             {
                 byte[]? published = await ReadMetadataAsync(descriptorKey).ConfigureAwait(false);
                 if (published is not null)
-                    return published.AsSpan().SequenceEqual(pending.Descriptor) ? PublishResult.Published : PublishResult.Fork;
+                {
+                    if (!published.AsSpan().SequenceEqual(pending.Descriptor))
+                        return PublishResult.Fork;
+                    if (!await RemotePayloadMatchesAsync(payloadKey, pending).ConfigureAwait(false))
+                        throw new StorageUnavailableException(
+                            "A pending batch descriptor exists remotely, but its payload is missing or fails integrity verification; " +
+                            "the publication checkpoint was not advanced.");
+                    return PublishResult.Published;
+                }
                 if (!await RemotePayloadExistsAsync(payloadKey).ConfigureAwait(false))
                     return PublishResult.Lost;
                 if (!await RemotePayloadMatchesAsync(payloadKey, pending).ConfigureAwait(false))

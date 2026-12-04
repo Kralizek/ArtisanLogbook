@@ -229,17 +229,21 @@ internal sealed class SyncStateStore : IDisposable
     /// Stops publishing to a stream. When the local database no longer contains what was published or consumed
     /// (restore), its consumption cursors are discarded as well so remote history is replayed into it.
     /// </summary>
-    public void RetireStream(Guid streamId, string reason, bool resetConsumption)
+    public PendingPublication? RetireStream(Guid streamId, string reason, bool resetConsumption)
     {
         LocalStream stream = GetStream(streamId);
+        PendingPublication? pending = GetPendingForStream(streamId).SingleOrDefault();
         InTransaction(transaction =>
         {
             _connection.Execute("""
                 UPDATE publication_stream SET active = 0, retired_reason = @Reason WHERE stream_id = @Stream
                 """, new { Stream = Text(streamId), Reason = Truncate(reason) }, transaction);
+            _connection.Execute("DELETE FROM pending_publication WHERE stream_id = @Stream",
+                new { Stream = Text(streamId) }, transaction);
             if (resetConsumption)
                 ResetConsumption(stream.Namespace, stream.Database, transaction);
         });
+        return pending;
     }
 
     /// <summary>Forgets what was consumed into a database that no longer contains it, so it is replayed.</summary>
@@ -284,6 +288,9 @@ internal sealed class SyncStateStore : IDisposable
 
     public IReadOnlyList<PendingPublication> GetPending(Guid namespaceId) =>
         QueryPending("WHERE s.namespace_id = @Namespace", new { Namespace = Text(namespaceId) });
+
+    public IReadOnlyList<PendingPublication> GetPendingForStream(Guid streamId) =>
+        QueryPending("WHERE p.stream_id = @Stream", new { Stream = Text(streamId) });
 
     public IReadOnlyList<PendingPublication> GetAllPending() => QueryPending("", null);
 

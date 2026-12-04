@@ -257,8 +257,10 @@ handling applies.
 | Payload published, descriptor missing | Consumers report "incomplete" and wait; the publisher verifies the existing payload and then writes the descriptor. |
 | Both published, checkpoint not advanced | The publisher verifies both objects byte-for-byte or by digest and advances. No second publication occurs. |
 | Outbox file lost, nothing remote | The pending entry is dropped and the same range is prepared again (no remote object existed). |
+| Outbox file lost, matching descriptor exists | The publisher verifies the remote payload length and digest before advancing. If the payload is missing or invalid, synchronization stops without advancing; restore the outbox or repair the trusted storage before retrying. |
 | Import committed, cursor not advanced | The batch is replayed. Reconciliation is idempotent (already present), then the cursor advances together with a new anchor. A mark written without its cursor is harmless: the previous anchor is still present. |
 | Local database restored or rolled back | The anchor is missing, so the stream is retired, cursors are reset, remote batches are replayed and the history is republished from revision zero. |
+| Restore while an unpublished batch is pending | Retiring the stream atomically removes its pending entry; the outbox file is deleted and is never published. Pending recovery is limited to the currently active stream. |
 | Interrupted copy or cancellation | A temporary file is never visible as a batch; pending and checkpoint state are unchanged. |
 | Storage unavailable (offline) | Local recording continues; outstanding changes are published on a later cycle. |
 

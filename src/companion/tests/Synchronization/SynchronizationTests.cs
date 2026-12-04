@@ -362,6 +362,74 @@ public sealed class SynchronizationTests
         Assert.That((await a.SyncOkAsync(_shared)).PublishedBatches, Is.Zero);
     }
 
+    [Test]
+    public async Task RestoringWhileBatchIsPendingDoesNotPublishRetiredOutbox()
+    {
+        Device a = NewDevice("a");
+        a.Write(Craft("a", "1"));
+        SyncSummary first = await a.SyncOkAsync(_shared);
+        string backup = Path.Combine(_root, "pending-backup.duckdb");
+        a.Stop();
+        File.Copy(a.DatabasePath, backup);
+        a.Start();
+
+        a.Write(Craft("a", "2"));
+        a.FaultPoint = (point, _) => point == "publish:after-outbox"
+            ? throw new SimulatedCrashException(point) : Task.CompletedTask;
+        Assert.ThrowsAsync<SimulatedCrashException>(() => a.SyncAsync(_shared));
+        Assert.That(a.Status.Publications.Single(p => p.Active).HasPendingPublication, Is.True);
+
+        a.Stop();
+        File.Copy(backup, a.DatabasePath, overwrite: true);
+        a.Start();
+        a.FaultPoint = null;
+        SyncSummary restored = await a.SyncOkAsync(_shared);
+
+        Assert.That(restored.Warnings, Has.Some.Contains("restored or rolled back"));
+        Assert.That(restored.StreamId, Is.Not.EqualTo(first.StreamId));
+        Assert.That(restored.PendingPublications, Is.Zero);
+        Assert.That(File.Exists(_shared.Descriptor(first.StreamId, 2)), Is.False,
+            "The pending batch from the retired stream must never be made visible.");
+        Assert.That(File.Exists(_shared.Payload(first.StreamId, 2)), Is.False,
+            "The pending payload from the retired stream must never be uploaded.");
+        Assert.That(SharedDirectory.ReadPayload(_shared.Payload(restored.StreamId, 1)).Crafts
+            .Select(c => c.Identity.Observation), Is.EquivalentTo(new[] { "1" }));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task MissingOutboxDoesNotAdvanceWhenDescriptorPayloadIsAbsentOrCorrupt(bool corruptPayload)
+    {
+        Device a = NewDevice("a");
+        a.Write(Craft("a", "1"));
+        a.FaultPoint = (point, _) => point == "publish:after-descriptor"
+            ? throw new SimulatedCrashException(point) : Task.CompletedTask;
+        Assert.ThrowsAsync<SimulatedCrashException>(() => a.SyncAsync(_shared));
+        Guid stream = a.Status.Publications.Single().Stream;
+        string localPayload = Path.Combine(a.StateDirectory, "sync-outbox", $"{stream:N}-000000000001.alhistory");
+        File.Delete(localPayload);
+
+        string remotePayload = _shared.Payload(stream, 1);
+        if (corruptPayload)
+        {
+            byte[] bytes = File.ReadAllBytes(remotePayload);
+            bytes[0] ^= 0xff;
+            File.WriteAllBytes(remotePayload, bytes);
+        }
+        else
+        {
+            File.Delete(remotePayload);
+        }
+
+        a.FaultPoint = null;
+        SyncSummary failed = await a.SyncAsync(_shared);
+        Assert.That(failed.Outcome, Is.EqualTo(SyncOutcome.StorageUnavailable));
+        Assert.That(failed.Error, Does.Contain("descriptor exists remotely"));
+        Assert.That(failed.PublishedRevision, Is.Zero);
+        Assert.That(failed.PendingPublications, Is.EqualTo(1));
+        Assert.That(File.Exists(_shared.Descriptor(stream, 1)), Is.True);
+    }
+
     // 11 and 16: crash or cancellation after a committed import but before the cursor advanced
     [TestCase(false)]
     [TestCase(true)]
