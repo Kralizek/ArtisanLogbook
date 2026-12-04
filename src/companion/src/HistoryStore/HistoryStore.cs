@@ -123,6 +123,15 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
         )
         """;
 
+    // Random tokens recorded against revisions on request (see MarkCurrentRevision). Only this database file and its
+    // copies contain them, so a restored or rolled-back file that reaches the same revision again does not.
+    private const string HistoryRevisionMarkTable = """
+        CREATE TABLE IF NOT EXISTS HistoryRevisionMark (
+            Revision BIGINT PRIMARY KEY,
+            Token VARCHAR NOT NULL
+        )
+        """;
+
     // Nullable columns added within the current schema version. A writer adds missing ones in place, so existing
     // history is kept; their rows read as not recorded.
     private static readonly (string Table, string Column, string Type)[] AdditiveColumns =
@@ -729,6 +738,7 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
         connection.Execute(HistoryDatabaseTable);
         connection.Execute("INSERT INTO HistoryDatabase (Id, DatabaseId) VALUES (1, $Id) ON CONFLICT DO NOTHING",
             new { Id = Guid.NewGuid().ToString("D") });
+        connection.Execute(HistoryRevisionMarkTable);
     }
 
     private static void AddMissingAdditiveColumns(DuckDBConnection connection)

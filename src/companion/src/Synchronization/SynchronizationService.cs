@@ -1,5 +1,4 @@
 using System.Security.Cryptography;
-using System.Text.Json;
 
 using ArtisanLogbook.History;
 using ArtisanLogbook.HistoryExchange;
@@ -127,7 +126,7 @@ public sealed class SynchronizationService
                 return Summary(SyncOutcome.StorageUnavailable, exception.Message, localRevision);
             }
 
-            _stream = ResolveStream(localRevision);
+            _stream = ResolveStream();
             string? error = null;
             try
             {
@@ -217,39 +216,27 @@ public sealed class SynchronizationService
         }
 
         /// <summary>
-        /// Selects this database's publication stream. A database whose journal no longer contains the last
-        /// published (or prepared) revision was restored or rolled back; its stream and consumption cursors are
-        /// retired and it is published again as a new stream from revision zero.
+        /// Selects this database's publication stream. Every publication and consumption checkpoint is recorded
+        /// together with a C03 revision mark taken at or after the history it refers to. A database that no longer
+        /// contains that random mark was restored or rolled back, even if it has since reached the same revision
+        /// with the same journal entries: its stream and consumption cursors are retired, it is published again as
+        /// a new stream from revision zero and remote batches are replayed into it.
         /// </summary>
-        private LocalStream ResolveStream(long localRevision)
+        private LocalStream ResolveStream()
         {
             LocalStream? active = state.GetActiveStream(_namespace, _database);
-            if (active is null)
-                return state.CreateStream(_namespace, _database);
-            PendingPublication? pending = state.GetPending(_namespace).SingleOrDefault(p => p.StreamId == active.StreamId);
-            bool matches = JournalMatches(active.PublishedRevision, active.PublishedFingerprint, localRevision)
-                && (pending is null || JournalMatches(pending.ThroughRevision, pending.ThroughFingerprint, localRevision));
-            if (matches)
-                return active;
-            _warnings.Add("The local history no longer matches what this installation published from it (it was " +
-                "restored or rolled back). It is published again as a new stream and remote batches are replayed into it.");
-            state.RetireStream(active.StreamId, "Local history was restored or rolled back.", resetConsumption: true);
+            HistoryRevisionMark? anchor = state.GetAnchor(_namespace, _database);
+            if (anchor is null || _history.ContainsRevisionMark(anchor, token))
+                return active ?? state.CreateStream(_namespace, _database);
+            _warnings.Add("The local history no longer contains what this installation published from or imported " +
+                "into it (it was restored or rolled back). It is published again as a new stream and remote batches " +
+                "are replayed into it.");
+            if (active is not null)
+                state.RetireStream(active.StreamId, "Local history was restored or rolled back.", resetConsumption: true);
+            else
+                state.ResetConsumption(_namespace, _database);
             return state.CreateStream(_namespace, _database);
         }
-
-        private bool JournalMatches(long revision, string? fingerprint, long localRevision)
-        {
-            if (revision == 0)
-                return true;
-            if (localRevision < revision || fingerprint is null)
-                return false;
-            HistoryChangePage page = _history.ReadChangesSince(revision - 1, 1, token, revision);
-            return page.Changes.Count == 1 && page.Changes[0].Revision == revision
-                && string.Equals(Fingerprint(page.Changes[0]), fingerprint, StringComparison.Ordinal);
-        }
-
-        private static string Fingerprint(HistoryChange change) =>
-            Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(change)));
 
         // ---- Consumption ----------------------------------------------------------------------------------------
 
@@ -348,7 +335,7 @@ public sealed class SynchronizationService
                     return;
                 if (owner.FaultPoint is { } fault)
                     await fault("consume:after-import", token).ConfigureAwait(false);
-                state.AdvanceCursor(_namespace, _database, descriptor);
+                state.AdvanceCursor(_namespace, _database, descriptor, _history.MarkCurrentRevision(token));
                 lastThrough = descriptor.ThroughRevision;
                 device = descriptor.Device;
                 database = descriptor.Database;
@@ -484,8 +471,8 @@ public sealed class SynchronizationService
                     byte[] descriptor = SyncProtocol.EncodeDescriptor(new BatchDescriptor(
                         _namespace, _device, _database, _stream.StreamId, sequence, after, through, length, sha));
                     PendingPublication pending = new(_stream.StreamId, sequence, after, through,
-                        Fingerprint(page.Changes[^1]), length, sha, descriptor, file);
-                    state.AddPending(pending);
+                        length, sha, descriptor, file);
+                    state.AddPending(pending, _history.MarkCurrentRevision(token));
                     if (length > _options.TargetBatchBytes)
                         _oversized++;
                 }

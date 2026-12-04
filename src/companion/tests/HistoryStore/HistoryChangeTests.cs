@@ -487,6 +487,44 @@ public sealed class HistoryChangeTests
     }
 
     [Test]
+    public void RevisionMarksAreKeptPerRevisionAndNotReproducedByARestoredCopy()
+    {
+        using (Store store = new(_path))
+            Assert.That(store.Write(Craft("one")).IsSuccessful, Is.True);
+        string backup = Path.Combine(_directory, "backup.duckdb");
+        File.Copy(_path, backup);
+
+        HistoryRevisionMark mark;
+        IReadOnlyList<HistoryChange> journal;
+        using (Store store = new(_path))
+        {
+            Assert.That(store.Write(Craft("two")).IsSuccessful, Is.True);
+            mark = store.MarkCurrentRevision();
+            Assert.That(mark.Revision, Is.EqualTo(store.GetCurrentRevision()));
+            Assert.That(store.MarkCurrentRevision(), Is.EqualTo(mark), "A marked revision keeps its mark.");
+            journal = store.ReadChangesSince(0).Changes;
+            Assert.That(store.Write(Craft("three")).IsSuccessful, Is.True);
+            Assert.That(store.MarkCurrentRevision(), Is.Not.EqualTo(mark));
+            Assert.That(store.ContainsRevisionMark(mark), Is.True);
+            Assert.That(store.ContainsRevisionMark(mark with { Token = Guid.NewGuid() }), Is.False);
+        }
+        using (Store readOnly = new(_path, readOnly: true))
+            Assert.That(readOnly.ContainsRevisionMark(mark), Is.True);
+        string copy = Path.Combine(_directory, "copy.duckdb");
+        File.Copy(_path, copy);
+        using (Store copied = new(copy))
+            Assert.That(copied.ContainsRevisionMark(mark), Is.True);
+
+        File.Copy(backup, _path, overwrite: true);
+        using Store restored = new(_path);
+        Assert.That(restored.ContainsRevisionMark(mark), Is.False);
+        Assert.That(restored.Write(Craft("two")).IsSuccessful, Is.True);
+        Assert.That(restored.ReadChangesSince(0).Changes, Is.EqualTo(journal),
+            "The restored copy reproduces the journal through the marked revision.");
+        Assert.That(restored.ContainsRevisionMark(mark), Is.False);
+    }
+
+    [Test]
     public void DatabasesCreatedBeforeIdentityGainOneWhenAWriterOpensThem()
     {
         using (Store original = new(_path))

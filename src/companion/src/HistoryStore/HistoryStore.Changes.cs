@@ -30,6 +30,12 @@ public sealed record HistoryChangePage(
     IReadOnlyList<HistoryChange> Changes, long NextRevision, long UpperRevision,
     bool HasMore, CraftHistory History);
 
+/// <summary>
+/// A random token recorded against a revision of one database file. A file contains the mark only if it descends
+/// from the file state in which the mark was recorded, and therefore holds the same revisions through it.
+/// </summary>
+public sealed record HistoryRevisionMark(long Revision, Guid Token);
+
 public sealed partial class HistoryStore
 {
     public const int MaximumChangePageSize = 500;
@@ -76,6 +82,56 @@ public sealed partial class HistoryStore
                     "The history database has no identity yet. Open it with a writable HistoryStore to assign one.");
             return databaseId;
         }, cancellationToken);
+
+    /// <summary>
+    /// Returns a mark of the current revision, recording a new random one unless that revision is already marked.
+    /// Unlike revision numbers or journal contents, a mark cannot be reproduced by a restored or rolled-back copy
+    /// of this database that later reaches the same revision again.
+    /// </summary>
+    public HistoryRevisionMark MarkCurrentRevision(CancellationToken cancellationToken = default)
+    {
+        using Operation operation = AdmitOperation(cancellationToken);
+        CancellationToken token = operation.Token;
+        lock (_gate)
+        {
+            token.ThrowIfCancellationRequested();
+            ThrowIfReadOnly();
+            using DbTransaction transaction = _writerConnection.BeginTransaction();
+            long revision = ReadRevision(transaction, token);
+            string? existing = _writerConnection.ExecuteScalar<string?>(
+                "SELECT Token FROM HistoryRevisionMark WHERE Revision = $revision", new { revision }, transaction);
+            Guid mark;
+            if (existing is null)
+            {
+                mark = Guid.NewGuid();
+                _writerConnection.Execute("INSERT INTO HistoryRevisionMark (Revision, Token) VALUES ($revision, $token)",
+                    new { revision, token = mark.ToString("D") }, transaction);
+            }
+            else if (!Guid.TryParseExact(existing, "D", out mark))
+                throw new InvalidDataException("A stored history revision mark is malformed; preserve the database for recovery.");
+            token.ThrowIfCancellationRequested();
+            transaction.Commit();
+            return new(revision, mark);
+        }
+    }
+
+    /// <summary>Returns whether this database still contains the given mark, and so every revision through it.</summary>
+    public bool ContainsRevisionMark(HistoryRevisionMark mark, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(mark);
+        return ReadSnapshot((transaction, token) =>
+        {
+            if (mark.Revision > ReadRevision(transaction, token))
+                return false;
+            bool present = transaction.Connection!.ExecuteScalar<long>("""
+                SELECT COUNT(*) FROM information_schema.tables
+                WHERE table_schema = 'main' AND table_name = 'HistoryRevisionMark'
+                """, transaction: transaction) > 0;
+            return present && transaction.Connection!.ExecuteScalar<long>(
+                "SELECT COUNT(*) FROM HistoryRevisionMark WHERE Revision = $revision AND Token = $token",
+                new { revision = mark.Revision, token = mark.Token.ToString("D") }, transaction) > 0;
+        }, cancellationToken);
+    }
 
     private static long ReadRevision(DbTransaction transaction, CancellationToken token)
     {

@@ -1,5 +1,7 @@
 using System.Data;
 
+using ArtisanLogbook.HistoryStore;
+
 using Dapper;
 
 using Microsoft.Data.Sqlite;
@@ -7,11 +9,11 @@ using Microsoft.Data.Sqlite;
 namespace ArtisanLogbook.Synchronization;
 
 internal sealed record LocalStream(
-    Guid StreamId, Guid Namespace, Guid Database, bool Active, long PublishedRevision, string? PublishedFingerprint,
-    long NextSequence, string? LastError);
+    Guid StreamId, Guid Namespace, Guid Database, bool Active, long PublishedRevision, long NextSequence,
+    string? LastError);
 
 internal sealed record PendingPublication(
-    Guid StreamId, long Sequence, long FromRevision, long ThroughRevision, string ThroughFingerprint,
+    Guid StreamId, long Sequence, long FromRevision, long ThroughRevision,
     long PayloadLength, string PayloadSha256, byte[] Descriptor, string PayloadFile);
 
 internal sealed record ConsumptionCursor(
@@ -129,7 +131,6 @@ internal sealed class SyncStateStore : IDisposable
                 database_id TEXT NOT NULL,
                 active INTEGER NOT NULL CHECK (active IN (0, 1)),
                 published_revision INTEGER NOT NULL CHECK (published_revision >= 0),
-                published_fingerprint TEXT,
                 next_sequence INTEGER NOT NULL CHECK (next_sequence >= 1),
                 retired_reason TEXT,
                 last_error TEXT
@@ -141,7 +142,6 @@ internal sealed class SyncStateStore : IDisposable
                 sequence INTEGER NOT NULL CHECK (sequence >= 1),
                 from_revision INTEGER NOT NULL,
                 through_revision INTEGER NOT NULL,
-                through_fingerprint TEXT NOT NULL,
                 payload_length INTEGER NOT NULL,
                 payload_sha256 TEXT NOT NULL,
                 descriptor BLOB NOT NULL,
@@ -156,6 +156,13 @@ internal sealed class SyncStateStore : IDisposable
                 last_sequence INTEGER NOT NULL CHECK (last_sequence >= 1),
                 last_through_revision INTEGER NOT NULL,
                 PRIMARY KEY (namespace_id, database_id, remote_stream_id)
+            );
+            CREATE TABLE history_anchor (
+                namespace_id TEXT NOT NULL,
+                database_id TEXT NOT NULL,
+                revision INTEGER NOT NULL CHECK (revision >= 0),
+                token TEXT NOT NULL,
+                PRIMARY KEY (namespace_id, database_id)
             );
             CREATE TABLE sync_issue (
                 namespace_id TEXT NOT NULL,
@@ -231,16 +238,44 @@ internal sealed class SyncStateStore : IDisposable
                 UPDATE publication_stream SET active = 0, retired_reason = @Reason WHERE stream_id = @Stream
                 """, new { Stream = Text(streamId), Reason = Truncate(reason) }, transaction);
             if (resetConsumption)
-            {
-                object scope = new { Namespace = Text(stream.Namespace), Database = Text(stream.Database) };
-                _connection.Execute(
-                    "DELETE FROM consumption_cursor WHERE namespace_id = @Namespace AND database_id = @Database",
-                    scope, transaction);
-                _connection.Execute(
-                    "DELETE FROM sync_issue WHERE namespace_id = @Namespace AND database_id = @Database",
-                    scope, transaction);
-            }
+                ResetConsumption(stream.Namespace, stream.Database, transaction);
         });
+    }
+
+    /// <summary>Forgets what was consumed into a database that no longer contains it, so it is replayed.</summary>
+    public void ResetConsumption(Guid namespaceId, Guid databaseId) =>
+        InTransaction(transaction => ResetConsumption(namespaceId, databaseId, transaction));
+
+    private void ResetConsumption(Guid namespaceId, Guid databaseId, IDbTransaction transaction)
+    {
+        object scope = new { Namespace = Text(namespaceId), Database = Text(databaseId) };
+        foreach (string table in (string[])["consumption_cursor", "sync_issue", "history_anchor"])
+            _connection.Execute($"DELETE FROM {table} WHERE namespace_id = @Namespace AND database_id = @Database",
+                scope, transaction);
+    }
+
+    /// <summary>
+    /// The latest C03 revision mark recorded together with a consumption or publication checkpoint of this database.
+    /// Every checkpoint refers to history at or before it, so a database still containing it contains them all.
+    /// </summary>
+    public HistoryRevisionMark? GetAnchor(Guid namespaceId, Guid databaseId) =>
+        _connection.Query<(long Revision, string Token)>("""
+            SELECT revision, token FROM history_anchor WHERE namespace_id = @Namespace AND database_id = @Database
+            """, new { Namespace = Text(namespaceId), Database = Text(databaseId) })
+            .Select(row => new HistoryRevisionMark(row.Revision, Guid.Parse(row.Token)))
+            .SingleOrDefault();
+
+    private void SetAnchor(Guid namespaceId, Guid databaseId, HistoryRevisionMark anchor, IDbTransaction transaction)
+    {
+        int changed = _connection.Execute("""
+            INSERT INTO history_anchor (namespace_id, database_id, revision, token)
+            VALUES (@Namespace, @Database, @Revision, @Token)
+            ON CONFLICT (namespace_id, database_id) DO UPDATE SET revision = excluded.revision, token = excluded.token
+            WHERE excluded.revision >= history_anchor.revision
+            """, new { Namespace = Text(namespaceId), Database = Text(databaseId), anchor.Revision, Token = Text(anchor.Token) },
+            transaction);
+        if (changed != 1)
+            throw new InvalidOperationException("The local history revision moved backwards during synchronization.");
     }
 
     public void SetPublicationError(Guid streamId, string? message) => InTransaction(transaction => _connection.Execute(
@@ -252,39 +287,47 @@ internal sealed class SyncStateStore : IDisposable
 
     public IReadOnlyList<PendingPublication> GetAllPending() => QueryPending("", null);
 
-    public void AddPending(PendingPublication pending) => InTransaction(transaction => _connection.Execute("""
-        INSERT INTO pending_publication (stream_id, sequence, from_revision, through_revision, through_fingerprint,
-            payload_length, payload_sha256, descriptor, payload_file)
-        VALUES (@Stream, @Sequence, @FromRevision, @ThroughRevision, @ThroughFingerprint,
-            @PayloadLength, @PayloadSha256, @Descriptor, @PayloadFile)
-        """, new
+    /// <summary>Records a prepared batch together with a revision mark at or after its range.</summary>
+    public void AddPending(PendingPublication pending, HistoryRevisionMark anchor)
     {
-        Stream = Text(pending.StreamId),
-        pending.Sequence,
-        pending.FromRevision,
-        pending.ThroughRevision,
-        pending.ThroughFingerprint,
-        pending.PayloadLength,
-        pending.PayloadSha256,
-        pending.Descriptor,
-        pending.PayloadFile
-    }, transaction));
+        if (anchor.Revision < pending.ThroughRevision)
+            throw new ArgumentException("The anchor precedes the prepared batch.", nameof(anchor));
+        LocalStream stream = GetStream(pending.StreamId);
+        InTransaction(transaction =>
+        {
+            _connection.Execute("""
+                INSERT INTO pending_publication (stream_id, sequence, from_revision, through_revision,
+                    payload_length, payload_sha256, descriptor, payload_file)
+                VALUES (@Stream, @Sequence, @FromRevision, @ThroughRevision,
+                    @PayloadLength, @PayloadSha256, @Descriptor, @PayloadFile)
+                """, new
+            {
+                Stream = Text(pending.StreamId),
+                pending.Sequence,
+                pending.FromRevision,
+                pending.ThroughRevision,
+                pending.PayloadLength,
+                pending.PayloadSha256,
+                pending.Descriptor,
+                pending.PayloadFile
+            }, transaction);
+            SetAnchor(stream.Namespace, stream.Database, anchor, transaction);
+        });
+    }
 
     /// <summary>Advances the publication checkpoint after the batch was durably published and verified.</summary>
     public void CompletePublication(PendingPublication pending) => InTransaction(transaction =>
     {
         int updated = _connection.Execute("""
             UPDATE publication_stream
-            SET published_revision = @ThroughRevision, published_fingerprint = @ThroughFingerprint,
-                next_sequence = @Sequence + 1, last_error = NULL
+            SET published_revision = @ThroughRevision, next_sequence = @Sequence + 1, last_error = NULL
             WHERE stream_id = @Stream AND next_sequence = @Sequence AND published_revision = @FromRevision
             """, new
         {
             Stream = Text(pending.StreamId),
             pending.Sequence,
             pending.FromRevision,
-            pending.ThroughRevision,
-            pending.ThroughFingerprint
+            pending.ThroughRevision
         }, transaction);
         if (updated != 1)
             throw new InvalidOperationException("The publication checkpoint does not match its pending batch.");
@@ -304,8 +347,12 @@ internal sealed class SyncStateStore : IDisposable
         QueryCursors("WHERE namespace_id = @Namespace AND database_id = @Database",
             new { Namespace = Text(namespaceId), Database = Text(databaseId) });
 
-    /// <summary>Marks a batch consumed after its canonical import committed, clearing that stream's issue.</summary>
-    public void AdvanceCursor(Guid namespaceId, Guid databaseId, BatchDescriptor batch) => InTransaction(transaction =>
+    /// <summary>
+    /// Marks a batch consumed after its canonical import committed, clearing that stream's issue. The anchor is a
+    /// revision mark taken after the import, so it covers every canonical change the import made.
+    /// </summary>
+    public void AdvanceCursor(Guid namespaceId, Guid databaseId, BatchDescriptor batch, HistoryRevisionMark anchor) =>
+        InTransaction(transaction =>
     {
         object scope = new
         {
@@ -331,6 +378,7 @@ internal sealed class SyncStateStore : IDisposable
                 """, scope, transaction);
         if (changed != 1)
             throw new InvalidOperationException("The consumption checkpoint does not precede the imported batch.");
+        SetAnchor(namespaceId, databaseId, anchor, transaction);
         _connection.Execute("""
             DELETE FROM sync_issue
             WHERE namespace_id = @Namespace AND database_id = @Database AND remote_stream_id = @Remote
@@ -403,24 +451,22 @@ internal sealed class SyncStateStore : IDisposable
         message.Length <= MaximumMessageLength ? message : string.Concat(message.AsSpan(0, MaximumMessageLength - 1), "…");
 
     private IReadOnlyList<LocalStream> QueryStreams(string where, object? parameters) =>
-        _connection.Query<(string Stream, string Namespace, string Database, long Active, long Published, string? Fingerprint, long Next, string? Error)>($"""
-            SELECT stream_id, namespace_id, database_id, active, published_revision, published_fingerprint,
-                next_sequence, last_error
+        _connection.Query<(string Stream, string Namespace, string Database, long Active, long Published, long Next, string? Error)>($"""
+            SELECT stream_id, namespace_id, database_id, active, published_revision, next_sequence, last_error
             FROM publication_stream {where} ORDER BY namespace_id, database_id, active DESC, stream_id
             """, parameters)
             .Select(row => new LocalStream(Guid.Parse(row.Stream), Guid.Parse(row.Namespace), Guid.Parse(row.Database),
-                row.Active == 1, row.Published, row.Fingerprint, row.Next, row.Error))
+                row.Active == 1, row.Published, row.Next, row.Error))
             .ToArray();
 
     private IReadOnlyList<PendingPublication> QueryPending(string where, object? parameters) =>
-        _connection.Query<(string Stream, long Sequence, long From, long Through, string Fingerprint, long Length, string Sha, byte[] Descriptor, string File)>($"""
-            SELECT p.stream_id, p.sequence, p.from_revision, p.through_revision, p.through_fingerprint,
-                p.payload_length, p.payload_sha256, p.descriptor, p.payload_file
+        _connection.Query<(string Stream, long Sequence, long From, long Through, long Length, string Sha, byte[] Descriptor, string File)>($"""
+            SELECT p.stream_id, p.sequence, p.from_revision, p.through_revision, p.payload_length, p.payload_sha256, p.descriptor, p.payload_file
             FROM pending_publication p JOIN publication_stream s USING (stream_id) {where}
             ORDER BY s.active, p.stream_id
             """, parameters)
             .Select(row => new PendingPublication(Guid.Parse(row.Stream), row.Sequence, row.From, row.Through,
-                row.Fingerprint, row.Length, row.Sha, row.Descriptor, row.File))
+                row.Length, row.Sha, row.Descriptor, row.File))
             .ToArray();
 
     private IReadOnlyList<ConsumptionCursor> QueryCursors(string where, object parameters) =>

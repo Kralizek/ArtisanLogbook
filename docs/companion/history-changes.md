@@ -170,6 +170,22 @@ comparable only within one database ID. A read-only open of a database that
 has never had a writer reports that no identity exists yet. C08 keys its
 checkpoints by this ID; see [synchronization](synchronization.md#identities).
 
+## Revision marks
+
+`MarkCurrentRevision()` returns a mark for the current revision: the revision
+and a random token, stored in the additive `HistoryRevisionMark` table. A
+revision that is already marked returns its existing mark, so the table grows by
+at most one row per marked revision. `ContainsRevisionMark(mark)` reports
+whether the database still has that exact mark.
+
+A file contains a mark only if it descends from the state in which the mark was
+recorded, so it holds the same journal through that revision. A restored or
+rolled-back copy that later reaches the same revision number, even with
+identical journal entries, does not contain it. Copies of the file do, like the
+database ID. A writer creates the table with the database ID, without changing
+the schema version. Marks are not canonical history and are never exported.
+C08 uses them to detect restored databases before reusing checkpoints.
+
 ## C08 responsibilities
 
 C08 must durably associate cursors with the correct local database, retain

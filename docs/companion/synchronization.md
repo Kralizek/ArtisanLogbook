@@ -44,14 +44,25 @@ identity yet. `HistoryStore.GetDatabaseId()` exposes the identity.
   checkpoints belong to the old ID and cannot skip the new database's history.
   Remote batches, including those of this installation's earlier streams, are
   imported into it again.
-- **Restored or rolled-back database (same ID).** Every publication records a
-  SHA-256 fingerprint of the journal entry at its last published revision. If
-  the local journal no longer contains that entry, the stream is retired, the
-  database's consumption cursors are reset, and the history is published again
-  in a new stream from revision zero. A warning reports this. The check is a
-  heuristic: a restore that coincidentally reproduces the same entry at that
-  revision is not detected. Back up and restore the synchronization state
-  together with the database when possible.
+- **Restored or rolled-back database (same ID).** Revision numbers and journal
+  entries cannot detect this: a restored copy that records the same crafts
+  again reaches the same revisions with identical journal entries, possibly
+  with different facts. Instead, C08 records a C03 [revision
+  mark](history-changes.md#revision-marks), a random token stored in the
+  database for its current revision, in the same local transaction as every
+  outbox entry and every consumption-cursor advance. The latest mark is this
+  database's **anchor**. It is taken after the history it covers: after an
+  import commits, and at or after the end of a prepared range. So every
+  publication and consumption checkpoint refers to history at or before the
+  anchor. Before each cycle uses its checkpoints, the database must still
+  contain the anchor. A file only contains it if it descends from the state
+  in which the mark was written, and so holds the same revisions through it.
+  Otherwise the stream is retired, the database's consumption cursors, issues
+  and anchor are reset, remote batches are replayed into it, and its history is
+  published again in a new stream from revision zero. A warning reports this.
+  The check can retire a stream unnecessarily, for example after restoring a
+  backup taken just before an anchor was written. That only republishes
+  history; it never skips any.
 - **Cloned installation (database and synchronization state copied).** Both
   copies share a device ID and stream. The first copy to publish a given
   sequence wins. When the other copy finds different bytes under that sequence,
@@ -120,7 +131,7 @@ The **descriptor** of each batch is written after its payload:
    page maximum.
 5. **Record the outbox entry.** Durably record the batch identity, revision
    range, payload length, SHA-256 and exact descriptor bytes before any remote
-   write.
+   write, together with a new anchor (a C03 mark of the current revision).
 6. **Publish.** Publish the payload with publish-if-absent, then the descriptor
    with publish-if-absent. If an object already exists, verify it against the
    recorded length and digest, or compare its bytes exactly; it is never
@@ -221,8 +232,9 @@ Synchronization state lives in `<data directory>/synchronization/`:
 It holds:
 
 - the device ID and location → namespace bindings;
-- publication streams: namespace, database, published revision and fingerprint,
-  next sequence, active or retired;
+- publication streams: namespace, database, published revision, next sequence,
+  active or retired;
+- the anchor (latest C03 revision mark) per (namespace, local database);
 - at most one pending publication per stream, with its exact descriptor bytes
   and outbox payload file;
 - consumption cursors per (namespace, local database, remote stream), including
@@ -245,7 +257,8 @@ handling applies.
 | Payload published, descriptor missing | Consumers report "incomplete" and wait; the publisher verifies the existing payload and then writes the descriptor. |
 | Both published, checkpoint not advanced | The publisher verifies both objects byte-for-byte or by digest and advances. No second publication occurs. |
 | Outbox file lost, nothing remote | The pending entry is dropped and the same range is prepared again (no remote object existed). |
-| Import committed, cursor not advanced | The batch is replayed. Reconciliation is idempotent (already present), then the cursor advances. |
+| Import committed, cursor not advanced | The batch is replayed. Reconciliation is idempotent (already present), then the cursor advances together with a new anchor. A mark written without its cursor is harmless: the previous anchor is still present. |
+| Local database restored or rolled back | The anchor is missing, so the stream is retired, cursors are reset, remote batches are replayed and the history is republished from revision zero. |
 | Interrupted copy or cancellation | A temporary file is never visible as a batch; pending and checkpoint state are unchanged. |
 | Storage unavailable (offline) | Local recording continues; outstanding changes are published on a later cycle. |
 
@@ -317,7 +330,8 @@ historical batches. There is no compaction yet.
 
 - Manual invocation only: no scheduler, no background worker and no web UI.
 - `sync` needs exclusive DuckDB access, so stop `serve` first.
-- Restore detection is heuristic (see above).
+- A restore of the database without the matching synchronization state
+  republishes that database's full history in a new stream (see above).
 - Remote-learned facts are republished once per learner, which increases
   storage use proportionally to the number of devices.
 - There is no journal pruning or batch garbage collection. Each listing reads

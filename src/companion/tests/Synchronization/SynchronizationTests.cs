@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 
 using ArtisanLogbook.History;
+using ArtisanLogbook.HistoryStore;
 using ArtisanLogbook.RemoteStorage;
 using ArtisanLogbook.Synchronization;
 
@@ -629,6 +630,73 @@ public sealed class SynchronizationTests
         Assert.That(b.Canonical(), Is.EqualTo(a.Canonical()));
     }
 
+    // 17: a restore that reaches the published revision again with an identical journal entry but different facts
+    [Test]
+    public async Task RestoreThatReproducesThePublishedJournalIsStillDetected()
+    {
+        Device a = NewDevice("a"), b = NewDevice("b");
+        a.Write(Craft("a", "1"));
+        string backup = Path.Combine(_root, "backup.duckdb");
+        a.Stop();
+        File.Copy(a.DatabasePath, backup);
+        a.Start();
+        a.Write(Craft("a", "2"));
+        SyncSummary published = await a.SyncOkAsync(_shared);
+        IReadOnlyList<HistoryChange> journal = a.History.ReadChangesSince(0).Changes;
+        await b.SyncOkAsync(_shared);
+
+        a.Stop();
+        File.Copy(backup, a.DatabasePath, overwrite: true);
+        a.Start();
+        a.Write(Craft("a", "2") with { ConcentrationSpent = 5 });
+        Assert.That(a.Revision, Is.EqualTo(published.PublishedRevision));
+        Assert.That(a.History.ReadChangesSince(0).Changes, Is.EqualTo(journal),
+            "Revision numbers and journal entries match what was published, but the craft holds an unpublished fact.");
+
+        SyncSummary restored = await a.SyncOkAsync(_shared);
+        Assert.That(restored.Warnings, Has.Some.Contains("restored or rolled back"));
+        Assert.That(restored.StreamId, Is.Not.EqualTo(published.StreamId));
+        Assert.That(restored.PublishedRevision, Is.EqualTo(a.Revision), "The restored history is published from revision zero.");
+
+        await ConvergeAsync(_shared, a, b);
+        Assert.That(b.History.ReadAll().Single(c => c.Identity.Observation == "2").ConcentrationSpent, Is.EqualTo(5));
+        Assert.That(b.Canonical(), Is.EqualTo(a.Canonical()));
+    }
+
+    // 17: a restore that drops imported history while the publication checkpoint still matches the journal
+    [Test]
+    public async Task RestoreAfterAnUnpublishedImportReplaysTheImportedBatches()
+    {
+        Device a = NewDevice("a"), b = NewDevice("b");
+        a.Write(Craft("a", "1"));
+        SyncSummary published = await a.SyncOkAsync(_shared);
+        string backup = Path.Combine(_root, "backup.duckdb");
+        a.Stop();
+        File.Copy(a.DatabasePath, backup);
+        a.Start();
+        b.Write(Craft("b", "1"));
+        await b.SyncOkAsync(_shared);
+
+        // A imports B's batch and stops before publishing what it learned.
+        a.FaultPoint = (point, _) => point == "publish:before-page" ? throw new SimulatedCrashException(point) : Task.CompletedTask;
+        Assert.ThrowsAsync<SimulatedCrashException>(() => a.SyncAsync(_shared));
+        Assert.That(a.Status.Consumption, Has.Count.EqualTo(1));
+        Assert.That(a.Status.Publications.Single().PublishedRevision, Is.EqualTo(published.PublishedRevision));
+        a.FaultPoint = null;
+
+        a.Stop();
+        File.Copy(backup, a.DatabasePath, overwrite: true);
+        a.Start();
+        Assert.That(a.Revision, Is.EqualTo(published.PublishedRevision), "The restored copy still holds the published revision.");
+        SyncSummary restored = await a.SyncOkAsync(_shared);
+        Assert.That(restored.Warnings, Has.Some.Contains("restored or rolled back"));
+        Assert.That(restored.InsertedCrafts, Is.EqualTo(1), "B's batch is replayed instead of being treated as consumed.");
+        Assert.That(a.History.ReadAll().Select(c => c.Identity.Origin), Is.EquivalentTo(new[] { "a", "b" }));
+
+        await ConvergeAsync(_shared, a, b);
+        Assert.That(b.Canonical(), Is.EqualTo(a.Canonical()));
+    }
+
     // Cloned installation together with its synchronization state
     [Test]
     public async Task ClonedInstallationForksToANewDeviceIdentityWithoutOverwriting()
@@ -670,6 +738,7 @@ public sealed class SynchronizationTests
                 DROP TABLE HistoryChange;
                 DROP TABLE HistoryRevision;
                 DROP TABLE HistoryDatabase;
+                DROP TABLE HistoryRevisionMark;
                 UPDATE __HistoryStoreMigration SET Version = 2
                 """);
         }

@@ -10,9 +10,10 @@ The store keeps one dedicated writer connection alive for its entire lifetime.
 are unchanged. Schema initialization/validation finishes before the constructor
 returns. Schema-v2 files are upgraded on writable open; read-only opens never migrate.
 `GetCurrentRevision` and `ReadChangesSince` expose durable local revisions and
-bounded canonical change pages; `GetDatabaseId` returns the stable database incarnation ID that scopes them.
+bounded canonical change pages; `GetDatabaseId` returns the stable database incarnation ID that scopes them, and
+`MarkCurrentRevision`/`ContainsRevisionMark` record and check random revision marks that a restored copy cannot reproduce.
 See the [change tracking contract](../../../../docs/companion/history-changes.md)
-for allocation, migration/bootstrap, identity, pagination and snapshot guarantees.
+for allocation, migration/bootstrap, identity, revision mark, pagination and snapshot guarantees.
 
 `Read`, `ReadAll`, `ReadHistory`, `ReadDimensions`, `ReadStatus`, `QueryCrafts`, and `SchemaVersion` each open
 and dispose their own connection. No connection is exposed to callers or shared

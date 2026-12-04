@@ -18,5 +18,8 @@ Invariants:
   published and verified.
 - A consumption cursor advances only after its import commits.
 - A stream gap is never skipped.
+- Checkpoints are reused only while the local database still contains the C03
+  revision mark recorded with the latest of them. A restored or rolled-back
+  database republishes in a new stream and replays remote batches.
 
 See [incremental synchronization](../../../../docs/companion/synchronization.md).
