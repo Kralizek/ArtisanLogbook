@@ -59,6 +59,9 @@ public sealed class ApplicationPaths
 
     public string ApplicationStateDatabase => Path.Combine(DataDirectory, "application-state.sqlite3");
 
+    /// <summary>C08 device identity, checkpoints and pending publications; never relocated by --database.</summary>
+    public string SynchronizationDirectory => Path.Combine(DataDirectory, "synchronization");
+
     public string DataDirectory
     {
         get

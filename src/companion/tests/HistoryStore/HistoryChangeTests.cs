@@ -464,6 +464,48 @@ public sealed class HistoryChangeTests
         Assert.That(page.HasMore, Is.False);
     }
 
+    [Test]
+    public void DatabaseIdentityIsStableAcrossReopenAndCopyButNewForANewDatabase()
+    {
+        Guid id;
+        using (Store store = new(_path))
+        {
+            id = store.GetDatabaseId();
+            Assert.That(store.Write(Craft("one")).IsSuccessful, Is.True);
+        }
+        using (Store reopened = new(_path))
+            Assert.That(reopened.GetDatabaseId(), Is.EqualTo(id));
+        using (Store readOnly = new(_path, readOnly: true))
+            Assert.That(readOnly.GetDatabaseId(), Is.EqualTo(id));
+        string copy = Path.Combine(_directory, "copy.duckdb");
+        File.Copy(_path, copy);
+        using (Store copied = new(copy))
+            Assert.That(copied.GetDatabaseId(), Is.EqualTo(id));
+        Assert.That(Store.Erase(_path), Is.True);
+        using Store recreated = new(_path);
+        Assert.That(recreated.GetDatabaseId(), Is.Not.EqualTo(id));
+    }
+
+    [Test]
+    public void DatabasesCreatedBeforeIdentityGainOneWhenAWriterOpensThem()
+    {
+        using (Store original = new(_path))
+            Assert.That(original.Write(Craft("legacy")).IsSuccessful, Is.True);
+        using (DuckDBConnection connection = Open())
+            connection.Execute("DROP TABLE HistoryDatabase");
+        using (Store readOnly = new(_path, readOnly: true))
+            Assert.Throws<InvalidOperationException>(() => readOnly.GetDatabaseId());
+        MakeLegacy();
+        Guid id;
+        using (Store migrated = new(_path))
+        {
+            id = migrated.GetDatabaseId();
+            Assert.That(migrated.ReadChangesSince(0).History.Crafts.Single().Identity, Is.EqualTo(Craft("legacy").Identity));
+        }
+        using Store reopened = new(_path);
+        Assert.That(reopened.GetDatabaseId(), Is.EqualTo(id));
+    }
+
     private static CraftObservation Craft(string id) =>
         new(new("origin", id), Retail, DateTimeOffset.Parse("2026-11-29T12:00:00Z"), 7, new("character"));
 

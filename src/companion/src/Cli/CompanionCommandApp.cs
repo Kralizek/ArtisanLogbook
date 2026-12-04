@@ -54,6 +54,15 @@ public static class CompanionCommandApp
                     .WithDescription("Verify a portable history archive and merge it into the local database.")
                     .WithExample(["history", "import", "crafts.alhistory"]);
             });
+            config.AddBranch<SyncBranchSettings>("sync", sync =>
+            {
+                sync.SetDescription("Synchronize history through a trusted shared directory: import other installations' batches, " +
+                    "then publish local changes (one manual cycle).");
+                sync.SetDefaultCommand<SyncCommand>();
+                sync.AddCommand<SyncStatusCommand>("status")
+                    .WithDescription("Show local synchronization identity, checkpoints and issues without syncing.")
+                    .WithExample(["sync", "status"]);
+            });
             config.AddCommand<StatusCommand>("status")
                 .WithDescription("Show read-only history counts across all game contexts.")
                 .WithExample(["status"])

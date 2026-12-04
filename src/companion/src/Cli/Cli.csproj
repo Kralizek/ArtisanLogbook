@@ -21,6 +21,7 @@
     <ProjectReference Include="../HistoryExchange/HistoryExchange.csproj" />
     <ProjectReference Include="../ImportService/ImportService.csproj" />
     <ProjectReference Include="../Runtime/Runtime.csproj" />
+    <ProjectReference Include="../Synchronization/Synchronization.csproj" />
   </ItemGroup>
   <ItemGroup>
     <None Include="../../README.md" Pack="true" PackagePath="/" />

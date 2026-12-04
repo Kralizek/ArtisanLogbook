@@ -56,6 +56,27 @@ public sealed partial class HistoryStore
     public long GetCurrentRevision(CancellationToken cancellationToken = default) =>
         ReadSnapshot((transaction, token) => ReadRevision(transaction, token), cancellationToken);
 
+    /// <summary>
+    /// Returns the stable identifier of this database incarnation. Revisions are only ordered within one database ID.
+    /// </summary>
+    public Guid GetDatabaseId(CancellationToken cancellationToken = default) =>
+        ReadSnapshot((transaction, token) =>
+        {
+            token.ThrowIfCancellationRequested();
+            bool present = transaction.Connection!.ExecuteScalar<long>("""
+                SELECT COUNT(*) FROM information_schema.tables
+                WHERE table_schema = 'main' AND table_name = 'HistoryDatabase'
+                """, transaction: transaction) > 0;
+            string? id = present
+                ? transaction.Connection!.ExecuteScalar<string?>(
+                    "SELECT DatabaseId FROM HistoryDatabase WHERE Id = 1", transaction: transaction)
+                : null;
+            if (id is null || !Guid.TryParseExact(id, "D", out Guid databaseId))
+                throw new InvalidOperationException(
+                    "The history database has no identity yet. Open it with a writable HistoryStore to assign one.");
+            return databaseId;
+        }, cancellationToken);
+
     private static long ReadRevision(DbTransaction transaction, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();

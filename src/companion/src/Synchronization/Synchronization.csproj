@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Tests.Synchronization" />
+    <PackageReference Include="Dapper" />
+    <PackageReference Include="Microsoft.Data.Sqlite" />
+    <ProjectReference Include="../HistoryExchange/HistoryExchange.csproj" />
+    <ProjectReference Include="../HistoryStore/HistoryStore.csproj" />
+    <ProjectReference Include="../ImportService/ImportService.csproj" />
+    <ProjectReference Include="../RemoteStorage/RemoteStorage.csproj" />
+  </ItemGroup>
+</Project>
