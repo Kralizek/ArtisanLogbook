@@ -65,7 +65,8 @@ public sealed class LuaSyntaxException(string message, int line, int column)
 /// </summary>
 public static class LuaDataParser
 {
-    private const int MaximumCharacters = 16 * 1024 * 1024;
+    // Bounds hostile input while accepting long-lived ledgers; the addon imposes no size limit.
+    private const int MaximumCharacters = 128 * 1024 * 1024;
     private const int MaximumEntries = 5_000_000;
     private const int MaximumDepth = 128;
     private static readonly HashSet<string> Keywords =

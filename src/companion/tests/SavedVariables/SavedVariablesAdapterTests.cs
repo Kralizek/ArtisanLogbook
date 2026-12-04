@@ -34,6 +34,16 @@ public class SavedVariablesAdapterTests
         });
     }
 
+    [Test]
+    public void ParserAcceptsLedgersLargerThanSixteenMebibytes()
+    {
+        string source = "ArtisanLogbookDB = { schemaVersion = 4 }" + new string(' ', 24 * 1024 * 1024);
+
+        LuaDocument document = LuaDataParser.Parse(source);
+
+        Assert.That(((LuaTable)document.Assignments["ArtisanLogbookDB"]!).Get("schemaVersion"), Is.EqualTo(4d));
+    }
+
     [TestCase("ArtisanLogbookDB = os.execute('bad')")]
     [TestCase("ArtisanLogbookDB = { schemaVersion = 4,")]
     [TestCase("ArtisanLogbookDB = function() return {} end")]
