@@ -232,12 +232,7 @@ public sealed class SynchronizationService
                 "into it (it was restored or rolled back). It is published again as a new stream and remote batches " +
                 "are replayed into it.");
             if (active is not null)
-            {
-                PendingPublication? pending = state.RetireStream(active.StreamId,
-                    "Local history was restored or rolled back.", resetConsumption: true);
-                if (pending is not null)
-                    TryDelete(Path.Combine(state.OutboxDirectory, pending.PayloadFile));
-            }
+                RetireStream(active.StreamId, "Local history was restored or rolled back.", resetConsumption: true);
             else
                 state.ResetConsumption(_namespace, _database);
             return state.CreateStream(_namespace, _database);
@@ -252,15 +247,42 @@ public sealed class SynchronizationService
             List<Guid> streams = entries
                 .Where(e => e.IsFolder)
                 .Select(e => SyncProtocol.TryParseStreamFolder(e.Name, out Guid stream) ? stream : Guid.Empty)
-                .Where(s => s != Guid.Empty && s != _stream.StreamId)
+                .Where(s => s != Guid.Empty)
                 .OrderBy(s => s.ToString("N"), StringComparer.Ordinal)
                 .ToList();
+            if (streams.Contains(_stream.StreamId) && await ActiveStreamAdvancedAsync().ConfigureAwait(false))
+                HandleFork();
+
             CompanionImportService import = new(_history);
             foreach (Guid stream in streams)
             {
                 token.ThrowIfCancellationRequested();
-                await ConsumeStreamAsync(stream, import).ConfigureAwait(false);
+                if (stream != _stream.StreamId)
+                    await ConsumeStreamAsync(stream, import).ConfigureAwait(false);
             }
+        }
+
+        private async Task<bool> ActiveStreamAdvancedAsync()
+        {
+            IReadOnlyList<StorageEntry> entries = await _storage.ListAsync(SyncProtocol.StreamFolder(_stream.StreamId), token)
+                .ConfigureAwait(false);
+            PendingPublication? pending = state.GetPendingForStream(_stream.StreamId);
+            foreach (StorageEntry entry in entries)
+            {
+                if (entry.IsFolder || !SyncProtocol.TryParseDescriptorName(entry.Name, out long sequence)
+                    || sequence < _stream.NextSequence)
+                    continue;
+
+                // A crash after uploading our own pending descriptor is not another publisher advancing the stream.
+                if (pending is null || sequence != pending.Sequence)
+                    return true;
+                byte[] published = await ReadMetadataAsync(SyncProtocol.DescriptorKey(_stream.StreamId, sequence))
+                    .ConfigureAwait(false)
+                    ?? throw new StorageUnavailableException("A listed publication descriptor could not be read back.");
+                if (!published.AsSpan().SequenceEqual(pending.Descriptor))
+                    return true;
+            }
+            return false;
         }
 
         private async Task ConsumeStreamAsync(Guid remote, CompanionImportService import)
@@ -463,13 +485,14 @@ public sealed class SynchronizationService
                 string sha;
                 try
                 {
-                    (length, sha) = WritePayload(temporary, page.History);
+                    (length, sha) = await WritePayloadAsync(temporary, page.History).ConfigureAwait(false);
                     if (length > _options.TargetBatchBytes && page.Changes.Count > 1)
                     {
                         // Fewer journal entries, same fixed window; a canonical record is never split.
                         pageSize = Math.Max(1, page.Changes.Count / 2);
                         continue;
                     }
+                    token.ThrowIfCancellationRequested();
                     long sequence = _stream.NextSequence;
                     string file = $"{_stream.StreamId:N}-{sequence:D12}.alhistory";
                     File.Move(temporary, Path.Combine(state.OutboxDirectory, file), overwrite: true);
@@ -495,77 +518,77 @@ public sealed class SynchronizationService
             }
         }
 
-        private static (long Length, string Sha256) WritePayload(string path, CraftHistory history)
+        private async Task<(long Length, string Sha256)> WritePayloadAsync(string path, CraftHistory history)
         {
             FileStreamOptions options = new() { Mode = FileMode.CreateNew, Access = FileAccess.ReadWrite };
             if (!OperatingSystem.IsWindows())
                 options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
             using FileStream file = new(path, options);
-            HistoryBundle.Write(file, history);
+            HistoryBundle.Write(file, history, token);
             file.Flush(flushToDisk: true);
             file.Position = 0;
-            return (file.Length, Convert.ToHexStringLower(SHA256.HashData(file)));
+            return (file.Length, Convert.ToHexStringLower(await SHA256.HashDataAsync(file, token).ConfigureAwait(false)));
         }
 
-        /// <summary>Completes every pending publication; returns false if the active stream forked.</summary>
+        /// <summary>Completes the active stream's pending publication; returns false if the stream changed.</summary>
         private async Task<bool> FlushPendingAsync()
         {
-            bool continued = true;
-            foreach (PendingPublication pending in state.GetPendingForStream(_stream.StreamId))
+            PendingPublication? pending = state.GetPendingForStream(_stream.StreamId);
+            if (pending is null)
+                return true;
+            token.ThrowIfCancellationRequested();
+            string file = Path.Combine(state.OutboxDirectory, pending.PayloadFile);
+            switch (await PublishPendingAsync(pending, file).ConfigureAwait(false))
             {
-                token.ThrowIfCancellationRequested();
-                string file = Path.Combine(state.OutboxDirectory, pending.PayloadFile);
-                switch (await PublishPendingAsync(pending, file).ConfigureAwait(false))
-                {
-                    case PublishResult.Published:
-                        state.CompletePublication(pending);
-                        TryDelete(file);
-                        _publishedBatches++;
-                        _publishedChanges += pending.ThroughRevision - pending.FromRevision;
-                        break;
-                    case PublishResult.Lost:
-                        // Nothing exists remotely for this sequence, so the range is safely prepared again.
-                        state.DropPending(pending.StreamId);
-                        break;
-                    case PublishResult.Fork:
-                        state.DropPending(pending.StreamId);
-                        TryDelete(file);
-                        if (pending.StreamId == _stream.StreamId)
-                        {
-                            HandleFork();
-                            continued = false;
-                        }
-                        break;
-                }
+                case PublishResult.Published:
+                    state.CompletePublication(pending);
+                    TryDelete(file);
+                    _publishedBatches++;
+                    _publishedChanges += pending.ThroughRevision - pending.FromRevision;
+                    return true;
+                case PublishResult.Lost:
+                    // A peer may already have consumed the batch before storage rolled back.
+                    RetireStream(pending.StreamId, "The exact pending publication bytes were lost.", resetConsumption: false);
+                    _stream = state.CreateStream(_namespace, _database);
+                    _warnings.Add("The pending batch bytes are missing locally and remotely. Its sequence will not be reused; " +
+                        "the local history is published again in a new stream.");
+                    return false;
+                case PublishResult.Fork:
+                    HandleFork();
+                    return false;
+                default:
+                    throw new InvalidOperationException("Unexpected publication result.");
             }
-            return continued;
+        }
+
+        private void RetireStream(Guid streamId, string reason, bool resetConsumption)
+        {
+            PendingPublication? pending = state.RetireStream(streamId, reason, resetConsumption);
+            if (pending is not null)
+                TryDelete(Path.Combine(state.OutboxDirectory, pending.PayloadFile));
         }
 
         /// <summary>
-        /// Another publisher already wrote different bytes for this stream sequence: the installation and its state
-        /// were cloned. This copy abandons the shared stream, takes a new device identity and republishes its
-        /// database from revision zero in a new stream. The other copy's batches remain valid and are consumed.
+        /// The remote stream has publications not accounted for by local state. A new device identity requires
+        /// new streams in every namespace; earlier remote batches remain valid and can be consumed normally.
         /// </summary>
         private void HandleFork()
         {
             if (++_forks > MaximumForksPerCycle)
                 throw new InvalidOperationException("Publication forked repeatedly; synchronization stopped.");
-            PendingPublication? pending = state.RetireStream(_stream.StreamId,
-                "Another installation published to this stream (cloned state).", resetConsumption: false);
-            if (pending is not null)
-                TryDelete(Path.Combine(state.OutboxDirectory, pending.PayloadFile));
-            _device = Guid.NewGuid();
-            state.ReplaceDevice(_device);
+            _device = state.RotateDeviceAndRetireStreams("Remote publication diverged from local synchronization state.");
+            CleanOutbox();
             _stream = state.CreateStream(_namespace, _database);
-            _warnings.Add("Another installation published different batches under this installation's stream " +
-                "(cloned synchronization state). This installation took a new device identity and republishes its history.");
+            _warnings.Add("The remote publication stream advanced beyond or diverged from local state (possible " +
+                "cloned synchronization state). This installation took a new device identity and retires its previous streams.");
         }
 
         private async Task<PublishResult> PublishPendingAsync(PendingPublication pending, string file)
         {
             StorageKey payloadKey = SyncProtocol.PayloadKey(pending.StreamId, pending.Sequence);
             StorageKey descriptorKey = SyncProtocol.DescriptorKey(pending.StreamId, pending.Sequence);
-            if (!File.Exists(file))
+            await using FileStream? payload = OpenOutbox(file);
+            if (payload is null)
             {
                 byte[]? published = await ReadMetadataAsync(descriptorKey).ConfigureAwait(false);
                 if (published is not null)
@@ -585,9 +608,8 @@ public sealed class SynchronizationService
             }
             else
             {
-                PublishOutcome outcome;
-                await using (FileStream payload = new(file, FileMode.Open, FileAccess.Read, FileShare.Read))
-                    outcome = await _storage.PublishIfAbsentAsync(payloadKey, payload, token).ConfigureAwait(false);
+                await VerifyOutboxPayloadAsync(payload, pending).ConfigureAwait(false);
+                PublishOutcome outcome = await _storage.PublishIfAbsentAsync(payloadKey, payload, token).ConfigureAwait(false);
                 if (outcome == PublishOutcome.AlreadyExists && !await RemotePayloadMatchesAsync(payloadKey, pending).ConfigureAwait(false))
                     return PublishResult.Fork;
             }
@@ -606,6 +628,43 @@ public sealed class SynchronizationService
             if (owner.FaultPoint is { } afterDescriptor)
                 await afterDescriptor("publish:after-descriptor", token).ConfigureAwait(false);
             return PublishResult.Published;
+        }
+
+        private static FileStream? OpenOutbox(string file)
+        {
+            try
+            {
+                return new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+            }
+            catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return null;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                throw new StorageUnavailableException("The prepared outbox payload could not be opened.", exception);
+            }
+        }
+
+        private async Task VerifyOutboxPayloadAsync(FileStream payload, PendingPublication pending)
+        {
+            try
+            {
+                if (payload.Length == pending.PayloadLength
+                    && string.Equals(Convert.ToHexStringLower(await SHA256.HashDataAsync(payload, token).ConfigureAwait(false)),
+                        pending.PayloadSha256, StringComparison.Ordinal))
+                {
+                    payload.Position = 0;
+                    return;
+                }
+            }
+            catch (IOException exception)
+            {
+                throw new StorageUnavailableException("The prepared outbox payload could not be read.", exception);
+            }
+            throw new StorageUnavailableException(
+                $"The prepared outbox payload for stream {pending.StreamId}, batch {pending.Sequence} failed integrity verification; " +
+                "the publication checkpoint was not advanced.");
         }
 
         private async Task<bool> RemotePayloadExistsAsync(StorageKey key)

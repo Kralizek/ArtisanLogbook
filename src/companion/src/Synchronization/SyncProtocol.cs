@@ -74,7 +74,8 @@ public static partial class SyncProtocol
         JsonElement root = document.RootElement;
         RequireMembers(root, ["format", "version", "kind", "namespace"]);
         RequireHeader(root, NamespaceKind);
-        return ReadGuid(root, "namespace");
+        Guid namespaceId = ReadGuid(root, "namespace");
+        return namespaceId != Guid.Empty ? namespaceId : throw Invalid("The synchronization namespace cannot be empty.");
     }
 
     public static byte[] EncodeDescriptor(BatchDescriptor descriptor)

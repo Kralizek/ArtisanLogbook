@@ -188,14 +188,30 @@ internal sealed class SyncStateStore : IDisposable
         Guid? existing = ReadDevice();
         if (existing is Guid device)
             return device;
-        ReplaceDevice(Guid.NewGuid());
-        return ReadDevice()!.Value;
+        Guid created = Guid.NewGuid();
+        InTransaction(transaction => SetDevice(created, transaction));
+        return created;
     }
 
-    public void ReplaceDevice(Guid device) => InTransaction(transaction => _connection.Execute("""
+    private void SetDevice(Guid device, IDbTransaction transaction) => _connection.Execute("""
         INSERT INTO device (singleton, device_id) VALUES (1, @Device)
         ON CONFLICT (singleton) DO UPDATE SET device_id = excluded.device_id
-        """, new { Device = Text(device) }, transaction));
+        """, new { Device = Text(device) }, transaction);
+
+    /// <summary>A publisher's identity cannot change within a stream, including streams in other namespaces.</summary>
+    public Guid RotateDeviceAndRetireStreams(string reason)
+    {
+        Guid device = Guid.NewGuid();
+        InTransaction(transaction =>
+        {
+            _connection.Execute("""
+                DELETE FROM pending_publication WHERE stream_id IN (SELECT stream_id FROM publication_stream WHERE active = 1);
+                UPDATE publication_stream SET active = 0, retired_reason = @Reason WHERE active = 1;
+                """, new { Reason = Truncate(reason) }, transaction);
+            SetDevice(device, transaction);
+        });
+        return device;
+    }
 
     public Guid? GetBinding(string location) => ToGuid(_connection.ExecuteScalar<string?>(
         "SELECT namespace_id FROM storage_binding WHERE location = @location", new { location }));
@@ -232,7 +248,7 @@ internal sealed class SyncStateStore : IDisposable
     public PendingPublication? RetireStream(Guid streamId, string reason, bool resetConsumption)
     {
         LocalStream stream = GetStream(streamId);
-        PendingPublication? pending = GetPendingForStream(streamId).SingleOrDefault();
+        PendingPublication? pending = GetPendingForStream(streamId);
         InTransaction(transaction =>
         {
             _connection.Execute("""
@@ -289,8 +305,8 @@ internal sealed class SyncStateStore : IDisposable
     public IReadOnlyList<PendingPublication> GetPending(Guid namespaceId) =>
         QueryPending("WHERE s.namespace_id = @Namespace", new { Namespace = Text(namespaceId) });
 
-    public IReadOnlyList<PendingPublication> GetPendingForStream(Guid streamId) =>
-        QueryPending("WHERE p.stream_id = @Stream", new { Stream = Text(streamId) });
+    public PendingPublication? GetPendingForStream(Guid streamId) =>
+        QueryPending("WHERE p.stream_id = @Stream", new { Stream = Text(streamId) }).SingleOrDefault();
 
     public IReadOnlyList<PendingPublication> GetAllPending() => QueryPending("", null);
 
@@ -341,9 +357,6 @@ internal sealed class SyncStateStore : IDisposable
         _connection.Execute("DELETE FROM pending_publication WHERE stream_id = @Stream",
             new { Stream = Text(pending.StreamId) }, transaction);
     });
-
-    public void DropPending(Guid streamId) => InTransaction(transaction => _connection.Execute(
-        "DELETE FROM pending_publication WHERE stream_id = @Stream", new { Stream = Text(streamId) }, transaction));
 
     public ConsumptionCursor? GetCursor(Guid namespaceId, Guid databaseId, Guid remoteStream) =>
         QueryCursors("WHERE namespace_id = @Namespace AND database_id = @Database AND remote_stream_id = @Remote",

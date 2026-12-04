@@ -64,12 +64,17 @@ identity yet. `HistoryStore.GetDatabaseId()` exposes the identity.
   backup taken just before an anchor was written. That only republishes
   history; it never skips any.
 - **Cloned installation (database and synchronization state copied).** Both
-  copies share a device ID and stream. The first copy to publish a given
-  sequence wins. When the other copy finds different bytes under that sequence,
-  it never overwrites them. It retires its stream, takes a new device ID, and
-  republishes its database from revision zero in a new stream. Its earlier
-  identical batches remain valid. The other copy's batches are consumed
-  normally.
+  copies share a device ID and streams. Before excluding its own stream from
+  discovery, a copy checks for remote descriptors beyond its publication
+  checkpoint. An exact match for its pending descriptor is normal crash
+  recovery; any further sequence or a mismatch indicates divergence. This
+  detects advancement even if the copy has no local changes. A collision
+  during publication also triggers a fork and never overwrites remote bytes.
+  The copy takes a new device ID and atomically retires all its old publication
+  streams and pending entries, across namespaces and databases. It starts
+  each replacement stream from revision zero when next synchronizing that
+  database and namespace. Consumption cursors remain valid, and batches in
+  the old streams are consumed normally.
 
 ## Protocol v1 and storage layout
 
@@ -198,7 +203,8 @@ One cycle runs these steps in order:
 2. Open the state and resolve the device, database and revision.
 3. Resolve the namespace.
 4. Resolve the publication stream.
-5. **Consume** remote batches.
+5. **Consume** remote batches, checking the local stream for unexpected
+   advancement before excluding it.
 6. **Publish** local changes, including enrichment imported in step 5.
 
 Consuming first means that one cycle publishes what it just learned. A single
@@ -215,8 +221,8 @@ Results:
 - **Completed**: everything was consumed and published.
 - **CompletedWithIssues**: a conflict, invalid batch, gap or incomplete batch is
   outstanding.
-- **StorageUnavailable**: transport failed. Progress already checkpointed is
-  kept, and the outcome is never reported as success.
+- **StorageUnavailable**: transport or outbox integrity failed. Progress
+  already checkpointed is kept, and the outcome is never reported as success.
 
 Cancellation is honoured between and inside steps without losing pending work.
 
@@ -253,10 +259,10 @@ handling applies.
 | Interruption | Recovery |
 | --- | --- |
 | Before the outbox entry is recorded | Nothing durable; the range is prepared again. |
-| Outbox recorded, nothing remote | The prepared file is published unchanged next time. |
+| Outbox recorded, nothing remote | The prepared file's length and SHA-256 are checked before it is published unchanged. A corrupt file blocks publication and the pending entry remains available for retry after repair. |
 | Payload published, descriptor missing | Consumers report "incomplete" and wait; the publisher verifies the existing payload and then writes the descriptor. |
 | Both published, checkpoint not advanced | The publisher verifies both objects byte-for-byte or by digest and advances. No second publication occurs. |
-| Outbox file lost, nothing remote | The pending entry is dropped and the same range is prepared again (no remote object existed). |
+| Outbox file lost, nothing remote | Another device may already have consumed the batch before storage rolled back. The stream is retired and the history is republished from revision zero under a new stream ID, without reusing the sequence or changing the device ID. |
 | Outbox file lost, matching descriptor exists | The publisher verifies the remote payload length and digest before advancing. If the payload is missing or invalid, synchronization stops without advancing; restore the outbox or repair the trusted storage before retrying. |
 | Import committed, cursor not advanced | The batch is replayed. Reconciliation is idempotent (already present), then the cursor advances together with a new anchor. A mark written without its cursor is harmless: the previous anchor is still present. |
 | Local database restored or rolled back | The anchor is missing, so the stream is retired, cursors are reset, remote batches are replayed and the history is republished from revision zero. |

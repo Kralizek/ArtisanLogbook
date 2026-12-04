@@ -406,8 +406,7 @@ public sealed class SynchronizationTests
             ? throw new SimulatedCrashException(point) : Task.CompletedTask;
         Assert.ThrowsAsync<SimulatedCrashException>(() => a.SyncAsync(_shared));
         Guid stream = a.Status.Publications.Single().Stream;
-        string localPayload = Path.Combine(a.StateDirectory, "sync-outbox", $"{stream:N}-000000000001.alhistory");
-        File.Delete(localPayload);
+        File.Delete(OutboxPayload(a));
 
         string remotePayload = _shared.Payload(stream, 1);
         if (corruptPayload)
@@ -428,6 +427,66 @@ public sealed class SynchronizationTests
         Assert.That(failed.PublishedRevision, Is.Zero);
         Assert.That(failed.PendingPublications, Is.EqualTo(1));
         Assert.That(File.Exists(_shared.Descriptor(stream, 1)), Is.True);
+    }
+
+    [Test]
+    public async Task MissingPendingBatchDoesNotReuseASequenceAPeerMayHaveConsumed()
+    {
+        Device a = NewDevice("a"), b = NewDevice("b");
+        a.Write(Craft("a", "1"));
+        SyncSummary first = await a.SyncOkAsync(_shared);
+        a.Write(Craft("a", "2"));
+        a.FaultPoint = (point, _) => point == "publish:after-descriptor"
+            ? throw new SimulatedCrashException(point) : Task.CompletedTask;
+        Assert.ThrowsAsync<SimulatedCrashException>(() => a.SyncAsync(_shared));
+        SyncSummary consumed = await b.SyncOkAsync(_shared);
+        Assert.That(consumed.Cursors.Single().LastSequence, Is.EqualTo(2));
+
+        File.Delete(OutboxPayload(a));
+        File.Delete(_shared.Descriptor(first.StreamId, 2));
+        File.Delete(_shared.Payload(first.StreamId, 2));
+        a.Write(Craft("a", "2") with { ConcentrationSpent = 5 });
+        a.FaultPoint = null;
+        SyncSummary recovered = await a.SyncOkAsync(_shared);
+
+        Assert.That(recovered.StreamId, Is.Not.EqualTo(first.StreamId));
+        Assert.That(recovered.DeviceId, Is.EqualTo(first.DeviceId));
+        Assert.That(recovered.PendingPublications, Is.Zero);
+        Assert.That(recovered.Warnings, Has.Some.Contains("sequence will not be reused"));
+        Assert.That(File.Exists(_shared.Descriptor(first.StreamId, 2)), Is.False);
+        Assert.That(File.Exists(_shared.Payload(first.StreamId, 2)), Is.False);
+        await b.SyncOkAsync(_shared);
+        Assert.That(b.History.ReadAll().Single(c => c.Identity.Observation == "2").ConcentrationSpent, Is.EqualTo(5));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task InvalidLocalOutboxIsNotUploadedAndCanBeRetried(bool truncate)
+    {
+        Device a = NewDevice("a");
+        a.Write(Craft("a", "1"));
+        a.FaultPoint = (point, _) => point == "publish:after-outbox"
+            ? throw new SimulatedCrashException(point) : Task.CompletedTask;
+        Assert.ThrowsAsync<SimulatedCrashException>(() => a.SyncAsync(_shared));
+        string outbox = OutboxPayload(a);
+        byte[] expected = File.ReadAllBytes(outbox);
+        byte[] invalid = truncate ? expected[..^1] : (byte[])expected.Clone();
+        invalid[0] ^= 0xff;
+        File.WriteAllBytes(outbox, invalid);
+
+        a.FaultPoint = null;
+        SyncSummary failed = await a.SyncAsync(_shared);
+        Assert.That(failed.Outcome, Is.EqualTo(SyncOutcome.StorageUnavailable));
+        Assert.That(failed.Error, Does.Contain("outbox payload").And.Contain("integrity verification"));
+        Assert.That(failed.PublishedRevision, Is.Zero);
+        Assert.That(failed.PendingPublications, Is.EqualTo(1));
+        Assert.That(_shared.AllFiles().Select(Path.GetFileName), Is.EqualTo(new[] { SyncProtocol.MarkerName }));
+
+        File.WriteAllBytes(outbox, expected);
+        SyncSummary recovered = await a.SyncOkAsync(_shared);
+        Assert.That(recovered.StreamId, Is.EqualTo(failed.StreamId));
+        Assert.That(recovered.PendingPublications, Is.Zero);
+        Assert.That(File.ReadAllBytes(_shared.Payload(recovered.StreamId, 1)), Is.EqualTo(expected));
     }
 
     // 11 and 16: crash or cancellation after a committed import but before the cursor advanced
@@ -766,8 +825,9 @@ public sealed class SynchronizationTests
     }
 
     // Cloned installation together with its synchronization state
-    [Test]
-    public async Task ClonedInstallationForksToANewDeviceIdentityWithoutOverwriting()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task ClonedInstallationForksToANewDeviceIdentityWithoutOverwriting(bool cloneHasNewCraft)
     {
         Device a = NewDevice("a");
         a.Write(Craft("a", "1"));
@@ -777,7 +837,8 @@ public sealed class SynchronizationTests
         a.Start();
 
         a.Write(Craft("a", "original"));
-        clone.Write(Craft("a", "cloned"));
+        if (cloneHasNewCraft)
+            clone.Write(Craft("a", "cloned"));
         SyncSummary original = await a.SyncOkAsync(_shared);
         byte[] published = File.ReadAllBytes(_shared.Payload(original.StreamId, 2));
 
@@ -785,11 +846,47 @@ public sealed class SynchronizationTests
         Assert.That(forked.Warnings, Has.Some.Contains("cloned synchronization state"));
         Assert.That(forked.DeviceId, Is.Not.EqualTo(first.DeviceId));
         Assert.That(forked.StreamId, Is.Not.EqualTo(first.StreamId));
+        Assert.That(forked.InsertedCrafts, Is.EqualTo(1), "The fork reads the original stream in the same cycle.");
         Assert.That(File.ReadAllBytes(_shared.Payload(original.StreamId, 2)), Is.EqualTo(published), "Nothing was overwritten.");
 
         await ConvergeAsync(_shared, a, clone);
-        Assert.That(a.History.ReadAll().Select(c => c.Identity.Observation), Is.EquivalentTo(new[] { "1", "original", "cloned" }));
+        string[] observations = cloneHasNewCraft ? ["1", "original", "cloned"] : ["1", "original"];
+        Assert.That(a.History.ReadAll().Select(c => c.Identity.Observation), Is.EquivalentTo(observations));
         Assert.That(clone.Canonical(), Is.EqualTo(a.Canonical()));
+    }
+
+    [Test]
+    public async Task CloneWithMatchingPendingBatchForksWhenOriginalAdvancesAndStartsNewStreamsEverywhere()
+    {
+        SharedDirectory second = NewShared("second");
+        Device a = NewDevice("a"), peer = NewDevice("peer");
+        a.Write(Craft("a", "1"));
+        SyncSummary otherStream = await a.SyncOkAsync(second);
+        await peer.SyncOkAsync(second);
+        a.FaultPoint = (point, _) => point == "publish:after-descriptor"
+            ? throw new SimulatedCrashException(point) : Task.CompletedTask;
+        Assert.ThrowsAsync<SimulatedCrashException>(() => a.SyncAsync(_shared));
+        a.FaultPoint = null;
+        a.Stop();
+        Device clone = CopyDevice(a, "clone");
+        a.Start();
+
+        a.Write(Craft("a", "2"));
+        SyncSummary original = await a.SyncOkAsync(_shared);
+        Assert.That(original.DeviceId, Is.EqualTo(otherStream.DeviceId), "The original can complete its own pending batch.");
+        Assert.That(original.PublishedBatches, Is.EqualTo(2), "The original then publishes through the next sequence.");
+        SyncSummary forked = await clone.SyncOkAsync(_shared);
+        Assert.That(forked.DeviceId, Is.Not.EqualTo(original.DeviceId));
+        Assert.That(forked.ImportedBatches, Is.EqualTo(2));
+        Assert.That(clone.Status.Publications.Single(p => p.Stream == otherStream.StreamId).Active, Is.False);
+
+        SyncSummary elsewhere = await clone.SyncOkAsync(second);
+        Assert.That(elsewhere.DeviceId, Is.EqualTo(forked.DeviceId));
+        Assert.That(elsewhere.StreamId, Is.Not.EqualTo(otherStream.StreamId));
+        Assert.That(_shared.Descriptors(original.StreamId), Has.Count.EqualTo(2));
+        Assert.That(second.Descriptors(otherStream.StreamId), Has.Count.EqualTo(1), "The old publisher identity is not reused.");
+        Assert.That((await peer.SyncOkAsync(second)).InsertedCrafts, Is.EqualTo(1));
+        Assert.That(peer.Canonical(), Is.EqualTo(clone.Canonical()));
     }
 
     // 18
@@ -1034,17 +1131,22 @@ public sealed class SynchronizationTests
         }
     }
 
-    [Test]
-    public async Task UnsupportedNamespaceMarkerStopsSynchronizationBeforeAnyChange()
+    [TestCase(2, false)]
+    [TestCase(1, true)]
+    public void InvalidNamespaceMarkerStopsSynchronizationBeforeBinding(int version, bool emptyNamespace)
     {
         Device b = NewDevice("b");
-        b.Write(Craft("b", "1"));
-        File.WriteAllText(Path.Combine(_shared.Path, "artisan-logbook-sync.json"),
-            $"{{\"format\":\"ArtisanLogbookSync\",\"version\":2,\"kind\":\"namespace\",\"namespace\":\"{Guid.NewGuid()}\"}}");
+        if (!emptyNamespace)
+            b.Write(Craft("b", "1"));
+        Guid namespaceId = emptyNamespace ? Guid.Empty : Guid.NewGuid();
+        File.WriteAllText(Path.Combine(_shared.Path, SyncProtocol.MarkerName),
+            $"{{\"format\":\"ArtisanLogbookSync\",\"version\":{version},\"kind\":\"namespace\",\"namespace\":\"{namespaceId}\"}}");
         byte[] before = b.Canonical();
 
         Assert.ThrowsAsync<InvalidDataException>(() => b.SyncAsync(_shared));
         Assert.That(b.Canonical(), Is.EqualTo(before));
+        Assert.That(b.Status.Locations, Is.Empty);
+        Assert.That(b.Status.Publications, Is.Empty);
         Assert.That(_shared.StreamFolders(), Is.Empty);
     }
 
@@ -1128,6 +1230,9 @@ public sealed class SynchronizationTests
         Directory.CreateDirectory(path);
         return new SharedDirectory(path);
     }
+
+    private static string OutboxPayload(Device device) =>
+        Directory.GetFiles(Path.Combine(device.StateDirectory, SyncStateStore.OutboxFolderName), "*.alhistory").Single();
 
     /// <summary>Repeats manual cycles until a complete round publishes and imports nothing.</summary>
     private static async Task<int> ConvergeAsync(SharedDirectory shared, params Device[] devices)
