@@ -1,6 +1,7 @@
 using System.ComponentModel;
 
 using ArtisanLogbook.RemoteStorage;
+using ArtisanLogbook.RemoteStorage.OneDrive;
 using ArtisanLogbook.Runtime;
 using ArtisanLogbook.Synchronization;
 
@@ -15,6 +16,11 @@ namespace ArtisanLogbook.Cli.Commands;
 public class SyncBranchSettings : DatabaseSettings
 {
     public const int MaximumTargetBatchMebibytes = 1024;
+
+    // A flag, not a provider value: Spectre would parse a value named 'onedrive' as the nested 'sync onedrive' branch.
+    [CommandOption("--onedrive")]
+    [Description("Synchronize through the connected personal OneDrive (see 'sync onedrive login') instead of --directory.")]
+    public bool OneDrive { get; init; }
 
     [CommandOption("--directory <PATH>")]
     [Description("Trusted shared synchronization directory (relative to the working directory). It must already exist.")]
@@ -34,45 +40,67 @@ public sealed class SyncSettings : SyncBranchSettings
 {
     public override ValidationResult Validate()
     {
-        if (string.IsNullOrWhiteSpace(Directory))
-            return ValidationResult.Error("Specify the shared synchronization directory with --directory <PATH>.");
+        if (OneDrive && Directory is not null)
+            return ValidationResult.Error("Choose one remote location: --directory <PATH> or --onedrive, not both.");
+        if (!OneDrive && string.IsNullOrWhiteSpace(Directory))
+            return ValidationResult.Error("Specify the shared synchronization directory with --directory <PATH>, or use --onedrive.");
         if (TargetBatchMebibytes is < 1 or > MaximumTargetBatchMebibytes)
             return ValidationResult.Error($"--target-batch-mib must be between 1 and {MaximumTargetBatchMebibytes}.");
         return base.Validate();
     }
 }
 
-public sealed class SyncCommand(ApplicationPaths paths, IAnsiConsole console) : AsyncCommand<SyncSettings>
+public sealed class SyncCommand(ApplicationPaths paths, IAnsiConsole console, OneDriveEnvironment oneDrive)
+    : AsyncCommand<SyncSettings>
 {
     public override async Task<int> ExecuteAsync(CommandContext context, SyncSettings settings)
     {
-        string directory = paths.ResolveSource(settings.Directory!);
         string database = paths.ResolveDatabase(settings.Database);
         string state = paths.SynchronizationDirectory;
         StringComparer comparer = InstallationDiscovery.PathComparer;
-        if (IsWithin(database, directory, comparer) || IsWithin(database, state, comparer)
+        if (IsWithin(database, state, comparer) || IsWithin(database, paths.OneDriveDirectory, comparer)
             || comparer.Equals(paths.SettingsFile, database) || comparer.Equals(paths.ApplicationStateDatabase, database))
             throw new IOException("Select a dedicated history database outside the synchronization directory and application state.");
-        if (IsWithin(directory, state, comparer) || IsWithin(state, directory, comparer))
-            throw new IOException("The shared synchronization directory must be separate from local synchronization state.");
 
         using HistoryTransferCancellation cancellation = new();
-        using Store store = new(database);
-        SynchronizationService service = new(store, new LocalDirectoryStorage(directory), directory, state,
-            new SynchronizationOptions
-            {
-                TargetBatchBytes = (settings.TargetBatchMebibytes ?? 8) * 1024L * 1024L,
-                ReinitializeStorage = settings.Reinitialize
-            });
+        SynchronizationOptions options = new()
+        {
+            TargetBatchBytes = (settings.TargetBatchMebibytes ?? 8) * 1024L * 1024L,
+            ReinitializeStorage = settings.Reinitialize
+        };
         SyncSummary summary;
         try
         {
-            summary = await service.SynchronizeAsync(cancellation.Token).ConfigureAwait(false);
+            if (settings.OneDrive)
+            {
+                OneDriveConnection connection = oneDrive.Connections(paths).Load()
+                    ?? throw new IOException("This installation is not connected to OneDrive. Run 'sync onedrive login --client-id <ID>' first.");
+                // Silent acquisition only: synchronization never starts an interactive sign-in.
+                OneDriveAuthentication authentication = await oneDrive
+                    .AuthenticateAsync(paths, connection.ClientId, cancellation.Token).ConfigureAwait(false);
+                using HttpClient http = oneDrive.HttpClient();
+                OneDriveStorage storage = oneDrive.Storage(http, authentication.ForAccount(connection.AccountId), paths, connection);
+                using Store store = new(database);
+                summary = await new SynchronizationService(store, storage, connection.LocationIdentity, state, options)
+                    .SynchronizeAsync(cancellation.Token).ConfigureAwait(false);
+            }
+            else
+            {
+                string directory = paths.ResolveSource(settings.Directory!);
+                if (IsWithin(database, directory, comparer))
+                    throw new IOException("Select a dedicated history database outside the synchronization directory and application state.");
+                if (IsWithin(directory, state, comparer) || IsWithin(state, directory, comparer)
+                    || IsWithin(directory, paths.OneDriveDirectory, comparer))
+                    throw new IOException("The shared synchronization directory must be separate from local synchronization state.");
+                using Store store = new(database);
+                summary = await new SynchronizationService(store, new LocalDirectoryStorage(directory), directory, state, options)
+                    .SynchronizeAsync(cancellation.Token).ConfigureAwait(false);
+            }
         }
         catch (InvalidDataException exception)
         {
             console.WriteLine($"Synchronization rejected: {exception.Message}");
-            console.WriteLine("The shared directory is not a supported synchronization location. No history was changed.");
+            console.WriteLine("The remote location is not a supported synchronization location. No history was changed.");
             return ExitCodes.Rejected;
         }
 
@@ -127,7 +155,7 @@ public sealed class SyncCommand(ApplicationPaths paths, IAnsiConsole console) : 
 public sealed class SyncStatusSettings : SyncBranchSettings
 {
     public override ValidationResult Validate() =>
-        Directory is not null || Database is not null || TargetBatchMebibytes is not null || Reinitialize
+        Directory is not null || Database is not null || TargetBatchMebibytes is not null || Reinitialize || OneDrive
             ? ValidationResult.Error("sync status reads local synchronization state only and accepts no options.")
             : ValidationResult.Success();
 }

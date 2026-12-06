@@ -7,7 +7,8 @@ C15 verification and C07/C02 reconciliation path. The shared location is a
 transport and replica. It is not a second history model: there is no shared
 "current history" file, no last-writer-wins rule and no new archive format.
 
-The first storage provider (C05) is a local or mounted directory.
+C05 storage providers are a local or mounted directory and the
+[personal OneDrive app folder](onedrive.md), accessed through Microsoft Graph.
 Synchronization runs only when invoked with
 [`artisanlogbook sync`](cli.md#synchronization); `serve` never starts it.
 
@@ -276,7 +277,7 @@ The engine depends only on `ISyncStorage`:
 
 - `ListAsync(folder)`: entries with name, length and folder flag;
 - `OpenReadAsync(key)`: null if absent;
-- `PublishIfAbsentAsync(key, content)`: returns Published or AlreadyExists.
+- `PublishIfAbsentAsync(key, content)`: returns Created or AlreadyExists.
 
 Keys are relative segments matching `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`, with no
 trailing dot and at most 8 segments. Traversal, rooted paths, separators,
@@ -300,7 +301,7 @@ shares, FAT volumes and cloud-sync folders such as a OneDrive desktop folder may
 provide weaker guarantees, such as partially uploaded files appearing or
 conflicting copies being created. Length and digest checks detect, but cannot
 prevent, such artifacts. These assumptions do not carry over to cloud
-providers.
+providers; the Graph provider below does not use a synchronized folder.
 
 ## Security
 
@@ -315,8 +316,11 @@ C15 and the descriptor digest provide **integrity only**. Version 1 has **no
 sender authentication and no encryption**. Anyone who can write to the
 directory can publish batches that will be imported, subject to C02 conflict
 rules. Anyone who can read it can read the synchronized history. Use only a
-**trusted directory** that you control. This milestone does not provide secure
-cloud synchronization and defines no custom cryptography. Logs and summaries
+**trusted directory** that you control. For OneDrive, the private application
+folder and Microsoft's authenticated access control are the transport trust
+boundary: anyone with access to the folder, including the user through the
+OneDrive website, can read, add, remove or replace files there. The protocol
+does not provide end-to-end encryption and defines no custom cryptography. Logs and summaries
 contain identifiers, counts and conflict fields, never evidence payloads.
 
 ## Performance observations
@@ -349,19 +353,25 @@ historical batches. There is no compaction yet.
 - Settings, pins, investigations, monitoring state and SavedVariables are not
   synchronized.
 
-## Adding Microsoft Graph (OneDrive)
+## Microsoft Graph provider (OneDrive)
 
-A Graph provider implements `ISyncStorage` only. The engine, protocol and
-reconciliation stay unchanged. It needs:
+`OneDriveStorage` implements the same `ISyncStorage` contract over Microsoft
+Graph v1.0, without the OneDrive desktop client. The engine, protocol and
+reconciliation are unchanged. In summary:
 
-- OAuth (MSAL) sign-in and secure token storage, outside C08;
-- a configurable app folder as the root;
-- `PublishIfAbsentAsync` using upload sessions for large payloads, with
-  `@microsoft.graph.conflictBehavior=fail` mapped to AlreadyExists;
-- paging over `children` listings, mapping 404 to "absent" and
-  throttling/5xx/network failures to `StorageUnavailableException`;
-- documentation of its own atomicity: an upload session commits the item only
-  when it completes;
-- a decision on whether authenticated access to a private app folder is a
-  sufficient trust boundary, or whether signed or encrypted payloads are needed
-  first. Any such addition requires a new protocol version.
+- delegated MSAL sign-in (personal accounts) with a platform-protected token
+  cache, outside C08;
+- the root is the `sync` folder inside the application's OneDrive app folder,
+  with the C08 layout unchanged;
+- `PublishIfAbsentAsync` uses upload sessions with
+  `@microsoft.graph.conflictBehavior=fail`; a conflict is mapped to
+  AlreadyExists only after the object is confirmed to exist, and an upload
+  session commits the item only when its last byte is accepted;
+- listings follow every `@odata.nextLink`; a missing folder is empty, while an
+  unavailable root, authentication, throttling and transport failures raise
+  `StorageUnavailableException`;
+- the location identity binds client ID, account, drive and app folder.
+
+See [OneDrive synchronization](onedrive.md) for setup, Graph operations,
+limits, failure handling, the open app-folder permission issue and the live
+acceptance procedure.

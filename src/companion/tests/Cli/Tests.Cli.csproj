@@ -15,6 +15,10 @@
     <ProjectReference Include="../../src/Cli/Cli.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="../Synchronization/OneDrive/FakeGraph.cs" Link="OneDrive/FakeGraph.cs" />
+    <Compile Include="../Synchronization/OneDrive/FakeIdentity.cs" Link="OneDrive/FakeIdentity.cs" />
+  </ItemGroup>
+  <ItemGroup>
     <Content Include="../../../addon/tests/fixtures/legacy/v1-outcome1.lua"
              Link="Fixtures/v1-outcome1.lua" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../../../addon/tests/fixtures/legacy/ledger-schema3.lua"

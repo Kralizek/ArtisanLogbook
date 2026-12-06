@@ -1,0 +1,184 @@
+using System.ComponentModel;
+
+using ArtisanLogbook.RemoteStorage.OneDrive;
+using ArtisanLogbook.Runtime;
+
+using Spectre.Console;
+using Spectre.Console.Cli;
+
+namespace ArtisanLogbook.Cli.Commands;
+
+/// <summary>Creates the C05 OneDrive services; tests replace the secure cache, identity endpoint and Graph transport.</summary>
+public sealed class OneDriveEnvironment
+{
+    public Func<string, IOneDriveTokenCache> TokenCache { get; init; } = directory => new OneDriveTokenCache(directory);
+
+    public OneDriveAuthenticationOptions AuthenticationOptions { get; init; } = new();
+
+    public Func<HttpClient> HttpClient { get; init; } = OneDriveStorage.CreateHttpClient;
+
+    public Func<OneDriveStorageOptions, OneDriveStorageOptions> ConfigureStorage { get; init; } = options => options;
+
+    internal OneDriveConnectionStore Connections(ApplicationPaths paths) => new(paths.OneDriveDirectory);
+
+    internal Task<OneDriveAuthentication> AuthenticateAsync(ApplicationPaths paths, string clientId, CancellationToken cancellationToken) =>
+        OneDriveAuthentication.CreateAsync(clientId, TokenCache(paths.OneDriveDirectory), AuthenticationOptions, cancellationToken);
+
+    internal OneDriveStorage Storage(HttpClient http, IOneDriveAccessTokenSource tokens, ApplicationPaths paths,
+        OneDriveConnection? connection) =>
+        new(http, tokens, ConfigureStorage(new OneDriveStorageOptions
+        {
+            ExpectedDriveId = connection?.DriveId,
+            ExpectedAppFolderId = connection?.AppFolderId,
+            Collection = connection?.Collection ?? OneDriveConnection.DefaultCollection,
+            StagingDirectory = Path.Combine(paths.OneDriveDirectory, "staging")
+        }));
+}
+
+/// <summary>OneDrive account commands accept only their own options, never the sync options of the parent branch.</summary>
+public class OneDriveBranchSettings : SyncBranchSettings
+{
+    public override ValidationResult Validate() =>
+        Directory is not null || Database is not null || TargetBatchMebibytes is not null || Reinitialize || OneDrive
+            ? ValidationResult.Error("sync onedrive commands manage the OneDrive connection and accept no synchronization options.")
+            : ValidationResult.Success();
+}
+
+public sealed class OneDriveLoginSettings : OneDriveBranchSettings
+{
+    [CommandOption("--client-id <ID>")]
+    [Description("Application (client) ID of your Microsoft Entra app registration (a GUID; public, not a secret).")]
+    public string? ClientId { get; init; }
+
+    [CommandOption("--browser")]
+    [Description("Sign in through the system browser (authorization code with PKCE) instead of a device code.")]
+    public bool Browser { get; init; }
+
+    public override ValidationResult Validate()
+    {
+        if (!OneDriveConnection.IsValidClientId(ClientId))
+            return ValidationResult.Error("Specify the application (client) ID GUID with --client-id <ID>.");
+        return base.Validate();
+    }
+}
+
+public sealed class OneDriveLoginCommand(ApplicationPaths paths, IAnsiConsole console, OneDriveEnvironment environment)
+    : AsyncCommand<OneDriveLoginSettings>
+{
+    public override async Task<int> ExecuteAsync(CommandContext context, OneDriveLoginSettings settings)
+    {
+        string clientId = Guid.Parse(settings.ClientId!).ToString("D");
+        OneDriveConnectionStore store = environment.Connections(paths);
+        OneDriveConnection? existing = store.Load();
+        if (existing is not null && !string.Equals(existing.ClientId, clientId, StringComparison.OrdinalIgnoreCase))
+        {
+            console.WriteLine($"This installation is connected through application {existing.ClientId}. " +
+                "Run 'sync onedrive logout' before connecting with a different application.");
+            return ExitCodes.Rejected;
+        }
+
+        using HistoryTransferCancellation cancellation = new();
+        OneDriveAuthentication authentication = await environment.AuthenticateAsync(paths, clientId, cancellation.Token)
+            .ConfigureAwait(false);
+        OneDriveAccount account = settings.Browser
+            ? await authentication.SignInWithBrowserAsync(cancellation.Token).ConfigureAwait(false)
+            : await authentication.SignInWithDeviceCodeAsync((message, _) =>
+            {
+                console.WriteLine(message);
+                return Task.CompletedTask;
+            }, cancellation.Token).ConfigureAwait(false);
+
+        if (existing is not null && existing.AccountId != account.AccountId)
+        {
+            await authentication.RemoveAccountAsync(account.AccountId).ConfigureAwait(false);
+            console.WriteLine($"This installation is connected to a different Microsoft account ({existing.Username}). " +
+                "The new sign-in was discarded. Run 'sync onedrive logout' first to change accounts deliberately.");
+            return ExitCodes.Rejected;
+        }
+
+        OneDriveAppFolder folder;
+        try
+        {
+            using HttpClient http = environment.HttpClient();
+            folder = await environment.Storage(http, authentication.ForAccount(account.AccountId), paths, existing)
+                .ResolveAppFolderAsync(cancellation.Token).ConfigureAwait(false);
+        }
+        catch when (existing is null)
+        {
+            // A first sign-in that cannot reach its app folder must not leave an unused credential behind.
+            await authentication.RemoveAccountAsync(account.AccountId).ConfigureAwait(false);
+            throw;
+        }
+
+        OneDriveConnection connection = new()
+        {
+            ClientId = clientId,
+            AccountId = account.AccountId,
+            Username = account.Username,
+            DriveId = folder.DriveId,
+            AppFolderId = folder.AppFolderId
+        };
+        store.Save(connection);
+        console.WriteLine($"Signed in as {account.Username ?? account.AccountId}; app folder {folder.AppFolderId} on drive {folder.DriveId}.");
+        console.WriteLine("Synchronization is not enabled automatically. Run 'sync --onedrive' to synchronize.");
+        return ExitCodes.Success;
+    }
+}
+
+public sealed class OneDriveLogoutCommand(ApplicationPaths paths, IAnsiConsole console, OneDriveEnvironment environment)
+    : AsyncCommand<OneDriveBranchSettings>
+{
+    public override async Task<int> ExecuteAsync(CommandContext context, OneDriveBranchSettings settings)
+    {
+        OneDriveConnectionStore store = environment.Connections(paths);
+        OneDriveConnection? connection = store.Load();
+        if (connection is null)
+        {
+            console.WriteLine("This installation is not connected to OneDrive.");
+            return ExitCodes.Success;
+        }
+        using HistoryTransferCancellation cancellation = new();
+        OneDriveAuthentication authentication = await environment.AuthenticateAsync(paths, connection.ClientId, cancellation.Token)
+            .ConfigureAwait(false);
+        int removed = await authentication.SignOutAsync().ConfigureAwait(false);
+        store.Delete();
+        console.WriteLine($"Signed out; removed {removed} cached account(s) and the OneDrive connection.");
+        console.WriteLine("Remote history in OneDrive and local synchronization checkpoints were kept.");
+        return ExitCodes.Success;
+    }
+}
+
+public sealed class OneDriveStatusCommand(ApplicationPaths paths, IAnsiConsole console, OneDriveEnvironment environment)
+    : AsyncCommand<OneDriveBranchSettings>
+{
+    public override async Task<int> ExecuteAsync(CommandContext context, OneDriveBranchSettings settings)
+    {
+        OneDriveConnection? connection = environment.Connections(paths).Load();
+        if (connection is null)
+        {
+            console.WriteLine("This installation is not connected to OneDrive. Run 'sync onedrive login --client-id <ID>'.");
+            return ExitCodes.Success;
+        }
+        console.WriteLine($"Application: {connection.ClientId}.");
+        console.WriteLine($"Account: {connection.Username ?? "(unknown)"} ({connection.AccountId}).");
+        console.WriteLine($"Drive: {connection.DriveId}; app folder: {connection.AppFolderId}; collection: {connection.Collection}.");
+        console.WriteLine($"Location: {connection.LocationIdentity}.");
+
+        using HistoryTransferCancellation cancellation = new();
+        try
+        {
+            OneDriveAuthentication authentication = await environment
+                .AuthenticateAsync(paths, connection.ClientId, cancellation.Token).ConfigureAwait(false);
+            using HttpClient http = environment.HttpClient();
+            await environment.Storage(http, authentication.ForAccount(connection.AccountId), paths, connection)
+                .ResolveAppFolderAsync(cancellation.Token).ConfigureAwait(false);
+        }
+        catch (OneDriveException exception)
+        {
+            console.WriteLine($"Connection check failed ({exception.Failure}): {exception.Message}");
+            return ExitCodes.Failed;
+        }
+        console.WriteLine("Connection check succeeded: signed in silently and reached the app folder.");
+        return ExitCodes.Success;
+    }
+}

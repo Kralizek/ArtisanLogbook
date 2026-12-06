@@ -496,7 +496,8 @@ limits, compatibility, and legacy identity caveats.
 ## Synchronization
 
 `sync` incrementally synchronizes this installation's history with other
-installations through a shared, **trusted** directory. Each installation
+installations through a shared, **trusted** directory or the personal OneDrive
+app folder of a signed-in Microsoft account. Each installation
 publishes immutable batches of its own changes and imports the batches of
 others. See [incremental synchronization](synchronization.md) for the protocol,
 guarantees and security model.
@@ -504,18 +505,51 @@ guarantees and security model.
 ```sh
 artisanlogbook sync --directory /mnt/shared/artisan-sync
 artisanlogbook sync --directory ../shared --database another-history.duckdb
+artisanlogbook sync --onedrive
 artisanlogbook sync status
 ```
 
-`--directory` is required and must already exist. Use the same directory on
+Choose exactly one remote location: `--directory <PATH>` or `--onedrive`.
+Giving both, or neither, is a usage error.
+
+`--directory` must already exist. Use the same directory on
 every computer, for example a mounted local or network folder. Stop `serve`
 (or any other DuckDB writer) first. `--database` selects the history database
 as for other commands. `--target-batch-mib <1-1024>` sets the target archive
 size of published batches (default 8); a single larger record is still
 published. `--reinitialize` is needed only to start a new namespace in a
-previously used directory whose marker file is missing. Without it, a missing
+previously used location whose marker file is missing. Without it, a missing
 marker is treated as an unmounted or incomplete location and nothing is
 published.
+
+### OneDrive
+
+`--onedrive` synchronizes through Microsoft Graph with the account connected by
+`sync onedrive login`; the OneDrive desktop client is not needed. Set up the
+application registration first, as described in
+[OneDrive synchronization](onedrive.md).
+
+```sh
+artisanlogbook sync onedrive login --client-id <APPLICATION-ID>
+artisanlogbook sync onedrive login --client-id <APPLICATION-ID> --browser
+artisanlogbook sync onedrive status
+artisanlogbook sync --onedrive
+artisanlogbook sync onedrive logout
+```
+
+- `login` signs in interactively with a device code (or, with `--browser`, the
+  system browser with PKCE), resolves the app folder and stores the nonsecret
+  connection. It never enables synchronization automatically. Changing the
+  application or account requires `logout` first. It fails when secure
+  credential storage is unavailable rather than storing tokens in plain text.
+- `sync --onedrive` acquires tokens silently. If interaction is needed
+  (expired or revoked consent), it fails with exit code 3 and asks you to run
+  `login` again; nothing is published or consumed.
+- `status` prints the application, account, drive, app folder and location
+  identity, then checks silent sign-in and app-folder access (exit code 3 on
+  failure).
+- `logout` removes cached credentials and the connection. Remote history and
+  local synchronization checkpoints are kept.
 
 The summary reports:
 
@@ -531,7 +565,7 @@ published. Ctrl+C stops at a safe point; rerunning resumes without losing
 prepared work.
 
 `sync status` reads only local synchronization state (it opens neither the
-history database nor the shared directory). It prints:
+history database nor the remote location). It prints:
 
 - the device ID and bound locations;
 - publication streams and pending batches;

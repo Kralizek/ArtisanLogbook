@@ -16,7 +16,8 @@ public static class CompanionCommandApp
 {
     public static CommandApp Create(
         IAnsiConsole console, ApplicationPaths paths,
-        IInitializationPrompts? prompts = null, IEnumerable<string>? installationHints = null)
+        IInitializationPrompts? prompts = null, IEnumerable<string>? installationHints = null,
+        OneDriveEnvironment? oneDrive = null)
     {
         ServiceCollection services = new();
         services.AddSingleton(console);
@@ -24,6 +25,7 @@ public static class CompanionCommandApp
         services.AddSingleton<CompanionSettingsStore>();
         services.AddSingleton<InstallationDiscovery>();
         services.AddSingleton<IInitializationPrompts>(prompts ?? new SpectreInitializationPrompts(console));
+        services.AddSingleton(oneDrive ?? new OneDriveEnvironment());
         services.AddSingleton(new InstallationHints((installationHints ?? InstallationDiscovery.CurrentHints()).ToArray()));
         CommandApp app = new(new DependencyInjectionRegistrar(services));
         app.Configure(config =>
@@ -56,12 +58,27 @@ public static class CompanionCommandApp
             });
             config.AddBranch<SyncBranchSettings>("sync", sync =>
             {
-                sync.SetDescription("Synchronize history through a trusted shared directory: import other installations' batches, " +
-                    "then publish local changes (one manual cycle).");
+                sync.SetDescription("Synchronize history through a trusted shared directory or OneDrive: import other " +
+                    "installations' batches, then publish local changes (one manual cycle).");
                 sync.SetDefaultCommand<SyncCommand>();
                 sync.AddCommand<SyncStatusCommand>("status")
                     .WithDescription("Show local synchronization identity, checkpoints and issues without syncing.")
                     .WithExample(["sync", "status"]);
+                sync.AddBranch<OneDriveBranchSettings>("onedrive", onedrive =>
+                {
+                    onedrive.SetDescription("Manage the personal OneDrive connection (Microsoft Graph app folder) used by " +
+                        "'sync --onedrive'.");
+                    onedrive.AddCommand<OneDriveLoginCommand>("login")
+                        .WithDescription("Sign in with a personal Microsoft account (device code, or --browser) and bind its app folder.")
+                        .WithExample(["sync", "onedrive", "login", "--client-id", "00000000-0000-0000-0000-000000000000"])
+                        .WithExample(["sync", "onedrive", "login", "--client-id", "00000000-0000-0000-0000-000000000000", "--browser"]);
+                    onedrive.AddCommand<OneDriveLogoutCommand>("logout")
+                        .WithDescription("Remove cached credentials and the connection; remote history is kept.")
+                        .WithExample(["sync", "onedrive", "logout"]);
+                    onedrive.AddCommand<OneDriveStatusCommand>("status")
+                        .WithDescription("Show the OneDrive connection and check silent sign-in and app folder access.")
+                        .WithExample(["sync", "onedrive", "status"]);
+                });
             });
             config.AddCommand<StatusCommand>("status")
                 .WithDescription("Show read-only history counts across all game contexts.")

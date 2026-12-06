@@ -62,6 +62,9 @@ public sealed class ApplicationPaths
     /// <summary>C08 device identity, checkpoints and pending publications; never relocated by --database.</summary>
     public string SynchronizationDirectory => Path.Combine(DataDirectory, "synchronization");
 
+    /// <summary>C05 OneDrive connection (non-secret), protected token cache and upload staging; never synchronized.</summary>
+    public string OneDriveDirectory => Path.Combine(DataDirectory, "onedrive");
+
     public string DataDirectory
     {
         get

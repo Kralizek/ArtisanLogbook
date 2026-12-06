@@ -20,6 +20,7 @@
     <PackageReference Include="Spectre.Console.Cli.Extensions.DependencyInjection" />
     <ProjectReference Include="../HistoryExchange/HistoryExchange.csproj" />
     <ProjectReference Include="../ImportService/ImportService.csproj" />
+    <ProjectReference Include="../RemoteStorage.OneDrive/RemoteStorage.OneDrive.csproj" />
     <ProjectReference Include="../Runtime/Runtime.csproj" />
     <ProjectReference Include="../Synchronization/Synchronization.csproj" />
   </ItemGroup>

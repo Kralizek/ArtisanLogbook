@@ -11,5 +11,6 @@
     <PackageReference Include="NUnit" />
     <PackageReference Include="NUnit3TestAdapter" />
     <ProjectReference Include="../../src/Synchronization/Synchronization.csproj" />
+    <ProjectReference Include="../../src/RemoteStorage.OneDrive/RemoteStorage.OneDrive.csproj" />
   </ItemGroup>
 </Project>
