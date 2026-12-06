@@ -18,11 +18,12 @@ namespace Tests.Cli;
 public sealed class OneDriveCommandTests
 {
     private static readonly GameContext Retail = new(GameProject.Retail);
-    private const string ClientId = "11111111-2222-3333-4444-555555555555";
     private string _directory = null!;
     private FakeGraph _graph = null!;
     private FakeIdentity _identity = null!;
     private readonly Dictionary<string, MemoryTokenCache> _caches = [];
+
+    private string ClientId => _identity.ClientId;
 
     [SetUp]
     public void SetUp()
@@ -162,6 +163,118 @@ public sealed class OneDriveCommandTests
     }
 
     [Test]
+    public async Task TheDefaultSignInRequestsOnlyTheAppFolderPermission()
+    {
+        ApplicationPaths a = Installation("a");
+        (int exit, string output) = await Run(a, "sync", "onedrive", "login", "--client-id", ClientId);
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+        Assert.That(output, Does.Contain("Requesting delegated permission: Files.ReadWrite.AppFolder.").And.Not.Contain("WARNING"));
+        Assert.That(FileScopesRequested(), Has.All.EqualTo("Files.ReadWrite.AppFolder"));
+        Assert.That(File.ReadAllText(Path.Combine(a.OneDriveDirectory, "connection.json")), Does.Contain("\"AppFolder\""));
+        Assert.That((await Run(a, "sync", "onedrive", "status")).Output,
+            Does.Contain("Authorization mode: AppFolder (Files.ReadWrite.AppFolder)."));
+    }
+
+    [Test]
+    public async Task FullDriveIsAnExplicitWarnedChoiceThatStaysInsideTheAppFolder()
+    {
+        ApplicationPaths a = Installation("a");
+        Seed(a, Craft("a-1"));
+        (int exit, string output) = await Run(a, "sync", "onedrive", "login", "--client-id", ClientId, "--full-drive");
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+        int warning = output.IndexOf("WARNING: --full-drive", StringComparison.Ordinal);
+        Assert.That(warning, Is.GreaterThanOrEqualTo(0), output);
+        Assert.That(warning, Is.LessThan(output.IndexOf("TESTCODE", StringComparison.Ordinal)),
+            "The broader access is explained before the user authenticates.");
+        Assert.That(FileScopesRequested(), Has.All.EqualTo("Files.ReadWrite"));
+
+        int refreshes = _identity.RequestedScopes.Count;
+        (exit, output) = await Run(a, "sync", "--onedrive");
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+        Assert.That(FileScopesRequested().Skip(refreshes), Has.All.EqualTo("Files.ReadWrite"));
+        Assert.That((await Run(a, "sync", "onedrive", "status")).Output,
+            Does.Contain("Authorization mode: FullDrive (Files.ReadWrite)."));
+
+        string confined = $"v1.0/drives/{_graph.DriveId}/items/{_graph.AppRootId}";
+        Assert.That(_graph.Requests.Where(request => request.Uri.Host == FakeGraph.GraphHost)
+                .Select(request => request.Uri.AbsolutePath.TrimStart('/'))
+                .Where(path => path != "v1.0/me/drive/special/approot"),
+            Has.All.StartsWith(confined), "The broader token is still only used inside the verified app folder.");
+    }
+
+    [Test]
+    public async Task ChangingTheAuthorizationModeKeepsTheLocationAndCheckpoints()
+    {
+        ApplicationPaths a = Installation("a"), b = Installation("b");
+        Seed(a, Craft("a-1"));
+        Seed(b, Craft("b-1"));
+        Assert.That((await Run(a, "sync", "onedrive", "login", "--client-id", ClientId)).Exit, Is.EqualTo(ExitCodes.Success));
+        Assert.That((await Run(b, "sync", "onedrive", "login", "--client-id", ClientId)).Exit, Is.EqualTo(ExitCodes.Success));
+        Assert.That((await Run(a, "sync", "--onedrive")).Exit, Is.EqualTo(ExitCodes.Success));
+        Assert.That((await Run(b, "sync", "--onedrive")).Exit, Is.EqualTo(ExitCodes.Success));
+        string location = Location((await Run(a, "sync", "onedrive", "status")).Output);
+
+        (int exit, string output) = await Run(a, "sync", "onedrive", "login", "--client-id", ClientId, "--full-drive");
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+        Assert.That(output, Does.Contain("Changing the authorization mode from AppFolder to FullDrive"));
+        (exit, output) = await Run(a, "sync", "onedrive", "status");
+        Assert.That(output, Does.Contain("Authorization mode: FullDrive"));
+        Assert.That(Location(output), Is.EqualTo(location), "The permission is a capability of the connection, not its identity.");
+
+        // Existing checkpoints remain valid: only the journal entries recorded since the last run are published and
+        // only the peer's new batch is imported, exactly as without the mode change.
+        (exit, output) = await Run(a, "sync", "--onedrive");
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+        Assert.That(output, Does.Contain("Published: 1 batches, 1 changes.").And.Contain("Imported: 1 batches, 1 canonical changes"));
+        Assert.That(Crafts(a), Is.EquivalentTo(new[] { "a-1", "b-1" }));
+        (exit, output) = await Run(a, "sync", "--onedrive");
+        Assert.That(output, Does.Contain("Published: 0 batches").And.Contain("Imported: 0 batches"), output);
+
+        _identity.UserObjectId = "00000000-0000-0000-aaaa-000000000002";
+        _identity.Username = "someone-else@example.test";
+        (exit, output) = await Run(a, "sync", "onedrive", "login", "--client-id", ClientId);
+        Assert.That(exit, Is.EqualTo(ExitCodes.Rejected), output);
+        Assert.That(output, Does.Contain("different Microsoft account"), "A different account stays isolated in either mode.");
+    }
+
+    [Test]
+    public async Task APermissionFailureNeverEscalatesTheAuthorizationMode()
+    {
+        ApplicationPaths a = Installation("a");
+        Seed(a, Craft("a-1"));
+        Assert.That((await Run(a, "sync", "onedrive", "login", "--client-id", ClientId)).Exit, Is.EqualTo(ExitCodes.Success));
+        string connection = File.ReadAllText(Path.Combine(a.OneDriveDirectory, "connection.json"));
+        int signIns = _identity.DeviceCodeRequests;
+        _graph.Intercept = request => request.Method == HttpMethod.Post
+            ? FakeGraph.Error(System.Net.HttpStatusCode.Forbidden, "accessDenied")
+            : null;
+
+        (int exit, string output) = await Run(a, "sync", "--onedrive");
+        Assert.That(exit, Is.EqualTo(ExitCodes.Failed), output);
+        Assert.That(output, Does.Contain("PermissionDenied").Or.Contain("consent"));
+        Assert.That(FileScopesRequested(), Has.None.EqualTo("Files.ReadWrite"));
+        Assert.That(_identity.DeviceCodeRequests, Is.EqualTo(signIns));
+        Assert.That(File.ReadAllText(Path.Combine(a.OneDriveDirectory, "connection.json")), Is.EqualTo(connection));
+    }
+
+    [Test]
+    public async Task ConnectionsWithoutAnAuthorizationModeRemainAppFolder()
+    {
+        ApplicationPaths a = Installation("a");
+        Assert.That((await Run(a, "sync", "onedrive", "login", "--client-id", ClientId)).Exit, Is.EqualTo(ExitCodes.Success));
+        string file = Path.Combine(a.OneDriveDirectory, "connection.json");
+        System.Text.Json.Nodes.JsonObject json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!.AsObject();
+        Assert.That(json.Remove("accessMode"), Is.True);
+        File.WriteAllText(file, json.ToJsonString());
+        int requests = _identity.RequestedScopes.Count;
+
+        (int exit, string output) = await Run(a, "sync", "onedrive", "status");
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+        Assert.That(output, Does.Contain("Authorization mode: AppFolder (Files.ReadWrite.AppFolder)."));
+        Assert.That(FileScopesRequested().Skip(requests), Has.All.EqualTo("Files.ReadWrite.AppFolder"));
+    }
+
+    [Test]
     public async Task InvalidInvocationsAreUsageErrors()
     {
         ApplicationPaths a = Installation("a");
@@ -182,6 +295,12 @@ public sealed class OneDriveCommandTests
         }
         Assert.That(_identity.DeviceCodeRequests, Is.Zero);
     }
+
+    private IEnumerable<string> FileScopesRequested() =>
+        _identity.RequestedScopes.Select(scopes => scopes.Split(' ').Single(scope => scope.StartsWith("Files.", StringComparison.Ordinal)));
+
+    private static string Location(string output) =>
+        output.Split('\n').Single(line => line.StartsWith("Location: ", StringComparison.Ordinal)).Trim();
 
     private ApplicationPaths Installation(string name)
     {

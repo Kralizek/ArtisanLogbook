@@ -54,6 +54,13 @@ public sealed class OneDriveLoginSettings : OneDriveBranchSettings
     [Description("Sign in through the system browser (authorization code with PKCE) instead of a device code.")]
     public bool Browser { get; init; }
 
+    [CommandOption("--full-drive")]
+    [Description("Request Files.ReadWrite (access to ALL your OneDrive files) instead of the default app-folder-only " +
+        "Files.ReadWrite.AppFolder. Use only if app-folder access is refused; Companion still uses only its app folder.")]
+    public bool FullDrive { get; init; }
+
+    public OneDriveAccessMode AccessMode => FullDrive ? OneDriveAccessMode.FullDrive : OneDriveAccessMode.AppFolder;
+
     public override ValidationResult Validate()
     {
         if (!OneDriveConnection.IsValidClientId(ClientId))
@@ -77,12 +84,26 @@ public sealed class OneDriveLoginCommand(ApplicationPaths paths, IAnsiConsole co
             return ExitCodes.Rejected;
         }
 
+        OneDriveAccessMode mode = settings.AccessMode;
+        if (mode == OneDriveAccessMode.FullDrive)
+        {
+            console.WriteLine("WARNING: --full-drive requests the delegated Files.ReadWrite permission. Microsoft will grant " +
+                "Artisan Logbook Companion read and write access to ALL files in your OneDrive, not only its own app folder.");
+            console.WriteLine("Companion continues to read and write only inside its verified app folder, but the token it " +
+                "stores could access your other files. Use this only if app-folder access is refused (see " +
+                "docs/companion/onedrive.md); revoke the consent at https://account.live.com/consent/Manage when no longer needed.");
+        }
+        if (existing is not null && existing.AccessMode != mode)
+            console.WriteLine($"Changing the authorization mode from {existing.AccessMode} to {mode}. The same account, drive " +
+                "and app folder are required; the synchronization location and its checkpoints are kept.");
+        console.WriteLine($"Requesting delegated permission: {string.Join(", ", OneDriveAuthentication.ScopesFor(mode))}.");
+
         using HistoryTransferCancellation cancellation = new();
         OneDriveAuthentication authentication = await environment.AuthenticateAsync(paths, clientId, cancellation.Token)
             .ConfigureAwait(false);
         OneDriveAccount account = settings.Browser
-            ? await authentication.SignInWithBrowserAsync(cancellation.Token).ConfigureAwait(false)
-            : await authentication.SignInWithDeviceCodeAsync((message, _) =>
+            ? await authentication.SignInWithBrowserAsync(mode, cancellation.Token).ConfigureAwait(false)
+            : await authentication.SignInWithDeviceCodeAsync(mode, (message, _) =>
             {
                 console.WriteLine(message);
                 return Task.CompletedTask;
@@ -100,7 +121,7 @@ public sealed class OneDriveLoginCommand(ApplicationPaths paths, IAnsiConsole co
         try
         {
             using HttpClient http = environment.HttpClient();
-            folder = await environment.Storage(http, authentication.ForAccount(account.AccountId), paths, existing)
+            folder = await environment.Storage(http, authentication.ForAccount(account.AccountId, mode), paths, existing)
                 .ResolveAppFolderAsync(cancellation.Token).ConfigureAwait(false);
         }
         catch when (existing is null)
@@ -116,10 +137,12 @@ public sealed class OneDriveLoginCommand(ApplicationPaths paths, IAnsiConsole co
             AccountId = account.AccountId,
             Username = account.Username,
             DriveId = folder.DriveId,
-            AppFolderId = folder.AppFolderId
+            AppFolderId = folder.AppFolderId,
+            Collection = existing?.Collection ?? OneDriveConnection.DefaultCollection,
+            AccessMode = mode
         };
         store.Save(connection);
-        console.WriteLine($"Signed in as {account.Username ?? account.AccountId}; app folder {folder.AppFolderId} on drive {folder.DriveId}.");
+        console.WriteLine($"Signed in as {account.Username ?? account.AccountId} ({mode} mode); app folder {folder.AppFolderId} on drive {folder.DriveId}.");
         console.WriteLine("Synchronization is not enabled automatically. Run 'sync --onedrive' to synchronize.");
         return ExitCodes.Success;
     }
@@ -162,6 +185,8 @@ public sealed class OneDriveStatusCommand(ApplicationPaths paths, IAnsiConsole c
         console.WriteLine($"Application: {connection.ClientId}.");
         console.WriteLine($"Account: {connection.Username ?? "(unknown)"} ({connection.AccountId}).");
         console.WriteLine($"Drive: {connection.DriveId}; app folder: {connection.AppFolderId}; collection: {connection.Collection}.");
+        console.WriteLine($"Authorization mode: {connection.AccessMode} " +
+            $"({string.Join(", ", OneDriveAuthentication.ScopesFor(connection.AccessMode))}).");
         console.WriteLine($"Location: {connection.LocationIdentity}.");
 
         using HistoryTransferCancellation cancellation = new();
@@ -170,7 +195,7 @@ public sealed class OneDriveStatusCommand(ApplicationPaths paths, IAnsiConsole c
             OneDriveAuthentication authentication = await environment
                 .AuthenticateAsync(paths, connection.ClientId, cancellation.Token).ConfigureAwait(false);
             using HttpClient http = environment.HttpClient();
-            await environment.Storage(http, authentication.ForAccount(connection.AccountId), paths, connection)
+            await environment.Storage(http, authentication.ForAccount(connection.AccountId, connection.AccessMode), paths, connection)
                 .ResolveAppFolderAsync(cancellation.Token).ConfigureAwait(false);
         }
         catch (OneDriveException exception)

@@ -33,7 +33,7 @@ public sealed class OneDriveLiveAcceptanceTests
         OneDriveAuthentication authentication = await OneDriveAuthentication.CreateAsync(connection.ClientId,
             new OneDriveTokenCache(directory), new OneDriveAuthenticationOptions(), CancellationToken.None);
         _http = OneDriveStorage.CreateHttpClient();
-        _storage = new OneDriveStorage(_http, authentication.ForAccount(connection.AccountId), new OneDriveStorageOptions
+        _storage = new OneDriveStorage(_http, authentication.ForAccount(connection.AccountId, connection.AccessMode), new OneDriveStorageOptions
         {
             ExpectedDriveId = connection.DriveId,
             ExpectedAppFolderId = connection.AppFolderId,

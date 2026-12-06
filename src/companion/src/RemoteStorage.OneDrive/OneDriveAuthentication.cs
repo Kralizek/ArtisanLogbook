@@ -31,14 +31,41 @@ public sealed record OneDriveAuthenticationOptions
 }
 
 /// <summary>
-/// MSAL public-client authentication for Microsoft Graph with the delegated <c>Files.ReadWrite.AppFolder</c>
-/// permission. Interactive sign-in (device code or system browser with PKCE) only happens when explicitly requested;
+/// The delegated file permission a connection is authorized with. It is a capability of the connection, not part of
+/// the synchronization location identity: the provider only ever addresses the verified app folder in either mode.
+/// </summary>
+public enum OneDriveAccessMode
+{
+    /// <summary>Default, least privilege: delegated <c>Files.ReadWrite.AppFolder</c>.</summary>
+    AppFolder,
+
+    /// <summary>
+    /// Explicit opt-in fallback: delegated <c>Files.ReadWrite</c>. Microsoft grants access to all of the user's files,
+    /// although the provider still operates only inside the application's own folder.
+    /// </summary>
+    FullDrive
+}
+
+/// <summary>
+/// MSAL public-client authentication for Microsoft Graph with exactly one delegated file permission selected by
+/// <see cref="OneDriveAccessMode"/>. Interactive sign-in (device code or system browser with PKCE) only happens when explicitly requested;
 /// synchronization acquires tokens silently for a bound account and never selects a cached account implicitly.
 /// </summary>
 public sealed class OneDriveAuthentication
 {
-    /// <summary>The only Graph permission requested. MSAL adds the OpenID scopes and offline_access itself.</summary>
-    public static readonly IReadOnlyList<string> Scopes = ["Files.ReadWrite.AppFolder"];
+    private static readonly string[] AppFolderScopes = ["Files.ReadWrite.AppFolder"];
+    private static readonly string[] FullDriveScopes = ["Files.ReadWrite"];
+
+    /// <summary>
+    /// The single Graph permission requested for <paramref name="mode"/>; MSAL adds the OpenID scopes and offline_access
+    /// itself. <c>Files.ReadWrite.All</c> is never requested, and the two file permissions are never combined.
+    /// </summary>
+    public static IReadOnlyList<string> ScopesFor(OneDriveAccessMode mode) => mode switch
+    {
+        OneDriveAccessMode.AppFolder => AppFolderScopes,
+        OneDriveAccessMode.FullDrive => FullDriveScopes,
+        _ => throw new ArgumentOutOfRangeException(nameof(mode), mode, "Unknown OneDrive access mode.")
+    };
 
     private readonly IPublicClientApplication _application;
 
@@ -70,21 +97,23 @@ public sealed class OneDriveAuthentication
     }
 
     /// <summary>Signs in with the device-code flow; <paramref name="prompt"/> shows the verification instructions.</summary>
-    public async Task<OneDriveAccount> SignInWithDeviceCodeAsync(Func<string, CancellationToken, Task> prompt,
-        CancellationToken cancellationToken)
+    public async Task<OneDriveAccount> SignInWithDeviceCodeAsync(OneDriveAccessMode mode,
+        Func<string, CancellationToken, Task> prompt, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(prompt);
+        IReadOnlyList<string> scopes = ScopesFor(mode);
         AuthenticationResult result = await Interactive(() => _application
-            .AcquireTokenWithDeviceCode(Scopes, code => prompt(code.Message, cancellationToken))
+            .AcquireTokenWithDeviceCode(scopes, code => prompt(code.Message, cancellationToken))
             .ExecuteAsync(cancellationToken)).ConfigureAwait(false);
         return Account(result.Account);
     }
 
     /// <summary>Signs in through the system browser using the authorization-code flow with PKCE.</summary>
-    public async Task<OneDriveAccount> SignInWithBrowserAsync(CancellationToken cancellationToken)
+    public async Task<OneDriveAccount> SignInWithBrowserAsync(OneDriveAccessMode mode, CancellationToken cancellationToken)
     {
+        IReadOnlyList<string> scopes = ScopesFor(mode);
         AuthenticationResult result = await Interactive(() => _application
-            .AcquireTokenInteractive(Scopes)
+            .AcquireTokenInteractive(scopes)
             .WithUseEmbeddedWebView(false)
             .WithPrompt(Prompt.SelectAccount)
             .ExecuteAsync(cancellationToken)).ConfigureAwait(false);
@@ -95,11 +124,15 @@ public sealed class OneDriveAuthentication
     public async Task<IReadOnlyList<OneDriveAccount>> GetCachedAccountsAsync() =>
         [.. (await _application.GetAccountsAsync().ConfigureAwait(false)).Select(Account)];
 
-    /// <summary>A silent token source for exactly one account; a missing account is reported, never substituted.</summary>
-    public IOneDriveAccessTokenSource ForAccount(string accountId)
+    /// <summary>
+    /// A silent token source for exactly one account and the scopes of its persisted <paramref name="mode"/>; a missing
+    /// account is reported, never substituted. A mode whose permission was never consented requires interactive
+    /// sign-in; the other permission is never requested instead.
+    /// </summary>
+    public IOneDriveAccessTokenSource ForAccount(string accountId, OneDriveAccessMode mode)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(accountId);
-        return new BoundTokenSource(_application, accountId);
+        return new BoundTokenSource(_application, accountId, ScopesFor(mode));
     }
 
     /// <summary>Removes one account's cached tokens.</summary>
@@ -161,7 +194,8 @@ public sealed class OneDriveAuthentication
         { ErrorCode = exception.ErrorCode }
     };
 
-    private sealed class BoundTokenSource(IPublicClientApplication application, string accountId) : IOneDriveAccessTokenSource
+    private sealed class BoundTokenSource(IPublicClientApplication application, string accountId, IReadOnlyList<string> scopes)
+        : IOneDriveAccessTokenSource
     {
         public async Task<string> GetAccessTokenAsync(bool forceRefresh, CancellationToken cancellationToken)
         {
@@ -178,7 +212,7 @@ public sealed class OneDriveAuthentication
                 throw OneDriveException.SignInRequired("the connected account has no cached credentials");
             try
             {
-                AuthenticationResult result = await application.AcquireTokenSilent(Scopes, account)
+                AuthenticationResult result = await application.AcquireTokenSilent(scopes, account)
                     .WithForceRefresh(forceRefresh)
                     .ExecuteAsync(cancellationToken).ConfigureAwait(false);
                 return result.AccessToken;

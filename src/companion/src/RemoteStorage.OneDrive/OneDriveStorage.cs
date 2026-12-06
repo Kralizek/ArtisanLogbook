@@ -48,9 +48,12 @@ public sealed record OneDriveStorageOptions
 public sealed record OneDriveAppFolder(string DriveId, string AppFolderId);
 
 /// <summary>
-/// C05 Microsoft Graph provider for a personal OneDrive app folder. All objects live below
-/// <c>/me/drive/special/approot:/{collection}/</c> and are addressed only through validated <see cref="StorageKey"/>s.
-/// Publication uses upload sessions with <c>conflictBehavior=fail</c>, so the service, not a prior existence check,
+/// C05 Microsoft Graph provider for a personal OneDrive app folder. The app folder is resolved once through
+/// <c>/me/drive/special/approot</c>; every later request addresses objects by path relative to the pinned
+/// <c>/drives/{drive-id}/items/{app-folder-id}</c>, so the service resolves them inside the verified folder even if the
+/// alias changes. The collection folder below it is pinned by ID once observed and is never recreated implicitly.
+/// A 404 is reported as an absent object only after the pinned app folder and collection are confirmed intact.
+/// Objects are addressed only through validated <see cref="StorageKey"/>s. Publication uses upload sessions with <c>conflictBehavior=fail</c>, so the service, not a prior existence check,
 /// guarantees an object is created at most once; an uncommitted session never exposes partial content.
 /// Transport failures surface as <see cref="StorageUnavailableException"/> wrapping a <see cref="OneDriveException"/>.
 /// </summary>
@@ -65,6 +68,8 @@ public sealed class OneDriveStorage : ISyncStorage
     private readonly SemaphoreSlim _rootLock = new(1, 1);
     private readonly HashSet<string> _knownFolders = new(StringComparer.Ordinal);
     private OneDriveAppFolder? _root;
+    private string? _collectionId;
+    private bool _anchored;
 
     public OneDriveStorage(HttpClient http, IOneDriveAccessTokenSource tokens, OneDriveStorageOptions? options = null)
     {
@@ -113,7 +118,7 @@ public sealed class OneDriveStorage : ISyncStorage
     public Task<IReadOnlyList<StorageEntry>> ListAsync(StorageKey? folder, CancellationToken cancellationToken) =>
         Guard(async () =>
         {
-            await RootAsync(cancellationToken).ConfigureAwait(false);
+            await AnchorAsync(cancellationToken).ConfigureAwait(false);
             List<StorageEntry> entries = [];
             Uri? next = ItemUri(folder?.Segments ?? [], $"/children?$select={ItemSelect}&$top=200");
             for (bool first = true; next is not null; first = false)
@@ -121,10 +126,13 @@ public sealed class OneDriveStorage : ISyncStorage
                 Uri pageUri = next;
                 using HttpResponseMessage response = await SendAsync(() => new(HttpMethod.Get, pageUri), authenticate: true,
                     HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
-                // The app folder itself was resolved above, so a missing folder below it is simply empty. A folder
-                // disappearing mid-listing fails instead, so a partial listing is never reported as complete.
+                // A missing folder is empty only once the pinned app folder and collection are confirmed intact. A
+                // folder disappearing mid-listing fails instead, so a partial listing is never reported as complete.
                 if (response.StatusCode == HttpStatusCode.NotFound && first)
+                {
+                    await ConfirmAnchorsAsync(cancellationToken).ConfigureAwait(false);
                     return (IReadOnlyList<StorageEntry>)[];
+                }
                 await EnsureSuccessAsync(response, "list a synchronization folder", cancellationToken).ConfigureAwait(false);
                 JsonObject page = await ReadJsonAsync(response, cancellationToken).ConfigureAwait(false);
                 if (page["value"] is not JsonArray values)
@@ -149,7 +157,7 @@ public sealed class OneDriveStorage : ISyncStorage
         Guard(async () =>
         {
             ArgumentNullException.ThrowIfNull(key);
-            await RootAsync(cancellationToken).ConfigureAwait(false);
+            await AnchorAsync(cancellationToken).ConfigureAwait(false);
             Uri uri = ItemUri(key.Segments, "/content");
             HttpResponseMessage response = await SendAsync(() => new(HttpMethod.Get, uri), authenticate: true,
                 HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
@@ -168,6 +176,7 @@ public sealed class OneDriveStorage : ISyncStorage
                 if (response.StatusCode == HttpStatusCode.NotFound)
                 {
                     response.Dispose();
+                    await ConfirmAnchorsAsync(cancellationToken).ConfigureAwait(false);
                     return null;
                 }
                 await EnsureSuccessAsync(response, "download a synchronization object", cancellationToken).ConfigureAwait(false);
@@ -188,7 +197,7 @@ public sealed class OneDriveStorage : ISyncStorage
             ArgumentNullException.ThrowIfNull(content);
             if (!content.CanRead)
                 throw new ArgumentException("The content stream is not readable.", nameof(content));
-            await RootAsync(cancellationToken).ConfigureAwait(false);
+            await AnchorAsync(cancellationToken).ConfigureAwait(false);
             (Stream source, long start, long length, Stream? staged) =
                 await PrepareSourceAsync(content, cancellationToken).ConfigureAwait(false);
             await using (staged)
@@ -218,6 +227,8 @@ public sealed class OneDriveStorage : ISyncStorage
                             // object is reported so the caller verifies its content; it is never overwritten.
                             if (await ExistsAsync(key, cancellationToken).ConfigureAwait(false))
                                 return PublishOutcome.AlreadyExists;
+                            break;
+                        case UploadResult.Stalled:
                             break;
                     }
                 }
@@ -261,10 +272,105 @@ public sealed class OneDriveStorage : ISyncStorage
         }
     }
 
+    /// <summary>Resolves the app folder and, once per provider lifetime, pins the collection if it exists.</summary>
+    private async Task AnchorAsync(CancellationToken cancellationToken)
+    {
+        await RootAsync(cancellationToken).ConfigureAwait(false);
+        if (_anchored)
+            return;
+        await _rootLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!_anchored)
+            {
+                await CollectionAsync(cancellationToken).ConfigureAwait(false);
+                _anchored = true;
+            }
+        }
+        finally
+        {
+            _rootLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Confirms after a 404 that only a child is absent: the pinned app folder still exists and the collection, once
+    /// pinned, is still the same folder. Otherwise the storage location is unavailable, never empty.
+    /// </summary>
+    private Task ConfirmAnchorsAsync(CancellationToken cancellationToken) => CollectionAsync(cancellationToken);
+
+    /// <summary>
+    /// The collection folder ID addressed by path inside the pinned app folder, or null when it does not exist (yet).
+    /// A pinned collection that disappears or is replaced makes the location unavailable.
+    /// </summary>
+    private async Task<string?> CollectionAsync(CancellationToken cancellationToken)
+    {
+        Uri uri = ItemUri([], $"?$select={ItemSelect},parentReference");
+        using HttpResponseMessage response = await SendAsync(() => new(HttpMethod.Get, uri), authenticate: true,
+            HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
+        {
+            // Path resolution below a deleted app folder also answers 404, so the folder itself is checked by ID.
+            await VerifyRootAsync(cancellationToken).ConfigureAwait(false);
+            if (_collectionId is not null)
+                throw CollectionUnavailable();
+            return null;
+        }
+        await EnsureSuccessAsync(response, "open the synchronization folder", cancellationToken).ConfigureAwait(false);
+        JsonObject item = await ReadJsonAsync(response, cancellationToken).ConfigureAwait(false);
+        return Pin(item);
+    }
+
+    private string Pin(JsonObject item)
+    {
+        string? id = Text(item["id"]);
+        if (string.IsNullOrWhiteSpace(id))
+            throw Protocol("The synchronization folder response has no item identity.");
+        if (item["folder"] is not JsonObject)
+            throw new InvalidDataException("The synchronization folder name in the OneDrive app folder is occupied by a file.");
+        string? parent = Text((item["parentReference"] as JsonObject)?["id"]);
+        if (parent is not null && !string.Equals(parent, _root!.AppFolderId, StringComparison.OrdinalIgnoreCase))
+            throw CollectionUnavailable();
+        lock (_knownFolders)
+        {
+            if (_collectionId is not null && !string.Equals(_collectionId, id, StringComparison.Ordinal))
+                throw CollectionUnavailable();
+            _collectionId = id;
+            _knownFolders.Add("");
+        }
+        return id;
+    }
+
+    /// <summary>Checks the pinned app folder by ID; a removed, replaced or deleted folder is unavailable.</summary>
+    private async Task VerifyRootAsync(CancellationToken cancellationToken)
+    {
+        OneDriveAppFolder root = _root!;
+        Uri uri = new(_options.GraphBaseAddress,
+            $"drives/{Uri.EscapeDataString(root.DriveId)}/items/{Uri.EscapeDataString(root.AppFolderId)}?$select=id,folder,deleted");
+        using HttpResponseMessage response = await SendAsync(() => new(HttpMethod.Get, uri), authenticate: true,
+            HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
+            throw RootRemoved();
+        await EnsureSuccessAsync(response, "verify the OneDrive app folder", cancellationToken).ConfigureAwait(false);
+        JsonObject item = await ReadJsonAsync(response, cancellationToken).ConfigureAwait(false);
+        if (!string.Equals(Text(item["id"]), root.AppFolderId, StringComparison.OrdinalIgnoreCase)
+            || item["folder"] is not JsonObject || item["deleted"] is not null)
+            throw RootRemoved();
+    }
+
+    private static OneDriveException RootRemoved() => new(OneDriveFailure.RootUnavailable,
+        "The OneDrive app folder was removed or replaced. Nothing was read or written; restore it or sign out and " +
+        "sign in again to choose the synchronization location deliberately.");
+
+    private OneDriveException CollectionUnavailable() => new(OneDriveFailure.RootUnavailable,
+        $"The '{_options.Collection}' synchronization folder in the OneDrive app folder was removed, moved or replaced " +
+        "during synchronization. Nothing further was read or written; synchronize again to re-check the location.");
+
     private async Task EnsureFoldersAsync(IReadOnlyList<string> segments, CancellationToken cancellationToken)
     {
         // The collection folder itself, then each key folder; creation fails on conflict and an existing folder is
-        // accepted, so concurrent initialization by several devices converges on one folder per name.
+        // accepted, so concurrent initialization by several devices converges on one folder per name. A collection
+        // pinned earlier is never recreated.
         for (int depth = -1; depth < segments.Count; depth++)
         {
             string[] path = depth < 0 ? [] : [.. segments.Take(depth + 1)];
@@ -282,9 +388,9 @@ public sealed class OneDriveStorage : ISyncStorage
 
     private async Task CreateFolderAsync(string[] path, CancellationToken cancellationToken)
     {
-        Uri parent = path.Length == 0
-            ? new(_options.GraphBaseAddress, "me/drive/special/approot/children")
-            : ItemUri(path[..^1], "/children");
+        if (path.Length == 0 && _collectionId is not null)
+            throw CollectionUnavailable();
+        Uri parent = path.Length == 0 ? RootItemUri("/children") : ItemUri(path[..^1], "/children");
         string name = path.Length == 0 ? _options.Collection : path[^1];
         string body = new JsonObject
         {
@@ -297,9 +403,33 @@ public sealed class OneDriveStorage : ISyncStorage
             Content = new StringContent(body, Encoding.UTF8, "application/json")
         }, authenticate: true, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         if (response.StatusCode is HttpStatusCode.Created or HttpStatusCode.OK)
+        {
+            if (path.Length == 0)
+            {
+                JsonObject created = await ReadJsonAsync(response, cancellationToken).ConfigureAwait(false);
+                created["parentReference"] ??= new JsonObject { ["id"] = _root!.AppFolderId };
+                Pin(created);
+            }
             return;
+        }
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            // The parent vanished: the app folder or collection check reports a lost location; otherwise a key folder
+            // was removed concurrently and is recreated by a later attempt.
+            await ConfirmAnchorsAsync(cancellationToken).ConfigureAwait(false);
+            ForgetKeyFolders();
+            throw new OneDriveException(OneDriveFailure.RootUnavailable,
+                "A synchronization folder disappeared while it was being prepared; synchronize again.");
+        }
         if (response.StatusCode == HttpStatusCode.Conflict)
         {
+            if (path.Length == 0)
+            {
+                if (await CollectionAsync(cancellationToken).ConfigureAwait(false) is not null)
+                    return;
+                throw new OneDriveException(OneDriveFailure.Protocol,
+                    "Creating the synchronization folder reported a conflict, but no folder exists under that name.");
+            }
             JsonObject? existing = await GetItemAsync(path, cancellationToken).ConfigureAwait(false);
             if (existing?["folder"] is JsonObject)
                 return;
@@ -311,13 +441,22 @@ public sealed class OneDriveStorage : ISyncStorage
         await EnsureSuccessAsync(response, "create a synchronization folder", cancellationToken).ConfigureAwait(false);
     }
 
+    private void ForgetKeyFolders()
+    {
+        lock (_knownFolders)
+            _knownFolders.RemoveWhere(folder => folder.Length > 0);
+    }
+
     private async Task<JsonObject?> GetItemAsync(IReadOnlyList<string> path, CancellationToken cancellationToken)
     {
         Uri uri = ItemUri(path, $"?$select={ItemSelect}");
         using HttpResponseMessage response = await SendAsync(() => new(HttpMethod.Get, uri), authenticate: true,
             HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            await ConfirmAnchorsAsync(cancellationToken).ConfigureAwait(false);
             return null;
+        }
         await EnsureSuccessAsync(response, "read synchronization object metadata", cancellationToken).ConfigureAwait(false);
         return await ReadJsonAsync(response, cancellationToken).ConfigureAwait(false);
     }
@@ -338,7 +477,10 @@ public sealed class OneDriveStorage : ISyncStorage
     {
         Created,
         Conflict,
-        SessionLost
+        SessionLost,
+
+        /// <summary>The session repeatedly reported no progress; a fresh session is started.</summary>
+        Stalled
     }
 
     private async Task<(Stream Source, long Start, long Length, Stream? Staged)> PrepareSourceAsync(Stream content,
@@ -392,6 +534,13 @@ public sealed class OneDriveStorage : ISyncStorage
         {
             Content = new StringContent(body, Encoding.UTF8, "application/json")
         }, authenticate: true, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            await ConfirmAnchorsAsync(cancellationToken).ConfigureAwait(false);
+            ForgetKeyFolders();
+            throw new OneDriveException(OneDriveFailure.RootUnavailable,
+                $"The folder of '{key}' disappeared before publication; synchronize again.");
+        }
         if (response.StatusCode == HttpStatusCode.Conflict)
         {
             if (await ExistsAsync(key, cancellationToken).ConfigureAwait(false))
@@ -407,6 +556,11 @@ public sealed class OneDriveStorage : ISyncStorage
         return upload;
     }
 
+    /// <summary>
+    /// Uploads the prepared bytes through one session. Server-reported offsets are validated against the payload
+    /// length; a response that does not move past the highest confirmed offset counts against a per-session stall
+    /// budget that never resets, so retransmitting a reported missing range is allowed but cannot loop indefinitely.
+    /// </summary>
     private async Task<UploadResult> UploadAsync(Uri uploadUrl, StorageKey key, Stream source, long start, long length,
         CancellationToken cancellationToken)
     {
@@ -415,7 +569,9 @@ public sealed class OneDriveStorage : ISyncStorage
         try
         {
             long offset = 0;
+            long confirmed = 0;
             int failures = 0;
+            int stalls = 0;
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -440,7 +596,7 @@ public sealed class OneDriveStorage : ISyncStorage
                     if (++failures >= _options.MaxAttempts)
                         throw new OneDriveException(OneDriveFailure.Network, $"Uploading '{key}' failed repeatedly.", exception);
                     await _options.Delay(Backoff(failures), cancellationToken).ConfigureAwait(false);
-                    long? resume = await QueryNextOffsetAsync(uploadUrl, cancellationToken).ConfigureAwait(false);
+                    long? resume = await QueryNextOffsetAsync(uploadUrl, length, cancellationToken).ConfigureAwait(false);
                     if (resume is null)
                         return UploadResult.SessionLost;
                     offset = resume.Value;
@@ -452,19 +608,29 @@ public sealed class OneDriveStorage : ISyncStorage
                     {
                         case HttpStatusCode.Accepted:
                             {
-                                failures = 0;
                                 JsonObject status = await ReadJsonAsync(response, cancellationToken).ConfigureAwait(false);
-                                offset = NextExpected(status) ?? offset + count;
-                                if (offset >= length)
-                                    throw Protocol("The upload session expects no further bytes but did not complete.");
+                                // Progress is never assumed: without reported ranges the session state is queried.
+                                long? next = NextExpected(status, length)
+                                    ?? await QueryNextOffsetAsync(uploadUrl, length, cancellationToken).ConfigureAwait(false);
+                                if (next is null)
+                                    return UploadResult.SessionLost;
+                                if (next.Value > confirmed)
+                                {
+                                    confirmed = next.Value;
+                                    failures = 0;
+                                }
+                                else if (++stalls >= _options.MaxAttempts)
+                                    return UploadResult.Stalled;
+                                offset = next.Value;
                                 continue;
                             }
                         case HttpStatusCode.OK or HttpStatusCode.Created:
                             {
                                 JsonObject item = await ReadJsonAsync(response, cancellationToken).ConfigureAwait(false);
                                 created = true;
-                                if (!string.Equals(item["name"]?.GetValue<string>(), key.Name, StringComparison.Ordinal)
-                                    || item["size"]?.GetValue<long>() != length)
+                                if (!string.Equals(Text(item["name"]), key.Name, StringComparison.Ordinal)
+                                    || item["size"] is not JsonValue size || !size.TryGetValue(out long committed)
+                                    || committed != length)
                                     throw Protocol($"The uploaded object does not match the requested name and length of '{key}'.");
                                 return UploadResult.Created;
                             }
@@ -478,7 +644,7 @@ public sealed class OneDriveStorage : ISyncStorage
                                 if (++failures >= _options.MaxAttempts)
                                     throw new OneDriveException(OneDriveFailure.UploadSessionInvalid,
                                         $"The upload session for '{key}' repeatedly rejected its byte ranges.");
-                                long? resume = await QueryNextOffsetAsync(uploadUrl, cancellationToken).ConfigureAwait(false);
+                                long? resume = await QueryNextOffsetAsync(uploadUrl, length, cancellationToken).ConfigureAwait(false);
                                 if (resume is null)
                                     return UploadResult.SessionLost;
                                 offset = resume.Value;
@@ -492,8 +658,8 @@ public sealed class OneDriveStorage : ISyncStorage
                             {
                                 if (++failures >= _options.MaxAttempts)
                                     throw await FailureAsync(response, "upload a fragment", cancellationToken).ConfigureAwait(false);
-                                await _options.Delay(RetryDelay(response, failures), cancellationToken).ConfigureAwait(false);
-                                long? resume = await QueryNextOffsetAsync(uploadUrl, cancellationToken).ConfigureAwait(false);
+                                await WaitToRetryAsync(response, failures, cancellationToken).ConfigureAwait(false);
+                                long? resume = await QueryNextOffsetAsync(uploadUrl, length, cancellationToken).ConfigureAwait(false);
                                 if (resume is null)
                                     return UploadResult.SessionLost;
                                 offset = resume.Value;
@@ -513,31 +679,51 @@ public sealed class OneDriveStorage : ISyncStorage
         }
     }
 
-    /// <summary>The first missing byte, or null when the session no longer exists (expired or already committed).</summary>
-    private async Task<long?> QueryNextOffsetAsync(Uri uploadUrl, CancellationToken cancellationToken)
+    /// <summary>
+    /// The first missing byte, or null when the session no longer exists or expects nothing further (expired or
+    /// possibly committed); the caller then checks for the object before starting a fresh session.
+    /// </summary>
+    private async Task<long?> QueryNextOffsetAsync(Uri uploadUrl, long length, CancellationToken cancellationToken)
     {
         using HttpResponseMessage response = await SendAsync(() => new(HttpMethod.Get, uploadUrl), authenticate: false,
             HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
             return null;
         await EnsureSuccessAsync(response, "query an upload session", cancellationToken).ConfigureAwait(false);
-        return NextExpected(await ReadJsonAsync(response, cancellationToken).ConfigureAwait(false));
+        return NextExpected(await ReadJsonAsync(response, cancellationToken).ConfigureAwait(false), length);
     }
 
-    private static long? NextExpected(JsonObject status)
+    /// <summary>
+    /// The lowest start of the reported <c>nextExpectedRanges</c> (<c>start-</c> or <c>start-end</c>), or null when none
+    /// are reported. Malformed ranges or ranges outside the declared payload are protocol errors.
+    /// </summary>
+    internal static long? NextExpected(JsonObject status, long length)
     {
-        if (status["nextExpectedRanges"] is not JsonArray ranges || ranges.Count == 0)
+        JsonNode? node = status["nextExpectedRanges"];
+        if (node is null)
             return null;
+        if (node is not JsonArray ranges)
+            throw Protocol("The upload session reported malformed byte ranges.");
         long? first = null;
         foreach (JsonNode? range in ranges)
         {
-            string? text = range?.GetValue<string>();
-            int dash = text?.IndexOf('-') ?? -1;
-            if (dash <= 0 || !long.TryParse(text.AsSpan(0, dash), out long value) || value < 0)
-                throw Protocol("The upload session reported an invalid byte range.");
-            first = first is null ? value : Math.Min(first.Value, value);
+            if (range is not JsonValue value || !value.TryGetValue(out string? text))
+                throw Protocol("The upload session reported a malformed byte range.");
+            int dash = text.IndexOf('-', StringComparison.Ordinal);
+            if (dash <= 0 || !TryParseOffset(text.AsSpan(0, dash), out long begin))
+                throw Protocol("The upload session reported a malformed byte range.");
+            ReadOnlySpan<char> rest = text.AsSpan(dash + 1);
+            long end = length - 1;
+            if (!rest.IsEmpty && !TryParseOffset(rest, out end))
+                throw Protocol("The upload session reported a malformed byte range.");
+            if (begin >= length || end < begin || end >= length)
+                throw Protocol("The upload session reported a byte range outside the uploaded object.");
+            first = first is null ? begin : Math.Min(first.Value, begin);
         }
         return first;
+
+        static bool TryParseOffset(ReadOnlySpan<char> text, out long value) =>
+            long.TryParse(text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out value);
     }
 
     private async Task CancelSessionAsync(Uri uploadUrl)
@@ -556,9 +742,18 @@ public sealed class OneDriveStorage : ISyncStorage
 
     // ---- HTTP -------------------------------------------------------------------------------------------------
 
+    private Uri RootItemUri(string suffix)
+    {
+        OneDriveAppFolder root = _root ?? throw new InvalidOperationException("The app folder has not been resolved.");
+        return new(_options.GraphBaseAddress,
+            $"drives/{Uri.EscapeDataString(root.DriveId)}/items/{Uri.EscapeDataString(root.AppFolderId)}{suffix}");
+    }
+
+    /// <summary>Path-based address relative to the pinned app folder item, never the mutable approot alias.</summary>
     private Uri ItemUri(IEnumerable<string> segments, string suffix)
     {
-        StringBuilder path = new("me/drive/special/approot:/");
+        OneDriveAppFolder root = _root ?? throw new InvalidOperationException("The app folder has not been resolved.");
+        StringBuilder path = new($"drives/{Uri.EscapeDataString(root.DriveId)}/items/{Uri.EscapeDataString(root.AppFolderId)}:/");
         path.Append(Uri.EscapeDataString(_options.Collection));
         foreach (string segment in segments)
         {
@@ -637,19 +832,25 @@ public sealed class OneDriveStorage : ISyncStorage
             }
             if (IsRetryable(response.StatusCode) && attempt < _options.MaxAttempts)
             {
-                TimeSpan delay = RetryDelay(response, attempt);
-                if (delay > _options.MaxRetryDelay)
-                {
-                    response.Dispose();
-                    throw new OneDriveException(OneDriveFailure.Throttled,
-                        $"Microsoft Graph asked to retry after {delay.TotalSeconds:0} s; synchronization will retry later.");
-                }
-                response.Dispose();
-                await _options.Delay(delay, cancellationToken).ConfigureAwait(false);
+                using (response)
+                    await WaitToRetryAsync(response, attempt, cancellationToken).ConfigureAwait(false);
                 continue;
             }
             return response;
         }
+    }
+
+    /// <summary>
+    /// Waits as the response asks before a retry. A requested delay beyond <see cref="OneDriveStorageOptions.MaxRetryDelay"/>
+    /// is never shortened: the operation fails as throttled without waiting or retrying.
+    /// </summary>
+    private async Task WaitToRetryAsync(HttpResponseMessage response, int attempt, CancellationToken cancellationToken)
+    {
+        TimeSpan delay = RetryDelay(response, attempt);
+        if (delay > _options.MaxRetryDelay)
+            throw new OneDriveException(OneDriveFailure.Throttled,
+                $"Microsoft Graph asked to retry after {delay.TotalSeconds:0} s; synchronization will retry later.");
+        await _options.Delay(delay, cancellationToken).ConfigureAwait(false);
     }
 
     private TimeSpan RetryDelay(HttpResponseMessage response, int attempt)
@@ -696,9 +897,9 @@ public sealed class OneDriveStorage : ISyncStorage
             OneDriveFailure.AuthenticationRequired =>
                 $"OneDrive rejected the credentials ({detail}). Run 'artisanlogbook sync onedrive login' to sign in again.",
             OneDriveFailure.PermissionDenied =>
-                $"OneDrive denied access while trying to {operation} ({detail}). Check that the app's Files.ReadWrite.AppFolder " +
-                "consent is granted; newly consented app-folder grants on personal accounts may currently be refused by the " +
-                "service (see docs/companion/onedrive.md).",
+                $"OneDrive denied access while trying to {operation} ({detail}). Check the consent granted to the " +
+                "application; see the troubleshooting section of docs/companion/onedrive.md before changing the " +
+                "authorization mode.",
             OneDriveFailure.QuotaExceeded => $"The OneDrive storage quota is exhausted ({detail}); free space and retry.",
             OneDriveFailure.Throttled => $"Microsoft Graph throttled the request to {operation} ({detail}); retry later.",
             OneDriveFailure.Server => $"Microsoft Graph failed to {operation} ({detail}); retry later.",
@@ -760,6 +961,9 @@ public sealed class OneDriveStorage : ISyncStorage
     }
 
     private static OneDriveException Protocol(string message) => new(OneDriveFailure.Protocol, message);
+
+    private static string? Text(JsonNode? node) =>
+        node is JsonValue value && value.TryGetValue(out string? text) ? text : null;
 
     private static async Task<T> Guard<T>(Func<Task<T>> operation)
     {

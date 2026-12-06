@@ -16,76 +16,110 @@ Local DuckDB -> C03 journal -> C08 SynchronizationService -> ISyncStorage
 > **Status.** The provider and its CLI are covered by automated tests against
 > an emulated Graph service and the real MSAL client. **No live personal
 > OneDrive acceptance has been performed.** See the
-> [permission blocker](#permission-blocker) and the
-> [live acceptance checklist](#live-acceptance-checklist).
+> [known app-folder problem](#known-app-folder-problem-on-personal-accounts)
+> and [live acceptance](#live-acceptance).
 
-## Permissions
+## Authorization modes
 
-The provider requests exactly one delegated Microsoft Graph permission:
-**`Files.ReadWrite.AppFolder`**. MSAL also adds the standard OpenID Connect
-scopes it needs to identify the account and renew tokens (`openid`, `profile`
-and `offline_access`). The provider never requests `Files.ReadWrite`,
-`Files.ReadWrite.All` or any other broader permission, and has no option to do
-so.
+The provider supports two explicit authorization modes. Each requests exactly
+one delegated Microsoft Graph file permission. MSAL also adds the standard
+OpenID Connect scopes it needs to identify the account and renew tokens
+(`openid`, `profile` and `offline_access`).
 
-With `Files.ReadWrite.AppFolder` the application can access only its own app
-folder, which OneDrive shows as `Apps/<application name>`. It cannot see the
-rest of the user's drive.
+| Mode | How to select | Delegated permission | What Microsoft grants |
+| --- | --- | --- | --- |
+| **AppFolder** (default) | `sync onedrive login --client-id <ID>` | `Files.ReadWrite.AppFolder` | Only the application's own folder, `Apps/<application name>` |
+| **FullDrive** (opt-in) | `sync onedrive login --client-id <ID> --full-drive` | `Files.ReadWrite` | Read and write access to **all files in the user's OneDrive** |
 
-### Permission blocker
+- **AppFolder is the default and the preferred least-privilege mode.**
+- **FullDrive is a fallback** for the known app-folder problem described
+  below. Before authentication, `login --full-drive` prints a warning
+  explaining the broader access, and the consent screen asks the user to
+  grant access to all their files.
+- **In both modes the provider works only inside the verified app folder.**
+  Every Graph request after app-folder discovery is addressed relative to the
+  pinned drive and app-folder item IDs (see
+  [Microsoft Graph operations](#microsoft-graph-operations)). The broader
+  token is never used outside the app folder. However, a token issued in
+  FullDrive mode *could* access the whole drive, and that is what the user
+  consents to.
+- `Files.ReadWrite.All` and other broader permissions are never requested.
+  The two file permissions are never requested together.
+- **There is no automatic escalation.** An AppFolder failure, including a
+  `403`, never switches to FullDrive. Changing mode always requires an
+  explicit `login` with the other mode, which shows a new consent prompt when
+  needed.
+- The mode is non-secret connection configuration stored in
+  `connection.json`. Silent token acquisition (`sync --onedrive`,
+  `onedrive status`) requests the persisted mode's permission. A connection
+  saved before modes existed loads as AppFolder.
+- **The mode is a capability of the connection, not the identity of the
+  synchronized collection.** Re-authorizing the same application, account,
+  drive and app folder with another mode keeps the C08
+  [location identity](#local-files-and-identity-binding), namespace binding
+  and checkpoints. A different account, application, drive or app folder is
+  still rejected or isolated as before.
 
-Microsoft's documentation is not consistent about whether this permission is
-enough:
+### Known app-folder problem on personal accounts
+
+Microsoft's documentation and public reports conflict on whether
+`Files.ReadWrite.AppFolder` is enough for personal accounts:
 
 - The [app folder guide](https://learn.microsoft.com/graph/onedrive-sharepoint-appfolder)
-  states that `Files.ReadWrite.AppFolder` lets an application read and write
-  items in its app folder, including through `special/approot`.
-- The permission tables of
-  [create upload session](https://learn.microsoft.com/graph/api/driveitem-createuploadsession)
-  and other driveItem operations list only `Files.ReadWrite` and broader as the
-  least-privileged delegated permissions for personal accounts.
-- Open reports describe failures on personal accounts in practice:
-  - [OneDrive/onedrive-api-docs#1667](https://github.com/OneDrive/onedrive-api-docs/issues/1667)
-    (open since 2023): 403 on `createUploadSession` under `approot`.
-  - [OneDrive/onedrive-api-docs#1929](https://github.com/OneDrive/onedrive-api-docs/issues/1929)
-    (open, August 2026): newly consented app and user pairs get
-    `403 accessDenied` with inner error `serviceReadOnly`, sometimes preceded
-    by `serviceNotAvailable` "User is pending provisioning", on every drive
-    endpoint. Pairs consented months earlier keep working.
-  - [OneDrive/onedrive-api-docs#1930](https://github.com/OneDrive/onedrive-api-docs/issues/1930)
-    (open, August 2026): the same 403s with `Files.ReadWrite.AppFolder`. They
-    disappear when only the scope is changed to the full-drive
-    `Files.ReadWrite`.
+  says `Files.ReadWrite.AppFolder` lets an application read and write items in
+  its app folder through `special/approot`, including by item ID and by path
+  relative to it.
+- The permission table of
+  [create upload session](https://learn.microsoft.com/graph/api/driveitem-createuploadsession?view=graph-rest-1.0)
+  lists `Files.ReadWrite` as the least-privileged delegated permission for
+  personal accounts and does not mention the app-folder permission.
+- Open reports describe failures in practice:
+  - [OneDrive/onedrive-api-docs#1667](https://github.com/OneDrive/onedrive-api-docs/issues/1667):
+    `403` on `createUploadSession` under `approot`.
+  - [OneDrive/onedrive-api-docs#1929](https://github.com/OneDrive/onedrive-api-docs/issues/1929):
+    newly consented app and user pairs get `403 accessDenied` with inner error
+    `serviceReadOnly` (sometimes preceded by `serviceNotAvailable`, "User is
+    pending provisioning") on every drive endpoint. Pairs consented earlier
+    keep working.
+  - [OneDrive/onedrive-api-docs#1930](https://github.com/OneDrive/onedrive-api-docs/issues/1930):
+    the same `403`s with `Files.ReadWrite.AppFolder`, which disappear when only
+    the scope changes to `Files.ReadWrite`.
 
-**This is an unresolved owner decision.** Until a live test with a newly
-consented registration succeeds, it is unknown whether the app-folder
-permission currently works for new users at all. The implementation stays
-app-folder-only and fails explicitly:
+Whether AppFolder mode works for a newly registered application is therefore
+unknown until [Stage A](#stage-a--restricted-permission) of live acceptance
+runs.
 
-- `sync onedrive login` reports `PermissionDenied`, including the Graph error
-  codes.
-- It removes the new credential.
-- It writes no connection.
+### Troubleshooting permission errors
 
-It never falls back to broader access. If the live checklist shows the
-permission is refused, the alternatives are:
+A `403` is reported as `PermissionDenied`, with the Graph error code and inner
+error codes. `login` then removes the new credential and writes no connection.
+Not every `403` is the app-folder problem. Before switching mode:
 
-1. Wait for Microsoft to fix app-folder provisioning, and keep retesting.
-2. Deliberately adopt the full-drive `Files.ReadWrite` permission while still
-   writing only beneath `special/approot`. This changes the consent screen
-   and the privacy posture, so it needs explicit owner approval and a
-   documentation update.
+1. Check that the registration has the delegated permission for the mode you
+   used, and that the user accepted the consent screen.
+2. Check the account at <https://account.live.com/consent/Manage>.
+3. Note the failing operation, HTTP status and inner error code.
+
+Only `403 accessDenied`/`serviceReadOnly` (or `serviceNotAvailable`) on
+app-folder operations for a new registration matches the reports above. Using
+FullDrive is a deliberate owner or user decision. Run
+`login --full-drive` explicitly; Companion never makes that choice itself.
 
 ## Application registration
 
-The repository does not ship a client ID. The owner, or anyone running their
-own build, creates one public-client registration and uses it on every
-installation. A client ID is public configuration, not a secret, and no
-client secret or certificate is ever used.
+The repository does not ship a client ID yet. Every installation takes the
+client ID with `sync onedrive login --client-id <ID>`. That option stays
+available for development and testing. When an official Artisan Logbook
+registration exists, its public client ID can become the default for
+`--client-id`, so that users do not need their own registration. That change
+does not alter the location identity of existing connections, which keep the
+client ID they were created with. A client ID is public configuration, not a
+secret. No client secret or certificate is ever used.
 
-In the [Microsoft Entra admin center](https://entra.microsoft.com), using a
-directory you control (a Microsoft Entra tenant is required to own app
-registrations):
+The owner creates one public-client registration in the
+[Microsoft Entra admin center](https://entra.microsoft.com). A Microsoft Entra
+tenant is required to own app registrations, even for personal-account
+applications.
 
 1. **App registrations → New registration**
    - *Name*: for example `Artisan Logbook Companion`. OneDrive names the app
@@ -96,52 +130,82 @@ registrations):
    - *Redirect URI*: leave it empty here and add it in the next step.
 2. **Authentication**
    - Add a platform: **Mobile and desktop applications**, custom redirect URI
-     **`http://localhost`**. This is needed only for `--browser` sign-in.
-     MSAL listens on a random loopback port, which Entra accepts for
-     `http://localhost`.
+     **`http://localhost`**. Used by `--browser` sign-in (system browser,
+     authorization code with PKCE). MSAL listens on a random loopback port,
+     which Entra accepts for `http://localhost`.
    - *Advanced settings → Allow public client flows*: **Yes**. Device-code
      sign-in requires this.
-3. **API permissions**
-   - Add **Microsoft Graph → Delegated permissions → `Files.ReadWrite.AppFolder`**.
-   - The default `User.Read` permission is not used and can be removed.
-   - Personal accounts consent for themselves at first sign-in. No admin
-     consent is needed. The consent screen may label the application as
-     unverified unless publisher verification is configured.
-4. Copy the **Application (client) ID** (a GUID) from **Overview**. Pass it to
-   every installation with `sync onedrive login --client-id <ID>`.
+   - Add no web or single-page-application platform.
+3. **Certificates & secrets**: add nothing. The application is a public
+   client.
+4. **API permissions → Add a permission → Microsoft Graph → Delegated
+   permissions**
+   - **`Files.ReadWrite.AppFolder`**: required for the default AppFolder mode.
+   - **`Files.ReadWrite`**: optional. Add it only if FullDrive mode is to be
+     offered, for example after Stage A fails as described above.
+   - Do not add `Files.ReadWrite.All`. The default `User.Read` permission is
+     not used and can be removed.
+   - Personal accounts consent for themselves at sign-in. No admin consent is
+     needed. With the v2.0 endpoint, the consent prompt shows only the
+     permission the selected mode requests (dynamic consent), so listing
+     `Files.ReadWrite` does not widen AppFolder sign-ins. The consent screen
+     may label the application as unverified unless publisher verification is
+     configured.
+5. Copy the **Application (client) ID** (a GUID) from **Overview** and pass it
+   to every installation with `--client-id`.
 
-Do not add client secrets, certificates or web redirect URIs. Do not use
-another product's registration.
+Do not use another product's registration.
 
 ## Using it
 
 ```sh
-artisanlogbook sync onedrive login --client-id <ID>            # device code (terminal/headless)
-artisanlogbook sync onedrive login --client-id <ID> --browser  # system browser, authorization code + PKCE
-artisanlogbook sync onedrive status                            # connection, silent sign-in and app-folder check
-artisanlogbook sync --onedrive                                 # one manual synchronization cycle
+artisanlogbook sync onedrive login --client-id <ID>               # AppFolder mode, device code (terminal/headless)
+artisanlogbook sync onedrive login --client-id <ID> --browser     # AppFolder mode, system browser with PKCE
+artisanlogbook sync onedrive login --client-id <ID> --full-drive  # explicit FullDrive mode (Files.ReadWrite)
+artisanlogbook sync onedrive status                               # connection, mode, silent sign-in and app-folder check
+artisanlogbook sync --onedrive                                    # one manual synchronization cycle
 artisanlogbook sync --onedrive --database other.duckdb
-artisanlogbook sync status                                     # local checkpoints only, no network
-artisanlogbook sync onedrive logout                            # remove credentials; keep remote history
+artisanlogbook sync status                                        # local checkpoints only, no network
+artisanlogbook sync onedrive logout                               # remove local credentials; keep remote history
 ```
 
 - Sign-in is always explicit. `login` does not synchronize, and nothing
   enables synchronization automatically.
-- `sync --onedrive` and `onedrive status` only ever acquire tokens silently.
-  If interaction is required (expired session, revoked consent, password
-  change), they fail and ask you to run `login` again. They never open a
-  browser or show a device code.
+- `login` prints the permission it requests. `--full-drive` first prints a
+  warning about the broader access. Both modes support `--browser`.
+- `sync --onedrive` and `onedrive status` only ever acquire tokens silently,
+  for the persisted mode. If interaction is required (expired session, revoked
+  consent, password change, or a mode whose permission was never granted),
+  they fail and ask you to run `login` again. They never open a browser or
+  show a device code.
+- `onedrive status` shows the authorization mode and its permission.
 - `--onedrive` and `--directory` are mutually exclusive. `sync --directory`
   works exactly as before.
 - Changing accounts is deliberate. Signing in with a different account or
   application while connected is rejected, and the new credential is
-  discarded. Run `logout` first.
-- `logout` removes all cached accounts for the application and the local
-  connection file. It does not delete remote batches or local checkpoints.
+  discarded. Run `logout` first. Changing only the mode is allowed: `login`
+  reports the change and keeps the location identity and checkpoints.
+- `logout` removes all locally cached accounts for the application and the
+  local connection file. It does not revoke the consent granted to the
+  application on Microsoft's side (see
+  [Revoking access](#revoking-access)). It does not delete remote batches or
+  local checkpoints.
 - As for directory synchronization, stop `serve` before running `sync`.
 
 Exit codes and the synchronization summary are the same as for
 [`sync --directory`](cli.md#synchronization).
+
+### Revoking access
+
+- **Local credentials:** `sync onedrive logout` deletes the cached tokens and
+  the connection on this installation. Deleting the local token cache alone
+  does **not** revoke the consent or invalidate refresh tokens already issued.
+- **Server-side consent:** sign in at
+  <https://account.live.com/consent/Manage> with the Microsoft account, select
+  the application and remove its permissions. Run `logout` on every
+  installation afterwards.
+- **Remote data:** delete `Apps/<application name>` in OneDrive on the web if
+  the synchronized history should also be removed.
 
 ## Local files and identity binding
 
@@ -150,7 +214,7 @@ which is created with user-only permissions:
 
 | File | Content |
 | --- | --- |
-| `connection.json` | Non-secret binding: client ID, account ID, display username, drive ID, app-folder ID, collection. |
+| `connection.json` | Non-secret binding: client ID, account ID, display username, drive ID, app-folder ID, collection and authorization mode (`accessMode`). |
 | `msal-token-cache.bin` | Windows: DPAPI-encrypted MSAL cache. macOS and Linux: a placeholder; the data is in the Keychain or keyring. |
 | `staging/` | Short-lived private copies of non-seekable uploads (deleted on close). |
 
@@ -168,6 +232,7 @@ onedrive:v1;client=<client id>;account=<home account id>;drive=<drive id>;root=<
   the identity.
 - Different applications, accounts, drives, app folders or collections
   produce different identities, so they never share checkpoints.
+- The authorization mode is deliberately not part of the identity.
 - If the app folder resolved at run time has a different drive or item ID
   from the connected one (for example, the folder was deleted and recreated),
   synchronization fails with `RootUnavailable` rather than following it.
@@ -179,7 +244,7 @@ Everything lives below one collection folder in the app folder, preserving the
 C08 layout exactly:
 
 ```text
-Apps/<application name>/            (Graph: /me/drive/special/approot)
+Apps/<application name>/            (Graph: /drives/<drive id>/items/<app folder id>)
   sync/
     artisan-logbook-sync.json
     streams/
@@ -192,11 +257,24 @@ Only C08's immutable marker, payload and descriptor objects are written. The
 local DuckDB file, SQLite synchronization state, token cache and settings are
 never uploaded.
 
-If the `sync` folder is deleted remotely, listing it returns "not found",
-which C08 treats as a missing namespace marker. A previously bound
-installation then refuses to publish until `sync --onedrive --reinitialize`,
-exactly as for an unmounted directory. Authentication errors, an inaccessible
-app folder and transient failures are errors, never an empty listing.
+Absence and unavailability are distinct:
+
+- A missing object or folder **inside an intact root** is absence: an empty
+  listing, `null` from `OpenReadAsync`, or a missing namespace marker for C08.
+- A missing, replaced, deleted or inaccessible app folder is
+  `RootUnavailable` (or `PermissionDenied`), never an empty result. Before a
+  `404` is reported as absence, the provider confirms that the pinned app
+  folder still exists with the same ID (and, once seen, that the `sync`
+  collection does too).
+- If the `sync` collection never existed (a fresh app folder), it is absent
+  and C08 initializes it. Once the provider has observed the collection, its
+  disappearance or replacement in the same run is `RootUnavailable`, and it is
+  never recreated implicitly. In a later run, a deleted collection looks like
+  a missing namespace marker: a previously bound installation refuses to
+  publish until `sync --onedrive --reinitialize`, exactly as for an unmounted
+  directory.
+- Authentication errors and transient failures are errors, never an empty
+  listing.
 
 ## Microsoft Graph operations
 
@@ -211,22 +289,49 @@ SDK. It needs exact control over:
 
 The client never follows redirects automatically.
 
+### Root addressing
+
+The `special/approot` alias is used **once per provider instance**, only to
+discover the app folder. The result must have the folder facet, the `approot`
+special-folder name, and the drive and item IDs recorded in `connection.json`.
+Every later request is addressed relative to those pinned IDs:
+
+```text
+/drives/<drive id>/items/<app folder id>                    the pinned app folder
+/drives/<drive id>/items/<app folder id>:/sync/<key>:<rest> objects inside it
+```
+
+The server resolves the path inside the pinned folder. If the folder is
+deleted or replaced, requests fail instead of silently targeting the
+replacement, which a later lookup of the mutable `approot` alias would do.
+Microsoft documents addressing app-folder items by ID and by path relative to
+an item under `Files.ReadWrite.AppFolder`. Whether that holds for personal
+accounts is checked by [Stage A](#stage-a--restricted-permission). There is
+no fallback to alias-based addressing.
+
+The `sync` collection's item ID is pinned the first time it is seen. Its
+parent must be the pinned app folder. A different ID later in the same run is
+`RootUnavailable`.
+
 | Purpose | Request |
 | --- | --- |
-| Resolve app folder (created on first use) | `GET /me/drive/special/approot?$select=id,name,parentReference,specialFolder,folder` |
-| Create the collection | `POST /me/drive/special/approot/children` with `conflictBehavior: fail` |
-| Create a child folder | `POST /me/drive/special/approot:/sync/<path>:/children` with `conflictBehavior: fail` |
+| Discover app folder (created on first use) | `GET /me/drive/special/approot?$select=id,name,parentReference,specialFolder,folder` |
+| Verify the pinned app folder | `GET /drives/<d>/items/<root>?$select=id,folder,deleted` |
+| Read the collection | `GET /drives/<d>/items/<root>:/sync:?$select=id,name,size,file,folder,parentReference` |
+| Create the collection (never once pinned) | `POST /drives/<d>/items/<root>/children` with `conflictBehavior: fail` |
+| Create a child folder | `POST /drives/<d>/items/<root>:/sync/<path>:/children` with `conflictBehavior: fail` |
 | List | `GET …:/sync/<path>:/children?$select=id,name,size,file,folder&$top=200`, following every `@odata.nextLink` |
 | Read | `GET …:/sync/<key>:/content` → `302` to a preauthenticated download URL, fetched **without** the bearer token |
 | Publish | `POST …:/sync/<key>:/createUploadSession` with `item: { @microsoft.graph.conflictBehavior: fail, name, fileSize }`, then `PUT` fragments to the preauthenticated `uploadUrl` **without** the bearer token |
 | Inspect or cancel a session | `GET` or `DELETE` on the `uploadUrl` |
 | Check an object | `GET …:/sync/<key>?$select=id,name,size,file,folder` |
 
-Every Graph address is built from validated `StorageKey` segments under
-`special/approot:/sync/`. Nothing outside the collection is ever addressed.
-`@odata.nextLink`, download `Location` and `uploadUrl` values must be absolute
-HTTPS URLs. Next links must stay on the configured Graph host. The bearer
-token is attached only to requests to that host.
+Every Graph address is built from validated `StorageKey` segments below the
+pinned app folder's `sync/` path. Nothing outside the collection is addressed
+in either authorization mode. `@odata.nextLink`, download `Location` and
+`uploadUrl` values must be absolute HTTPS URLs. Next links must stay on the
+configured Graph host. The bearer token is attached only to requests to that
+host.
 
 Folder creation tolerates races between devices. A `409` from creating a
 folder is followed by reading the item: an existing folder is accepted, and a
@@ -265,7 +370,19 @@ after its payload exists.
   limit (default 10 MiB). They are sent strictly in order, as Graph requires.
 - `nextExpectedRanges` drives resumption. A `416`, or a transient fragment
   failure, triggers a session-status query, and the upload resumes at the
-  first missing byte.
+  first missing byte. The same prepared bytes are resent; nothing is
+  regenerated.
+- Server-reported progress is validated strictly. Each range must be
+  `start-` or `start-end` with non-negative integers, `start <= end`, and
+  within the declared payload length. A malformed or out-of-range value is a
+  `Protocol` error. A `202` without ranges triggers a session-status query.
+- Progress is not assumed. A `202` whose first missing byte has not passed
+  the highest offset already confirmed counts as no progress. A
+  server-reported missing range behind the current position is retransmitted
+  legitimately. Responses without progress are bounded (`MaxAttempts` per
+  session; the counter never resets on a repeated offset). Then the session is
+  discarded and restarted from the prepared bytes, within the session-restart
+  bound below. There is no unbounded loop.
 - An expired or invalid session (`404` or `410` on the upload URL) restarts
   from the exact C08-prepared bytes, up to two times per object. No
   publication checkpoint is kept outside C08's existing outbox.
@@ -288,21 +405,25 @@ Failures surface to C08 as `StorageUnavailableException`. Its inner
 | Classification | Cause | Retried |
 | --- | --- | --- |
 | `AuthenticationRequired` | No cached account, interaction required, revoked consent, `401` after one forced token refresh | No. Run `login`. |
-| `PermissionDenied` | `403` | No |
-| `RootUnavailable` | App folder missing, or different from the connected one | No |
+| `PermissionDenied` | `403` (see [troubleshooting](#troubleshooting-permission-errors)) | No, and never escalated to FullDrive |
+| `RootUnavailable` | Pinned app folder missing, deleted, replaced or different from the connected one; pinned collection removed or replaced | No |
 | `QuotaExceeded` | `507`, `quotaLimitReached` | No |
 | `Throttled` | `429`, `503` | Yes |
 | `Server` | Other `5xx` | Yes |
 | `Network` | Transport failures, timeouts | Yes |
-| `UploadSessionInvalid` | Sessions repeatedly lost | No (C08 retries the pending batch on the next run) |
+| `UploadSessionInvalid` | Sessions repeatedly lost or stalled without progress | No (C08 retries the pending batch on the next run) |
 | `SecureStorageUnavailable` | No verified platform credential store | No |
 | `Protocol` | Unexpected or unsafe responses | No |
 
 - One retry policy applies, with no SDK retries: up to 5 attempts per request,
   with exponential backoff and jitter.
-- `Retry-After` is honoured in both delta-seconds and HTTP-date form. A
-  requested wait longer than 60 seconds fails immediately as `Throttled`
-  rather than blocking the run.
+- `Retry-After` is honoured in both delta-seconds and HTTP-date form. The
+  same rule applies to Graph metadata requests, upload fragments and
+  upload-session status queries. A requested wait within the budget
+  (`MaxRetryDelay`, 60 seconds) is waited in full. A longer one fails
+  immediately as `Throttled`, without waiting, without shortening the
+  server's delay, and without resending. C08 retries the pending batch on a
+  later run.
 - A missing object is `null` from `OpenReadAsync` and only that. `401`, `403`,
   throttling and transport failures are errors.
 - Cancellation stops at the next await, cancels the open upload session if
@@ -351,43 +472,51 @@ is not available.
 - Signed or encrypted payloads would require a new protocol version and an
   explicit future decision.
 
-## Live acceptance checklist
+## Live acceptance
 
-These steps prove that Microsoft Graph honours the permission, conflict and
-upload-session semantics for personal accounts.
+These steps prove that Microsoft Graph honours the permission, addressing,
+conflict and upload-session semantics for personal accounts. The owner
+performs them with a real account. **Live acceptance has not been performed
+and must not be marked as passed without recorded evidence.**
 
 Use:
 
-- an explicitly authorized test account;
-- isolated data directories, for example `--database` plus a separate user or
-  `XDG_DATA_HOME`;
-- neither the owner's real history nor WoW SavedVariables.
+- an explicitly authorized personal test account;
+- the PR build, deployed to an **isolated installation** (a separate OS user,
+  or a separate `XDG_DATA_HOME`/`HOME` with its own data directory and
+  `--database`);
+- neither the owner's real installation, history nor WoW SavedVariables.
 
-Neither machine needs the OneDrive desktop client. Record the date, the
-platform and each result.
+Neither machine needs the OneDrive desktop client. Record the date, platform,
+build commit and each result. For every failure, record:
 
-1. **Register** the application as described above and note the client ID.
-2. **Authenticate:** on machine A, run
-   `sync onedrive login --client-id <ID>` and complete the device code with
-   the personal test account. Repeat with `--browser` on a desktop. Expected:
-   the consent screen lists only app-folder access; login succeeds.
-3. **App folder only:** run `sync onedrive status`. Expected: "Connection
-   check succeeded"; `Apps/<name>` exists in OneDrive on the web; no broader
-   permission was requested. A `403` with `accessDenied` or `serviceReadOnly`
-   reproduces the [permission blocker](#permission-blocker). Stop and
-   escalate.
-4. **Publish and retrieve:** record crafts on A (or `import` a fixture) and run
+- the Graph operation (from the [operations table](#microsoft-graph-operations));
+- the HTTP status;
+- the sanitized Graph error and inner error codes printed by Companion.
+
+Never record tokens, device codes or preauthenticated URLs.
+
+### Stage A — Restricted permission
+
+1. **Register** the application as described in
+   [Application registration](#application-registration), with only
+   `Files.ReadWrite.AppFolder`. Note the client ID.
+2. **Deploy** the PR build to the isolated installation.
+3. **Authenticate** in AppFolder mode: `sync onedrive login --client-id <ID>`,
+   completing the device code with the test account. Expected: output says
+   "Requesting delegated permission: Files.ReadWrite.AppFolder"; the consent
+   screen lists only access to the application's own folder; login succeeds.
+   Repeat with `--browser` on a desktop.
+4. **App-folder access:** run `sync onedrive status`. Expected: "Authorization
+   mode: AppFolder", "Connection check succeeded"; `Apps/<name>` exists in
+   OneDrive on the web.
+5. **Create, list and retrieve:** record crafts (or `import` a fixture) and run
    `sync --onedrive`. Expected: `sync/artisan-logbook-sync.json`,
    `streams/<guid>/000000000001.alhistory` and `.json` appear. Download the
-   payload through the web UI and check its size against the descriptor.
-5. **Non-overwriting and simultaneous creation:** copy a scratch file into a
-   stream folder under an existing batch name through the web UI (OneDrive
-   renames it), and confirm the original is unchanged. Then run
-   `sync --onedrive` concurrently on two fresh installations against an
-   empty app folder. Expected: one marker survives, both summaries report the
-   same namespace, and no object is replaced.
-   For a provider-level check, run the opt-in Graph tests against the
-   signed-in isolated installation from `src/companion`:
+   payload through the web UI and check its size against the descriptor. Run
+   `sync --onedrive` again: 0 published, 0 imported.
+6. **Immutable publication and upload sessions:** run the opt-in provider
+   tests against the signed-in isolated installation from `src/companion`:
 
    ```sh
    ARTISANLOGBOOK_ONEDRIVE_LIVE_DIR=<data directory>/onedrive \
@@ -396,33 +525,85 @@ platform and each result.
    ```
 
    They write into a new `live-acceptance-<timestamp>` folder beside `sync`
-   (delete it afterwards) and check that a second publisher gets
+   (delete it afterwards). They check that a second publisher gets
    AlreadyExists without replacing content, that six simultaneous publishers
    create exactly one object with no renamed copies, a 25 MiB multi-fragment
    round trip, and a 205-entry paged listing. Without the variable they are
-   skipped.
-6. **Multi-chunk upload:** publish a batch larger than 10 MiB, for example
+   skipped. They use the connection's persisted mode.
+
+**Testing only sign-in or app-folder discovery is not enough.** Stage A
+passes only if upload-session creation (`createUploadSession`), fragment
+upload and the non-overwriting checks in steps 5 and 6 succeed. A `403` at
+any step, especially `accessDenied`/`serviceReadOnly`, matches the
+[known problem](#known-app-folder-problem-on-personal-accounts). Record it as
+described above and stop. Do not continue with Stage B without the owner's
+authorization.
+
+### Stage B — Explicit broader permission
+
+Perform this stage **only if the owner authorizes it**, normally after Stage A
+fails with the known problem.
+
+1. **Understand the permission:** `Files.ReadWrite` lets the application read
+   and write **every file in the user's OneDrive**. Companion still confines
+   itself to the verified app folder, but the consent and the issued tokens
+   are broader.
+2. **Configure:** add the delegated `Files.ReadWrite` permission to the
+   registration.
+3. **Authenticate** in FullDrive mode on the same isolated installation:
+   `sync onedrive login --client-id <ID> --full-drive`. Expected: the warning
+   is printed before the device code; "Changing the authorization mode from
+   AppFolder to FullDrive" if Stage A left a connection; the consent screen
+   asks for access to all files; `status` shows
+   `Authorization mode: FullDrive (Files.ReadWrite)`.
+4. **Repeat the failed operation** from Stage A, then the rest of Stage A
+   steps 4–6.
+5. **Containment:** in OneDrive on the web, confirm that nothing was created
+   or modified outside `Apps/<name>`. The app folder is the same one (same
+   item ID as `status` showed in Stage A, if Stage A got that far).
+6. **Continuity:** if Stage A had established a connection, `status` reports
+   the same `Location:` as before, and the next `sync --onedrive` neither
+   republishes earlier batches nor reinitializes the namespace.
+
+### Two-device and recovery checks
+
+Run these in whichever mode passed. Each machine uses an isolated
+installation.
+
+1. **Multi-chunk upload:** publish a batch larger than 10 MiB, for example
    with `--target-batch-mib 64` and a large history. Expected: success, and
    the remote size equals the descriptor's.
-7. **Silent restart:** close the terminal or reboot, then run
+2. **Silent restart:** close the terminal or reboot, then run
    `sync onedrive status` and `sync --onedrive`. Expected: no prompt.
-8. **Two installations:** on machine B, log in with the same client ID and
-   account, then run `sync --onedrive`. Expected: B imports A's crafts.
-9. **Incremental convergence:** record new crafts on A and B, then run
+3. **Two installations:** on machine B, log in with the same client ID,
+   account and mode, then run `sync --onedrive`. Expected: B imports A's
+   crafts.
+4. **Concurrent creation:** run `sync --onedrive` concurrently on two fresh
+   installations against an empty app folder. Expected: one marker survives,
+   both summaries report the same namespace, and no object is replaced.
+   Through the web UI, copy a scratch file into a stream folder under an
+   existing batch name (OneDrive renames it), and confirm the original is
+   unchanged.
+5. **Incremental convergence:** record new crafts on A and B, then run
    `sync --onedrive` on A, B, A and B. Expected: each run transfers only the
    new batches, and `status` craft counts match.
-10. **No-op repeat:** run `sync --onedrive` twice more on each machine.
-    Expected: 0 published, 0 imported, and unchanged history revisions and
-    remote object counts.
-11. **Disconnect and reconnect:** disable networking and run `sync --onedrive`
-    (expected: "incomplete", local recording continues). Re-enable it and run
-    again (expected: pending changes publish).
-12. **Sign out:** run `sync onedrive logout`. Expected: the cached account is
-    removed (the next `status` says not connected), and the remote `sync`
-    folder and history remain.
+6. **No-op repeat:** run `sync --onedrive` twice more on each machine.
+   Expected: 0 published, 0 imported, and unchanged history revisions and
+   remote object counts.
+7. **Disconnect and reconnect:** disable networking and run `sync --onedrive`
+   (expected: "incomplete", local recording continues). Re-enable it and run
+   again (expected: pending changes publish).
+8. **Root replacement:** on a scratch installation, delete `Apps/<name>` in
+   the web UI, then run `sync --onedrive`. Expected: `RootUnavailable`, no
+   new folder is created, and no checkpoint advances. Signing out and in again
+   binds the new folder deliberately.
+9. **Sign out and revoke:** run `sync onedrive logout` (the next `status`
+   says not connected; the remote `sync` folder remains). Then remove the
+   application at <https://account.live.com/consent/Manage>, sign in again
+   and confirm that consent is requested anew.
 
-**Result: not yet performed.** No live test has been run by the implementing
-agent, which had neither an authorized account nor a registration.
+**Result: not yet performed.** The implementing agent had neither an
+authorized account nor a registration.
 
 ## Remaining work
 
@@ -433,4 +614,7 @@ agent, which had neither an authorized account nor a registration.
     actionable state, and back off on `Throttled` and `Network`.
   - Coordinate exclusive DuckDB access with `serve`.
 - **C11 and C12:** status and sign-in UI.
-- Resolve the [permission blocker](#permission-blocker) with a live test.
+- Run [live acceptance](#live-acceptance) and decide, from Stage A's result,
+  whether AppFolder mode works for new registrations.
+- Publish an official Artisan Logbook client ID and make it the default for
+  `--client-id`.

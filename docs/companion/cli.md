@@ -532,6 +532,7 @@ application registration first, as described in
 ```sh
 artisanlogbook sync onedrive login --client-id <APPLICATION-ID>
 artisanlogbook sync onedrive login --client-id <APPLICATION-ID> --browser
+artisanlogbook sync onedrive login --client-id <APPLICATION-ID> --full-drive
 artisanlogbook sync onedrive status
 artisanlogbook sync --onedrive
 artisanlogbook sync onedrive logout
@@ -542,14 +543,24 @@ artisanlogbook sync onedrive logout
   connection. It never enables synchronization automatically. Changing the
   application or account requires `logout` first. It fails when secure
   credential storage is unavailable rather than storing tokens in plain text.
-- `sync --onedrive` acquires tokens silently. If interaction is needed
-  (expired or revoked consent), it fails with exit code 3 and asks you to run
+- `login` requests only the app-folder permission (`Files.ReadWrite.AppFolder`)
+  by default. `--full-drive` explicitly selects the FullDrive authorization
+  mode, which requests `Files.ReadWrite` (access to the whole OneDrive) after
+  printing a warning. Companion still works only inside its app folder. The
+  mode is stored with the connection. Logging in again with the other mode
+  changes it without changing the synchronization location or checkpoints.
+  A permission failure never switches mode automatically; see
+  [authorization modes](onedrive.md#authorization-modes).
+- `sync --onedrive` acquires tokens silently for the stored mode. If
+  interaction is needed (expired or revoked consent), it fails with exit code 3 and asks you to run
   `login` again; nothing is published or consumed.
-- `status` prints the application, account, drive, app folder and location
-  identity, then checks silent sign-in and app-folder access (exit code 3 on
+- `status` prints the application, account, drive, app folder, authorization
+  mode and location identity, then checks silent sign-in and app-folder access (exit code 3 on
   failure).
-- `logout` removes cached credentials and the connection. Remote history and
-  local synchronization checkpoints are kept.
+- `logout` removes locally cached credentials and the connection. Remote
+  history and local synchronization checkpoints are kept. It does not revoke
+  the consent granted on Microsoft's side; see
+  [revoking access](onedrive.md#revoking-access).
 
 The summary reports:
 

@@ -231,6 +231,63 @@ public sealed class OneDriveSynchronizationTests
         Assert.That((await SyncOkAsync(a)).PublishedBatches, Is.EqualTo(1));
     }
 
+    [Test]
+    public async Task AReplacedAppFolderNeverReceivesWritesOrAdvancesCheckpoints()
+    {
+        Device a = NewDevice("a"), b = NewDevice("b");
+        a.Write(Craft("a", "1"));
+        await SyncOkAsync(a);
+
+        // The alias is redirected during a run: the run stays on the folder it verified.
+        a.Write(Craft("a", "2"));
+        string? detached = null;
+        _graph.Intercept = request =>
+        {
+            if (detached is null && request.RequestUri!.AbsolutePath.Contains("/drives/", StringComparison.Ordinal))
+                detached = _graph.ReplaceAppFolder();
+            return null;
+        };
+        Assert.That((await SyncOkAsync(a)).PublishedBatches, Is.EqualTo(1));
+        _graph.Intercept = null;
+        Assert.That(_graph.Paths(), Has.All.StartWith(detached!), "Nothing was written to the replacement folder.");
+
+        // Later runs resolve the alias to the replacement and refuse it without reading, writing or advancing anything.
+        a.Write(Craft("a", "3"));
+        SyncSummary refused = await SyncAsync(a);
+        Assert.That(refused.Outcome, Is.EqualTo(SyncOutcome.StorageUnavailable));
+        Assert.That(refused.UnpublishedChanges, Is.GreaterThan(0));
+        SyncSummary other = await SyncAsync(b);
+        Assert.That(other.Outcome, Is.EqualTo(SyncOutcome.StorageUnavailable));
+        Assert.That(other.Cursors, Is.Empty);
+        Assert.That(b.History.ReadAll(), Is.Empty);
+        Assert.That(_graph.Paths(), Has.All.StartWith(detached!));
+    }
+
+    [Test]
+    public async Task AnAppFolderRemovedDuringARunIsUnavailableAndNotRecreated()
+    {
+        Device a = NewDevice("a");
+        a.Write(Craft("a", "1"));
+        await SyncOkAsync(a);
+
+        a.Write(Craft("a", "2"));
+        bool deleted = false;
+        _graph.Intercept = request =>
+        {
+            if (!deleted && request.RequestUri!.AbsolutePath.Contains("/drives/", StringComparison.Ordinal))
+            {
+                deleted = true;
+                _graph.DeleteAppFolder();
+            }
+            return null;
+        };
+        SyncSummary summary = await SyncAsync(a);
+        Assert.That(summary.Outcome, Is.EqualTo(SyncOutcome.StorageUnavailable));
+        Assert.That(summary.Error, Does.Contain("app folder"));
+        Assert.That(summary.UnpublishedChanges, Is.GreaterThan(0), "The publication checkpoint did not advance.");
+        Assert.That(_graph.Paths(), Is.Empty);
+    }
+
     // 31
     [Test]
     public async Task ACrashAfterRemotePublicationRecoversWithoutDuplicates()

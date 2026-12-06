@@ -24,10 +24,11 @@ public sealed class OneDriveAuthenticationTests
     private Task<OneDriveAuthentication> CreateAsync(string? clientId = null) =>
         OneDriveAuthentication.CreateAsync(clientId ?? _identity.ClientId, _cache, _identity.Options, CancellationToken.None);
 
-    private async Task<OneDriveAccount> SignInAsync(OneDriveAuthentication authentication)
+    private async Task<OneDriveAccount> SignInAsync(OneDriveAuthentication authentication,
+        OneDriveAccessMode mode = OneDriveAccessMode.AppFolder)
     {
         List<string> prompts = [];
-        OneDriveAccount account = await authentication.SignInWithDeviceCodeAsync((message, _) =>
+        OneDriveAccount account = await authentication.SignInWithDeviceCodeAsync(mode, (message, _) =>
         {
             prompts.Add(message);
             return Task.CompletedTask;
@@ -48,10 +49,52 @@ public sealed class OneDriveAuthenticationTests
         // A new application instance over the same protected cache: no device code, no network round trip.
         OneDriveAuthentication restarted = await CreateAsync();
         int requests = _identity.DeviceCodeRequests;
-        string token = await restarted.ForAccount(account.AccountId).GetAccessTokenAsync(false, CancellationToken.None);
+        string token = await restarted.ForAccount(account.AccountId, OneDriveAccessMode.AppFolder).GetAccessTokenAsync(false, CancellationToken.None);
         Assert.That(_identity.IssuedTokens, Does.Contain(token));
         Assert.That(_identity.DeviceCodeRequests, Is.EqualTo(requests));
         Assert.That(_identity.RefreshGrants, Is.Zero);
+    }
+
+    private IEnumerable<string> FileScopesRequested() =>
+        _identity.RequestedScopes.SelectMany(scope => scope.Split(' ')).Where(scope => scope.StartsWith("Files.", StringComparison.Ordinal));
+
+    [Test]
+    public void EachModeRequestsExactlyOneFilePermission()
+    {
+        Assert.That(OneDriveAuthentication.ScopesFor(OneDriveAccessMode.AppFolder), Is.EqualTo(new[] { "Files.ReadWrite.AppFolder" }));
+        Assert.That(OneDriveAuthentication.ScopesFor(OneDriveAccessMode.FullDrive), Is.EqualTo(new[] { "Files.ReadWrite" }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => OneDriveAuthentication.ScopesFor((OneDriveAccessMode)7));
+    }
+
+    [Test]
+    public async Task FullDriveSignInRequestsOnlyFilesReadWriteAndRenewsWithTheSameScope()
+    {
+        _identity.ExpiresIn = 60;
+        OneDriveAccount account = await SignInAsync(await CreateAsync(), OneDriveAccessMode.FullDrive);
+        await (await CreateAsync()).ForAccount(account.AccountId, OneDriveAccessMode.FullDrive)
+            .GetAccessTokenAsync(false, CancellationToken.None);
+        Assert.That(_identity.RefreshGrants, Is.EqualTo(1));
+        Assert.That(FileScopesRequested(), Is.Not.Empty.And.All.EqualTo("Files.ReadWrite"),
+            "Neither the app-folder permission nor Files.ReadWrite.All is requested alongside it.");
+    }
+
+    [Test]
+    public async Task SilentAcquisitionUsesThePersistedModeAndNeverEscalates()
+    {
+        _identity.ExpiresIn = 60;
+        OneDriveAccount account = await SignInAsync(await CreateAsync());
+        OneDriveAuthentication restarted = await CreateAsync();
+        int deviceCodes = _identity.DeviceCodeRequests;
+
+        await restarted.ForAccount(account.AccountId, OneDriveAccessMode.AppFolder).GetAccessTokenAsync(false, CancellationToken.None);
+        Assert.That(FileScopesRequested(), Has.All.EqualTo("Files.ReadWrite.AppFolder"));
+
+        // A broader mode that was never consented requires explicit sign-in; it is not obtained silently.
+        OneDriveException error = Assert.ThrowsAsync<OneDriveException>(() => restarted
+            .ForAccount(account.AccountId, OneDriveAccessMode.FullDrive).GetAccessTokenAsync(false, CancellationToken.None))!;
+        Assert.That(error.Failure, Is.EqualTo(OneDriveFailure.AuthenticationRequired));
+        Assert.That(_identity.DeviceCodeRequests, Is.EqualTo(deviceCodes));
+        Assert.That(_identity.Consents, Has.None.EndsWith(" Files.ReadWrite"));
     }
 
     [Test]
@@ -59,7 +102,7 @@ public sealed class OneDriveAuthenticationTests
     {
         _identity.ExpiresIn = 60;
         OneDriveAccount account = await SignInAsync(await CreateAsync());
-        IOneDriveAccessTokenSource tokens = (await CreateAsync()).ForAccount(account.AccountId);
+        IOneDriveAccessTokenSource tokens = (await CreateAsync()).ForAccount(account.AccountId, OneDriveAccessMode.AppFolder);
         string renewed = await tokens.GetAccessTokenAsync(false, CancellationToken.None);
         Assert.That(_identity.RefreshGrants, Is.EqualTo(1));
         Assert.That(renewed, Is.EqualTo("access-2"));
@@ -77,7 +120,7 @@ public sealed class OneDriveAuthenticationTests
         _identity.RefreshError = "invalid_grant";
         int deviceCodes = _identity.DeviceCodeRequests;
         OneDriveException error = Assert.ThrowsAsync<OneDriveException>(() =>
-            CreateAsync().ContinueWith(task => task.Result.ForAccount(account.AccountId)
+            CreateAsync().ContinueWith(task => task.Result.ForAccount(account.AccountId, OneDriveAccessMode.AppFolder)
                 .GetAccessTokenAsync(false, CancellationToken.None)).Unwrap())!;
         Assert.That(error.Failure, Is.EqualTo(OneDriveFailure.AuthenticationRequired));
         Assert.That(error.Message, Does.Contain("sync onedrive login"));
@@ -97,7 +140,7 @@ public sealed class OneDriveAuthenticationTests
 
         Assert.That(await authentication.RemoveAccountAsync(first.AccountId), Is.True);
         OneDriveException error = Assert.ThrowsAsync<OneDriveException>(
-            () => authentication.ForAccount(first.AccountId).GetAccessTokenAsync(false, CancellationToken.None))!;
+            () => authentication.ForAccount(first.AccountId, OneDriveAccessMode.AppFolder).GetAccessTokenAsync(false, CancellationToken.None))!;
         Assert.That(error.Failure, Is.EqualTo(OneDriveFailure.AuthenticationRequired));
 
         Assert.That(await authentication.SignOutAsync(), Is.EqualTo(1));
@@ -111,7 +154,7 @@ public sealed class OneDriveAuthenticationTests
         OneDriveAuthentication other = await CreateAsync("99999999-2222-3333-4444-555555555555");
         Assert.That(await other.GetCachedAccountsAsync(), Is.Empty);
         Assert.That(Assert.ThrowsAsync<OneDriveException>(
-            () => other.ForAccount(account.AccountId).GetAccessTokenAsync(false, CancellationToken.None))!.Failure,
+            () => other.ForAccount(account.AccountId, OneDriveAccessMode.AppFolder).GetAccessTokenAsync(false, CancellationToken.None))!.Failure,
             Is.EqualTo(OneDriveFailure.AuthenticationRequired));
     }
 

@@ -155,6 +155,113 @@ public sealed class OneDriveStorageTests
             () => _graph.Storage().ListAsync(null, CancellationToken.None))!), Is.EqualTo(OneDriveFailure.PermissionDenied));
     }
 
+    // ---- Pinned app-folder identity ---------------------------------------------------------------------------
+
+    private const string Published = "sync/streams/abc/000000000001.alhistory";
+
+    private async Task<OneDriveStorage> PublishedStorageAsync()
+    {
+        OneDriveStorage storage = _graph.Storage(options: new() { ExpectedDriveId = "drive-1", ExpectedAppFolderId = "approot-1" });
+        await storage.PublishIfAbsentAsync(Key(), new MemoryStream([1, 2, 3]), CancellationToken.None);
+        return storage;
+    }
+
+    private static void AssertRootUnavailable(Func<Task> operation) =>
+        Assert.That(FailureOf(Assert.CatchAsync(operation)!), Is.EqualTo(OneDriveFailure.RootUnavailable));
+
+    [Test]
+    public async Task ARootThatDisappearsAfterResolutionIsUnavailableNeverEmptyOrRecreated()
+    {
+        OneDriveStorage storage = await PublishedStorageAsync();
+        _graph.DeleteAppFolder();
+
+        AssertRootUnavailable(() => storage.ListAsync(StorageKey.Of("streams"), CancellationToken.None));
+        AssertRootUnavailable(() => storage.ListAsync(null, CancellationToken.None));
+        AssertRootUnavailable(() => storage.OpenReadAsync(Key(), CancellationToken.None));
+        AssertRootUnavailable(() => storage.PublishIfAbsentAsync(Key("000000000002.alhistory"), new MemoryStream([4]), CancellationToken.None));
+        Assert.That(_graph.Paths(), Is.Empty, "Nothing is written or recreated, and the alias is not consulted again.");
+        Assert.That(_graph.Requests.Count(request => request.Uri.AbsolutePath.Contains("special/approot", StringComparison.Ordinal)),
+            Is.EqualTo(1));
+
+        // Before any collection existed: the missing folder is only empty while the pinned root itself still exists.
+        _graph.DeleteAppFolder();
+        OneDriveStorage fresh = _graph.Storage();
+        Assert.That(await fresh.ListAsync(null, CancellationToken.None), Is.Empty);
+        _graph.DeleteAppFolder();
+        AssertRootUnavailable(() => fresh.ListAsync(null, CancellationToken.None));
+    }
+
+    [Test]
+    public async Task AnAliasResolvingToAnotherRootDoesNotRedirectTheProvider()
+    {
+        OneDriveStorage storage = await PublishedStorageAsync();
+        string detached = _graph.ReplaceAppFolder();
+
+        // The same provider keeps addressing the folder it verified; the replacement receives nothing.
+        await using (Stream? read = await storage.OpenReadAsync(Key(), CancellationToken.None))
+            Assert.That(read, Is.Not.Null);
+        Assert.That(await storage.PublishIfAbsentAsync(Key("000000000002.alhistory"), new MemoryStream([4]), CancellationToken.None),
+            Is.EqualTo(PublishOutcome.Created));
+        Assert.That(await storage.ListAsync(StorageKey.Of("streams", "abc"), CancellationToken.None), Has.Count.EqualTo(2));
+        Assert.That(_graph.Paths(), Has.All.StartWith(detached));
+        Assert.That(_graph.Exists($"{detached}/sync/streams/abc/000000000002.alhistory"), Is.True);
+
+        // A later provider bound to the original folder refuses the replacement before touching it.
+        OneDriveStorage later = _graph.Storage(options: new() { ExpectedDriveId = "drive-1", ExpectedAppFolderId = "approot-1" });
+        AssertRootUnavailable(() => later.ListAsync(null, CancellationToken.None));
+        AssertRootUnavailable(() => later.PublishIfAbsentAsync(Key("000000000003.alhistory"), new MemoryStream([5]), CancellationToken.None));
+        Assert.That(_graph.Paths(), Has.All.StartWith(detached));
+    }
+
+    [Test]
+    public async Task AReplacedOrRemovedCollectionIsUnavailableAndNeverRecreatedImplicitly()
+    {
+        OneDriveStorage storage = await PublishedStorageAsync();
+        _graph.Delete("sync");
+        _graph.PutFolder("sync");
+        AssertRootUnavailable(() => storage.ListAsync(StorageKey.Of("streams"), CancellationToken.None));
+        AssertRootUnavailable(() => storage.OpenReadAsync(Key(), CancellationToken.None));
+
+        _graph.Delete("sync");
+        AssertRootUnavailable(() => storage.ListAsync(null, CancellationToken.None));
+        AssertRootUnavailable(() => storage.PublishIfAbsentAsync(Key("000000000002.alhistory"), new MemoryStream([4]), CancellationToken.None));
+        Assert.That(_graph.Paths(), Is.Empty);
+    }
+
+    [Test]
+    public async Task AnInaccessibleRootIsAFailureNotAnAbsence()
+    {
+        OneDriveStorage storage = await PublishedStorageAsync();
+        // A child lookup answers 404, but the anchor check is refused: the location is unavailable, not empty.
+        _graph.Intercept = request =>
+        {
+            string path = Uri.UnescapeDataString(request.RequestUri!.AbsolutePath);
+            if (request.RequestUri.Host != FakeGraph.GraphHost)
+                return null;
+            return path.EndsWith(":/sync:", StringComparison.Ordinal) || path.EndsWith("/items/approot-1", StringComparison.Ordinal)
+                ? FakeGraph.Error(HttpStatusCode.Forbidden, "accessDenied")
+                : FakeGraph.Error(HttpStatusCode.NotFound, "itemNotFound");
+        };
+        Assert.That(FailureOf(Assert.CatchAsync(() => storage.ListAsync(StorageKey.Of("streams", "zzz"), CancellationToken.None))!),
+            Is.EqualTo(OneDriveFailure.PermissionDenied));
+        Assert.That(FailureOf(Assert.CatchAsync(() => storage.OpenReadAsync(Key("missing.alhistory"), CancellationToken.None))!),
+            Is.EqualTo(OneDriveFailure.PermissionDenied));
+
+        _graph.Intercept = _ => FakeGraph.Error(HttpStatusCode.Forbidden, "accessDenied");
+        Assert.That(FailureOf(Assert.CatchAsync(() => storage.ListAsync(null, CancellationToken.None))!),
+            Is.EqualTo(OneDriveFailure.PermissionDenied));
+    }
+
+    [Test]
+    public async Task GenuinelyAbsentChildrenStayEmptyOrNullInsideAnIntactRoot()
+    {
+        OneDriveStorage storage = await PublishedStorageAsync();
+        Assert.That(await storage.ListAsync(StorageKey.Of("streams", "zzz"), CancellationToken.None), Is.Empty);
+        Assert.That(await storage.OpenReadAsync(Key("000000000009.alhistory"), CancellationToken.None), Is.Null);
+        Assert.That(await storage.OpenReadAsync(StorageKey.Of("missing", "x.json"), CancellationToken.None), Is.Null);
+        Assert.That(_graph.File(Published), Is.EqualTo(new byte[] { 1, 2, 3 }));
+    }
+
     [Test]
     public void RefusedAppFolderGrantsAndQuotaCodesAreClassifiedFromBothErrorLevels()
     {
@@ -251,9 +358,13 @@ public sealed class OneDriveStorageTests
         foreach (FakeGraph.RecordedRequest request in _graph.Requests.Where(request => request.Uri.Host == FakeGraph.GraphHost))
         {
             string path = Uri.UnescapeDataString(request.Uri.AbsolutePath);
-            Assert.That(path, Is.EqualTo("/v1.0/me/drive/special/approot").Or.EqualTo("/v1.0/me/drive/special/approot/children")
-                .Or.StartsWith("/v1.0/me/drive/special/approot:/sync/").Or.StartsWith("/v1.0/me/drive/special/approot:/sync:"));
+            Assert.That(path, Is.EqualTo("/v1.0/me/drive/special/approot")
+                .Or.EqualTo("/v1.0/drives/drive-1/items/approot-1").Or.EqualTo("/v1.0/drives/drive-1/items/approot-1/children")
+                .Or.StartsWith("/v1.0/drives/drive-1/items/approot-1:/sync/").Or.StartsWith("/v1.0/drives/drive-1/items/approot-1:/sync:"));
         }
+        Assert.That(_graph.Requests.Count(request => request.Uri.AbsolutePath.Contains("special/approot", StringComparison.Ordinal)),
+            Is.EqualTo(1), "The mutable alias is resolved once; everything else is addressed through the pinned folder.");
+        Assert.That(_graph.Violations, Is.Empty);
     }
 
     // ---- 15 to 21. Publication ------------------------------------------------------------------------------------
@@ -454,6 +565,165 @@ public sealed class OneDriveStorageTests
             () => _graph.Storage(options: new() { MaxAttempts = 3 }).ListAsync(null, CancellationToken.None))!),
             Is.EqualTo(OneDriveFailure.Server));
         Assert.That(_graph.Requests, Has.Count.EqualTo(4), "One throttled request plus three bounded attempts.");
+    }
+
+    // ---- Upload retry budget and progress validation -------------------------------------------------------------
+
+    private static HttpResponseMessage Accepted(params string[] ranges) =>
+        new(HttpStatusCode.Accepted)
+        {
+            Content = new StringContent(new System.Text.Json.Nodes.JsonObject
+            {
+                ["nextExpectedRanges"] = new System.Text.Json.Nodes.JsonArray([.. ranges.Select(range => (System.Text.Json.Nodes.JsonNode?)range)])
+            }.ToJsonString(), System.Text.Encoding.UTF8, "application/json")
+        };
+
+    private int Puts() => _graph.Requests.Count(request => request.Method == HttpMethod.Put);
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FragmentRetriesHonourRetryAfterWithinTheBudget(bool asDate)
+    {
+        DateTimeOffset now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        int puts = 0;
+        _graph.Intercept = request =>
+        {
+            if (request.Method != HttpMethod.Put || ++puts != 2)
+                return null;
+            HttpResponseMessage response = FakeGraph.Error(HttpStatusCode.ServiceUnavailable, "serviceNotAvailable");
+            response.Headers.RetryAfter = asDate ? new RetryConditionHeaderValue(now.AddSeconds(45)) : new RetryConditionHeaderValue(TimeSpan.FromSeconds(45));
+            return response;
+        };
+        byte[] content = Bytes(3 * Chunk);
+        Assert.That(await _graph.Storage(options: new() { ChunkSize = Chunk, TimeProvider = new FixedTime(now) })
+            .PublishIfAbsentAsync(Key(), new MemoryStream(content), CancellationToken.None), Is.EqualTo(PublishOutcome.Created));
+        Assert.That(_graph.Delays, Is.EqualTo(new[] { TimeSpan.FromSeconds(45) }));
+        Assert.That(_graph.File(Published), Is.EqualTo(content));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void FragmentRetriesBeyondTheBudgetAreThrottledWithoutWaitingOrResending(bool asDate)
+    {
+        DateTimeOffset now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        _graph.Intercept = request =>
+        {
+            if (request.Method != HttpMethod.Put)
+                return null;
+            HttpResponseMessage response = FakeGraph.Error(HttpStatusCode.TooManyRequests, "activityLimitReached");
+            response.Headers.RetryAfter = asDate ? new RetryConditionHeaderValue(now.AddMinutes(5)) : new RetryConditionHeaderValue(TimeSpan.FromMinutes(5));
+            return response;
+        };
+        Assert.That(FailureOf(Assert.CatchAsync(() => _graph.Storage(options: new() { ChunkSize = Chunk, TimeProvider = new FixedTime(now) })
+            .PublishIfAbsentAsync(Key(), new MemoryStream(Bytes(2 * Chunk)), CancellationToken.None))!), Is.EqualTo(OneDriveFailure.Throttled));
+        Assert.That(_graph.Delays, Is.Empty, "A requested delay above the budget is never shortened.");
+        Assert.That(Puts(), Is.EqualTo(1), "No further fragment is sent.");
+        Assert.That(_graph.Requests.Count(request => request.Method == HttpMethod.Get && request.Uri.Host == FakeGraph.UploadHost), Is.Zero);
+        Assert.That(_graph.Exists(Published), Is.False);
+        Assert.That(_graph.OpenSessions, Is.Zero);
+    }
+
+    [Test]
+    public void RepeatedIdenticalOffsetsAreBoundedAndNeverPublish()
+    {
+        _graph.Intercept = request => request.Method == HttpMethod.Put ? Accepted("0-") : null;
+        Assert.That(FailureOf(Assert.CatchAsync(() => _graph.Storage(options: new() { ChunkSize = Chunk, MaxAttempts = 3, MaxSessionRestarts = 1 })
+            .PublishIfAbsentAsync(Key(), new MemoryStream(Bytes(2 * Chunk)), CancellationToken.None))!),
+            Is.EqualTo(OneDriveFailure.UploadSessionInvalid));
+        Assert.That(Puts(), Is.EqualTo(2 * 3), "Each of the two sessions stops after its stall budget.");
+        Assert.That(_graph.Requests.Count(request => request.Uri.AbsolutePath.EndsWith("createUploadSession", StringComparison.Ordinal)),
+            Is.EqualTo(2));
+        Assert.That(_graph.Exists(Published), Is.False);
+        Assert.That(_graph.OpenSessions, Is.Zero);
+    }
+
+    [TestCase("abc")]
+    [TestCase("-5")]
+    [TestCase("12")]
+    [TestCase("+0-")]
+    [TestCase("10-5")]
+    [TestCase("999999999-")]
+    [TestCase("0-999999999")]
+    public void MalformedOrOutOfRangeOffsetsAreProtocolErrors(string range)
+    {
+        _graph.Intercept = request => request.Method == HttpMethod.Put ? Accepted(range) : null;
+        Assert.That(FailureOf(Assert.CatchAsync(() => _graph.Storage(options: new() { ChunkSize = Chunk })
+            .PublishIfAbsentAsync(Key(), new MemoryStream(Bytes(2 * Chunk)), CancellationToken.None))!), Is.EqualTo(OneDriveFailure.Protocol));
+        Assert.That(Puts(), Is.EqualTo(1));
+        Assert.That(_graph.Exists(Published), Is.False);
+        Assert.That(_graph.OpenSessions, Is.Zero);
+    }
+
+    [Test]
+    public void TheServerReportedRangesAreValidatedAgainstThePayload()
+    {
+        static System.Text.Json.Nodes.JsonObject Status(System.Text.Json.Nodes.JsonNode? ranges) => new() { ["nextExpectedRanges"] = ranges };
+        Assert.That(OneDriveStorage.NextExpected(Status(new System.Text.Json.Nodes.JsonArray("26-", "5-9")), 30), Is.EqualTo(5));
+        Assert.That(OneDriveStorage.NextExpected(Status(new System.Text.Json.Nodes.JsonArray("29-29")), 30), Is.EqualTo(29));
+        Assert.That(OneDriveStorage.NextExpected(new(), 30), Is.Null);
+        Assert.That(OneDriveStorage.NextExpected(Status(new System.Text.Json.Nodes.JsonArray()), 30), Is.Null);
+        Assert.Throws<OneDriveException>(() => OneDriveStorage.NextExpected(Status("0-"), 30));
+        Assert.Throws<OneDriveException>(() => OneDriveStorage.NextExpected(Status(new System.Text.Json.Nodes.JsonArray(5)), 30));
+        Assert.Throws<OneDriveException>(() => OneDriveStorage.NextExpected(Status(new System.Text.Json.Nodes.JsonArray("30-")), 30));
+    }
+
+    [Test]
+    public async Task AReportedMissingRangeIsRetransmittedFromTheSameBytes()
+    {
+        int puts = 0;
+        _graph.Intercept = request =>
+        {
+            if (request.Method != HttpMethod.Put)
+                return null;
+            return ++puts switch
+            {
+                // The service did not keep the second fragment and asks for it again.
+                2 => Accepted($"{Chunk}-"),
+                // A progress response without ranges is never assumed to mean progress: the session is queried.
+                4 => new HttpResponseMessage(HttpStatusCode.Accepted) { Content = new StringContent("{}") },
+                _ => null
+            };
+        };
+        byte[] content = Bytes(4 * Chunk);
+        Assert.That(await _graph.Storage(options: new() { ChunkSize = Chunk })
+            .PublishIfAbsentAsync(Key(), new MemoryStream(content), CancellationToken.None), Is.EqualTo(PublishOutcome.Created));
+        Assert.That(_graph.File(Published), Is.EqualTo(content));
+        Assert.That(Puts(), Is.EqualTo(6));
+        Assert.That(_graph.Requests.Count(request => request.Method == HttpMethod.Get && request.Uri.Host == FakeGraph.UploadHost),
+            Is.EqualTo(1));
+    }
+
+    [Test]
+    public void CancellationDuringNonProgressStopsAndDiscardsTheSession()
+    {
+        using CancellationTokenSource cancellation = new();
+        int puts = 0;
+        _graph.Intercept = request =>
+        {
+            if (request.Method != HttpMethod.Put)
+                return null;
+            if (++puts == 2)
+                cancellation.Cancel();
+            return Accepted("0-");
+        };
+        Assert.CatchAsync<OperationCanceledException>(() => _graph.Storage(options: new() { ChunkSize = Chunk })
+            .PublishIfAbsentAsync(Key(), new MemoryStream(Bytes(2 * Chunk)), cancellation.Token));
+        Assert.That(Puts(), Is.EqualTo(2));
+        Assert.That(_graph.Exists(Published), Is.False);
+        Assert.That(_graph.OpenSessions, Is.Zero);
+    }
+
+    [Test]
+    public void ACompletionThatDoesNotMatchThePayloadIsNeverReportedAsCreated()
+    {
+        _graph.Intercept = request => request.Method == HttpMethod.Put
+            ? new HttpResponseMessage(HttpStatusCode.Created)
+            {
+                Content = new StringContent("""{"id":"x","name":"000000000001.alhistory","size":"two"}""")
+            }
+            : null;
+        Assert.That(FailureOf(Assert.CatchAsync(() => _graph.Storage()
+            .PublishIfAbsentAsync(Key(), new MemoryStream([1, 2]), CancellationToken.None))!), Is.EqualTo(OneDriveFailure.Protocol));
     }
 
     [Test]

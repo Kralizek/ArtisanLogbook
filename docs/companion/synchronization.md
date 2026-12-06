@@ -362,16 +362,19 @@ reconciliation are unchanged. In summary:
 - delegated MSAL sign-in (personal accounts) with a platform-protected token
   cache, outside C08;
 - the root is the `sync` folder inside the application's OneDrive app folder,
-  with the C08 layout unchanged;
+  addressed through the pinned drive and app-folder item IDs, with the C08
+  layout unchanged;
 - `PublishIfAbsentAsync` uses upload sessions with
   `@microsoft.graph.conflictBehavior=fail`; a conflict is mapped to
   AlreadyExists only after the object is confirmed to exist, and an upload
   session commits the item only when its last byte is accepted;
-- listings follow every `@odata.nextLink`; a missing folder is empty, while an
-  unavailable root, authentication, throttling and transport failures raise
+- listings follow every `@odata.nextLink`; a missing folder inside the
+  verified root is empty, while a missing, replaced or unavailable root, authentication, throttling and transport failures raise
   `StorageUnavailableException`;
-- the location identity binds client ID, account, drive and app folder.
+- the location identity binds client ID, account, drive and app folder, but
+  not the authorization mode (AppFolder by default, or explicit FullDrive).
 
 See [OneDrive synchronization](onedrive.md) for setup, Graph operations,
-limits, failure handling, the open app-folder permission issue and the live
+limits, failure handling, authorization modes, the open app-folder permission
+issue and the live
 acceptance procedure.

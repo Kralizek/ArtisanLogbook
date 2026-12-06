@@ -9,7 +9,8 @@ namespace Tests.OneDrive;
 
 /// <summary>
 /// Deterministic in-memory emulation of the Microsoft Graph v1.0 OneDrive operations used by the provider, following
-/// the documented personal-account semantics: app-folder addressing, paginated children, create-only folders and
+/// the documented personal-account semantics: the approot alias (creating the app folder when missing), item-ID and
+/// ID-relative path addressing (<c>/drives/{d}/items/{id}:/path:</c>), paginated children, create-only folders and
 /// upload sessions (conflictBehavior=fail, 320 KiB fragments, nextExpectedRanges, commit on the last byte, 409 at
 /// commit when the name was taken meanwhile), preauthenticated upload and download hosts, and 507 for quota.
 /// </summary>
@@ -126,6 +127,32 @@ internal sealed class FakeGraph : HttpMessageHandler
                 _items.Remove(key);
     }
 
+    /// <summary>Deletes the app folder and its contents; the next alias request creates a new, empty one.</summary>
+    public void DeleteAppFolder()
+    {
+        lock (_gate)
+            _items.Clear();
+    }
+
+    /// <summary>
+    /// Replaces the app folder behind the alias: the old folder and its contents stay addressable by ID (as if moved
+    /// elsewhere in the drive) while the alias now resolves to a new, empty folder.
+    /// </summary>
+    public string ReplaceAppFolder()
+    {
+        lock (_gate)
+        {
+            string detached = $"~detached-{++_ids}";
+            foreach ((string path, Item item) in _items.ToArray())
+            {
+                _items.Remove(path);
+                _items[path.Length == 0 ? detached : $"{detached}/{path}"] = item;
+            }
+            _items[""] = new(NewId(), null);
+            return detached;
+        }
+    }
+
     public void ExpireSessions()
     {
         lock (_gate)
@@ -183,22 +210,45 @@ internal sealed class FakeGraph : HttpMessageHandler
             if (path.StartsWith("me/drive/special/approot", StringComparison.Ordinal) && RootStatus is { } rootStatus)
                 return Error(rootStatus, rootStatus == HttpStatusCode.Forbidden ? "accessDenied" : "itemNotFound");
             if (path == "me/drive/special/approot" && request.Method == HttpMethod.Get)
+            {
+                // Graph creates the app folder on first use, including after it was deleted.
+                if (!_items.ContainsKey(""))
+                    _items[""] = new(NewId(), null);
                 return Json(HttpStatusCode.OK, Describe("", _items[""], root: true));
-            if (path == "me/drive/special/approot/children" && request.Method == HttpMethod.Post)
-                return CreateFolder("", body);
-            const string Prefix = "me/drive/special/approot:/";
-            if (!path.StartsWith(Prefix, StringComparison.Ordinal))
+            }
+            if (path.StartsWith("me/", StringComparison.Ordinal))
+            {
+                Violation($"An object was addressed through a mutable alias: {path}.");
                 return Error(HttpStatusCode.BadRequest, "invalidRequest");
-            string rest = path[Prefix.Length..];
-            int colon = rest.LastIndexOf(':');
-            if (colon < 0)
+            }
+
+            // drives/{drive-id}/items/{item-id}[/children|/content|/createUploadSession|:/relative/path:{suffix}]
+            const string Drives = "drives/";
+            int items = path.IndexOf("/items/", StringComparison.Ordinal);
+            if (!path.StartsWith(Drives, StringComparison.Ordinal) || items < 0)
                 return Error(HttpStatusCode.BadRequest, "invalidRequest");
-            string item = rest[..colon];
-            string suffix = rest[(colon + 1)..];
+            string drive = path[Drives.Length..items];
+            string rest = path[(items + "/items/".Length)..];
+            int end = rest.IndexOfAny([':', '/']);
+            string id = end < 0 ? rest : rest[..end];
+            string tail = end < 0 ? "" : rest[end..];
+            if (drive != DriveId || ResolveId(id) is not { } basePath)
+                return Error(HttpStatusCode.NotFound, "itemNotFound");
+            string item = basePath;
+            string suffix = tail;
+            if (tail.StartsWith(":/", StringComparison.Ordinal))
+            {
+                int close = tail.IndexOf(':', 2);
+                if (close < 0)
+                    return Error(HttpStatusCode.BadRequest, "invalidRequest");
+                string relative = tail[2..close];
+                item = basePath.Length == 0 ? relative : $"{basePath}/{relative}";
+                suffix = tail[(close + 1)..];
+            }
             return (suffix, request.Method.Method) switch
             {
                 ("", "GET") => _items.TryGetValue(item, out Item? found)
-                    ? Json(HttpStatusCode.OK, Describe(item, found))
+                    ? Json(HttpStatusCode.OK, Describe(item, found, root: item.Length == 0))
                     : Error(HttpStatusCode.NotFound, "itemNotFound"),
                 ("/children", "GET") => List(item, query),
                 ("/children", "POST") => CreateFolder(item, body),
@@ -211,20 +261,29 @@ internal sealed class FakeGraph : HttpMessageHandler
         }
     }
 
+    private string? ResolveId(string id)
+    {
+        foreach ((string path, Item item) in _items)
+            if (item.Id == id)
+                return path;
+        return null;
+    }
+
     private HttpResponseMessage List(string folder, Dictionary<string, string> query)
     {
         if (!_items.TryGetValue(folder, out Item? item) || item.Content is not null)
             return Error(HttpStatusCode.NotFound, "itemNotFound");
-        string prefix = folder + "/";
+        string prefix = folder.Length == 0 ? "" : folder + "/";
         string[] children = [.. _items.Keys
-            .Where(key => key.StartsWith(prefix, StringComparison.Ordinal) && !key[prefix.Length..].Contains('/'))
+            .Where(key => key.Length > prefix.Length && key.StartsWith(prefix, StringComparison.Ordinal)
+                && !key[prefix.Length..].Contains('/') && !(folder.Length == 0 && key.StartsWith('~')))
             .Order(StringComparer.Ordinal)];
         int skip = query.TryGetValue("$skiptoken", out string? token) ? int.Parse(token) : 0;
         JsonArray value = [.. children.Skip(skip).Take(PageSize).Select(child => (JsonNode)Describe(child, _items[child]))];
         JsonObject page = new() { ["value"] = value };
         if (skip + PageSize < children.Length)
             page["@odata.nextLink"] = new Uri(BaseAddress,
-                $"me/drive/special/approot:/{folder}:/children?$top={PageSize}&$skiptoken={skip + PageSize}").AbsoluteUri;
+                $"drives/{DriveId}/items/{item.Id}/children?$top={PageSize}&$skiptoken={skip + PageSize}").AbsoluteUri;
         return Json(HttpStatusCode.OK, page);
     }
 
@@ -340,11 +399,14 @@ internal sealed class FakeGraph : HttpMessageHandler
 
     private JsonObject Describe(string path, Item item, bool root = false)
     {
+        JsonObject parent = new() { ["driveId"] = DriveId, ["driveType"] = "personal" };
+        if (!root && _items.TryGetValue(path[..Math.Max(0, path.LastIndexOf('/'))], out Item? container))
+            parent["id"] = container.Id;
         JsonObject result = new()
         {
             ["id"] = item.Id,
             ["name"] = root ? "Artisan Logbook" : path[(path.LastIndexOf('/') + 1)..],
-            ["parentReference"] = new JsonObject { ["driveId"] = DriveId, ["driveType"] = "personal" }
+            ["parentReference"] = parent
         };
         if (item.Content is null)
             result["folder"] = new JsonObject { ["childCount"] = 0 };

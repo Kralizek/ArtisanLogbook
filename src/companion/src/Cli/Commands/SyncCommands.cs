@@ -79,7 +79,7 @@ public sealed class SyncCommand(ApplicationPaths paths, IAnsiConsole console, On
                 OneDriveAuthentication authentication = await oneDrive
                     .AuthenticateAsync(paths, connection.ClientId, cancellation.Token).ConfigureAwait(false);
                 using HttpClient http = oneDrive.HttpClient();
-                OneDriveStorage storage = oneDrive.Storage(http, authentication.ForAccount(connection.AccountId), paths, connection);
+                OneDriveStorage storage = oneDrive.Storage(http, authentication.ForAccount(connection.AccountId, connection.AccessMode), paths, connection);
                 using Store store = new(database);
                 summary = await new SynchronizationService(store, storage, connection.LocationIdentity, state, options)
                     .SynchronizeAsync(cancellation.Token).ConfigureAwait(false);

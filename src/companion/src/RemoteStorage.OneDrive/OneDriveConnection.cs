@@ -33,6 +33,13 @@ public sealed record OneDriveConnection
     public string Collection { get; init; } = DefaultCollection;
 
     /// <summary>
+    /// The authorized permission. Connections saved before the field existed load as <see cref="OneDriveAccessMode.AppFolder"/>.
+    /// It is deliberately excluded from <see cref="LocationIdentity"/>: re-authorizing the same account, drive and app
+    /// folder with another mode keeps the synchronized collection and its checkpoints.
+    /// </summary>
+    public OneDriveAccessMode AccessMode { get; init; } = OneDriveAccessMode.AppFolder;
+
+    /// <summary>
     /// Stable, provider-qualified identity for the C08 namespace binding. It is derived from immutable identifiers,
     /// so different applications, accounts, drives or app folders never share local checkpoint state.
     /// </summary>
@@ -49,7 +56,11 @@ public sealed class OneDriveConnectionStore(string directory)
 {
     public const string FileName = "connection.json";
 
-    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
+    {
+        WriteIndented = true,
+        Converters = { new JsonStringEnumConverter<OneDriveAccessMode>(allowIntegerValues: false) }
+    };
 
     public string Directory { get; } = Path.GetFullPath(directory);
 
@@ -71,7 +82,8 @@ public sealed class OneDriveConnectionStore(string directory)
         if (connection is null || connection.Version != OneDriveConnection.CurrentVersion
             || !OneDriveConnection.IsValidClientId(connection.ClientId)
             || string.IsNullOrWhiteSpace(connection.AccountId) || string.IsNullOrWhiteSpace(connection.DriveId)
-            || string.IsNullOrWhiteSpace(connection.AppFolderId) || !StorageKey.IsValidSegment(connection.Collection))
+            || string.IsNullOrWhiteSpace(connection.AppFolderId) || !StorageKey.IsValidSegment(connection.Collection)
+            || !Enum.IsDefined(connection.AccessMode))
             throw new InvalidDataException("The OneDrive connection configuration is invalid; sign out and sign in again.");
         return connection;
     }
