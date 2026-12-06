@@ -204,6 +204,7 @@ public sealed class OneDriveStorage : ISyncStorage
             {
                 if (length == 0)
                     throw new NotSupportedException("OneDrive upload sessions cannot publish an empty object.");
+                await VerifyCollectionAsync(cancellationToken).ConfigureAwait(false);
                 await EnsureFoldersAsync(key.Segments.Take(key.Segments.Count - 1).ToArray(), cancellationToken)
                     .ConfigureAwait(false);
                 for (int session = 0; session <= _options.MaxSessionRestarts; session++)
@@ -305,7 +306,8 @@ public sealed class OneDriveStorage : ISyncStorage
     /// </summary>
     private async Task<string?> CollectionAsync(CancellationToken cancellationToken)
     {
-        Uri uri = ItemUri([], $"?$select={ItemSelect},parentReference");
+        // Deliberately by name: this is the identity check that detects a removed or replaced collection.
+        Uri uri = RootItemUri($":/{Uri.EscapeDataString(_options.Collection)}:?$select={ItemSelect},parentReference");
         using HttpResponseMessage response = await SendAsync(() => new(HttpMethod.Get, uri), authenticate: true,
             HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
@@ -339,6 +341,37 @@ public sealed class OneDriveStorage : ISyncStorage
             _knownFolders.Add("");
         }
         return id;
+    }
+
+    /// <summary>
+    /// Before any write, checks the pinned collection by ID: it must still be a folder directly inside the pinned app
+    /// folder. Requests addressed by the pinned ID can never reach a replacement, and this check also stops writes
+    /// into the original collection after it was moved elsewhere in the drive.
+    /// </summary>
+    private async Task VerifyCollectionAsync(CancellationToken cancellationToken)
+    {
+        string? collection;
+        lock (_knownFolders)
+            collection = _collectionId;
+        if (collection is null)
+            return;
+        OneDriveAppFolder root = _root!;
+        Uri uri = new(_options.GraphBaseAddress,
+            $"drives/{Uri.EscapeDataString(root.DriveId)}/items/{Uri.EscapeDataString(collection)}?$select=id,name,folder,deleted,parentReference");
+        using HttpResponseMessage response = await SendAsync(() => new(HttpMethod.Get, uri), authenticate: true,
+            HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
+        {
+            await VerifyRootAsync(cancellationToken).ConfigureAwait(false);
+            throw CollectionUnavailable();
+        }
+        await EnsureSuccessAsync(response, "verify the synchronization folder", cancellationToken).ConfigureAwait(false);
+        JsonObject item = await ReadJsonAsync(response, cancellationToken).ConfigureAwait(false);
+        if (!string.Equals(Text(item["id"]), collection, StringComparison.Ordinal) || item["folder"] is not JsonObject
+            || item["deleted"] is not null
+            || !string.Equals(Text(item["name"]), _options.Collection, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(Text((item["parentReference"] as JsonObject)?["id"]), root.AppFolderId, StringComparison.OrdinalIgnoreCase))
+            throw CollectionUnavailable();
     }
 
     /// <summary>Checks the pinned app folder by ID; a removed, replaced or deleted folder is unavailable.</summary>
@@ -749,18 +782,35 @@ public sealed class OneDriveStorage : ISyncStorage
             $"drives/{Uri.EscapeDataString(root.DriveId)}/items/{Uri.EscapeDataString(root.AppFolderId)}{suffix}");
     }
 
-    /// <summary>Path-based address relative to the pinned app folder item, never the mutable approot alias.</summary>
-    private Uri ItemUri(IEnumerable<string> segments, string suffix)
+    /// <summary>
+    /// Address of a collection object. Once the collection is pinned, it is addressed by its item ID, so a replacement
+    /// folder with the same name and matching child paths is never reached. Before that (the collection does not exist
+    /// yet), objects are addressed by path inside the pinned app folder; never through the mutable approot alias.
+    /// </summary>
+    private Uri ItemUri(IReadOnlyList<string> segments, string suffix)
     {
         OneDriveAppFolder root = _root ?? throw new InvalidOperationException("The app folder has not been resolved.");
-        StringBuilder path = new($"drives/{Uri.EscapeDataString(root.DriveId)}/items/{Uri.EscapeDataString(root.AppFolderId)}:/");
-        path.Append(Uri.EscapeDataString(_options.Collection));
-        foreach (string segment in segments)
+        string? collection;
+        lock (_knownFolders)
+            collection = _collectionId;
+        StringBuilder path = new($"drives/{Uri.EscapeDataString(root.DriveId)}/items/");
+        if (collection is not null)
+        {
+            path.Append(Uri.EscapeDataString(collection));
+            if (segments.Count == 0)
+                return new(_options.GraphBaseAddress, path.Append(suffix).ToString());
+            path.Append(":/");
+        }
+        else
+            path.Append(Uri.EscapeDataString(root.AppFolderId)).Append(":/").Append(Uri.EscapeDataString(_options.Collection));
+        for (int index = 0; index < segments.Count; index++)
         {
             // Keys are validated on construction; this defends the URL against any future relaxation.
-            if (!StorageKey.IsValidSegment(segment))
+            if (!StorageKey.IsValidSegment(segments[index]))
                 throw new ArgumentException("A storage key segment contains unsupported characters.", nameof(segments));
-            path.Append('/').Append(Uri.EscapeDataString(segment));
+            if (collection is null || index > 0)
+                path.Append('/');
+            path.Append(Uri.EscapeDataString(segments[index]));
         }
         path.Append(':').Append(suffix);
         return new(_options.GraphBaseAddress, path.ToString());

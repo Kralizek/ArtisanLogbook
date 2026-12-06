@@ -38,6 +38,19 @@ internal sealed class FakeGraph : HttpMessageHandler
 
     public string AppRootId => _items[""].Id;
 
+    public string IdOf(string path)
+    {
+        lock (_gate)
+            return _items[path].Id;
+    }
+
+    public IReadOnlyDictionary<string, string> Snapshot(string prefix)
+    {
+        lock (_gate)
+            return _items.Where(entry => entry.Key == prefix || entry.Key.StartsWith(prefix + "/", StringComparison.Ordinal))
+                .ToDictionary(entry => entry.Key, entry => entry.Value.Id + ":" + Convert.ToHexString(entry.Value.Content ?? []));
+    }
+
     public HashSet<string> AcceptedTokens { get; } = new(StringComparer.Ordinal) { "token-1" };
 
     /// <summary>Additionally accepts tokens issued elsewhere, such as by <see cref="FakeIdentity"/>.</summary>
@@ -150,6 +163,29 @@ internal sealed class FakeGraph : HttpMessageHandler
             }
             _items[""] = new(NewId(), null);
             return detached;
+        }
+    }
+
+    /// <summary>
+    /// Replaces a top-level folder of the app folder with a new folder of the same name holding copies of every child
+    /// at the same paths, but with new item IDs. The original is either moved elsewhere in the drive (still
+    /// addressable by ID, no longer a child of the app folder) or deleted.
+    /// </summary>
+    public void ReplaceCollection(string name = "sync", bool keepOriginal = true)
+    {
+        lock (_gate)
+        {
+            string moved = $"~moved-{++_ids}";
+            if (keepOriginal)
+                _items[moved] = new(NewId(), null);
+            foreach ((string path, Item item) in _items.Where(entry => entry.Key == name
+                    || entry.Key.StartsWith(name + "/", StringComparison.Ordinal)).ToArray())
+            {
+                _items.Remove(path);
+                if (keepOriginal)
+                    _items[$"{moved}/{path}"] = item;
+                _items[path] = new(NewId(), item.Content is null ? null : (byte[])item.Content.Clone());
+            }
         }
     }
 

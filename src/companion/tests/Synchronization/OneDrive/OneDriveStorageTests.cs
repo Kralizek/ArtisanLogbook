@@ -228,6 +228,47 @@ public sealed class OneDriveStorageTests
         Assert.That(_graph.Paths(), Is.Empty);
     }
 
+    [TestCase(true, TestName = "AReplacementCollectionWithMatchingPathsIsNeverAddressed(original moved)")]
+    [TestCase(false, TestName = "AReplacementCollectionWithMatchingPathsIsNeverAddressed(original deleted)")]
+    public async Task AReplacementCollectionWithMatchingPathsIsNeverAddressed(bool keepOriginal)
+    {
+        OneDriveStorage storage = await PublishedStorageAsync();
+        // A folder of the same name with the same child paths and content: name-based requests would all succeed.
+        _graph.ReplaceCollection(keepOriginal: keepOriginal);
+        // Make the replacement observably different so any name-based read would be detected.
+        _graph.PutFile(Published, [9, 9]);
+        _graph.PutFile("sync/streams/abc/000000000009.alhistory", [9]);
+        IReadOnlyDictionary<string, string> replacement = _graph.Snapshot("sync");
+        int before = _graph.Requests.Count;
+
+        if (keepOriginal)
+        {
+            // Reads stay on the pinned collection wherever it now lives; they never reach the replacement.
+            Assert.That(await storage.ListAsync(StorageKey.Of("streams", "abc"), CancellationToken.None), Has.Count.EqualTo(1));
+            await using Stream? read = await storage.OpenReadAsync(Key(), CancellationToken.None);
+            using MemoryStream copy = new();
+            await read!.CopyToAsync(copy);
+            Assert.That(copy.ToArray(), Is.EqualTo(new byte[] { 1, 2, 3 }));
+        }
+        else
+        {
+            AssertRootUnavailable(() => storage.ListAsync(StorageKey.Of("streams", "abc"), CancellationToken.None));
+            AssertRootUnavailable(() => storage.OpenReadAsync(Key(), CancellationToken.None));
+        }
+        // Writes are refused: the pinned collection is no longer the app folder's synchronization folder.
+        AssertRootUnavailable(() => storage.PublishIfAbsentAsync(Key("000000000002.alhistory"), new MemoryStream([4]), CancellationToken.None));
+        AssertRootUnavailable(() => storage.PublishIfAbsentAsync(StorageKey.Of("streams", "new", "x.json"), new MemoryStream([5]), CancellationToken.None));
+
+        string[] replacementIds = [.. replacement.Values.Select(value => value[..value.IndexOf(':')])];
+        Assert.That(_graph.Requests.Skip(before).Select(request => request.Uri.AbsolutePath),
+            Has.None.Matches<string>(path => replacementIds.Any(id => path.Contains($"/items/{id}", StringComparison.Ordinal))),
+            "No request addressed the replacement collection or its children by ID.");
+        Assert.That(_graph.Snapshot("sync"), Is.EquivalentTo(replacement), "The replacement was not modified.");
+        Assert.That(_graph.Paths().Where(path => path.EndsWith("000000000002.alhistory", StringComparison.Ordinal)
+            || path.EndsWith("/new", StringComparison.Ordinal)), Is.Empty, "Nothing was written anywhere.");
+        Assert.That(_graph.OpenSessions, Is.Zero);
+    }
+
     [Test]
     public async Task AnInaccessibleRootIsAFailureNotAnAbsence()
     {
@@ -355,13 +396,18 @@ public sealed class OneDriveStorageTests
         await storage.PublishIfAbsentAsync(Key(), new MemoryStream([1, 2]), CancellationToken.None);
         await storage.ListAsync(StorageKey.Of("streams"), CancellationToken.None);
         await storage.OpenReadAsync(Key(), CancellationToken.None);
+        string collection = $"/v1.0/drives/drive-1/items/{_graph.IdOf("sync")}";
         foreach (FakeGraph.RecordedRequest request in _graph.Requests.Where(request => request.Uri.Host == FakeGraph.GraphHost))
         {
             string path = Uri.UnescapeDataString(request.Uri.AbsolutePath);
             Assert.That(path, Is.EqualTo("/v1.0/me/drive/special/approot")
                 .Or.EqualTo("/v1.0/drives/drive-1/items/approot-1").Or.EqualTo("/v1.0/drives/drive-1/items/approot-1/children")
-                .Or.StartsWith("/v1.0/drives/drive-1/items/approot-1:/sync/").Or.StartsWith("/v1.0/drives/drive-1/items/approot-1:/sync:"));
+                .Or.EqualTo("/v1.0/drives/drive-1/items/approot-1:/sync:")
+                .Or.EqualTo(collection).Or.StartsWith(collection + "/").Or.StartsWith(collection + ":/"));
         }
+        Assert.That(_graph.Requests.Select(request => Uri.UnescapeDataString(request.Uri.AbsolutePath)),
+            Has.None.StartWith("/v1.0/drives/drive-1/items/approot-1:/sync/"),
+            "Once pinned, collection objects are addressed through the collection ID, not its name.");
         Assert.That(_graph.Requests.Count(request => request.Uri.AbsolutePath.Contains("special/approot", StringComparison.Ordinal)),
             Is.EqualTo(1), "The mutable alias is resolved once; everything else is addressed through the pinned folder.");
         Assert.That(_graph.Violations, Is.Empty);

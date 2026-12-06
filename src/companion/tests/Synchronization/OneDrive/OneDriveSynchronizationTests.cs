@@ -263,6 +263,63 @@ public sealed class OneDriveSynchronizationTests
         Assert.That(_graph.Paths(), Has.All.StartWith(detached!));
     }
 
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task AReplacedCollectionNeverReceivesWritesOrAdvancesCheckpoints(bool keepOriginal)
+    {
+        Device a = NewDevice("a"), b = NewDevice("b");
+        a.Write(Craft("a", "1"));
+        await SyncOkAsync(a);
+        await SyncOkAsync(b);
+        a.Write(Craft("a", "2"));
+        await SyncOkAsync(a);
+        string original = _graph.IdOf("sync");
+
+        // During each device's next run, once its provider has pinned the collection, the collection is replaced by a
+        // copy with identical child paths and content (including a's second batch, which b has not consumed yet).
+        IReadOnlyDictionary<string, string>? replacement = null;
+        void ReplaceOnFirstPinnedRequest() => _graph.Intercept = request =>
+        {
+            if (replacement is null && request.RequestUri!.AbsolutePath.Contains($"/items/{original}", StringComparison.Ordinal))
+            {
+                _graph.ReplaceCollection(keepOriginal: keepOriginal);
+                replacement = _graph.Snapshot("sync");
+            }
+            return null;
+        };
+
+        string statusB = Checkpoints(b);
+        ReplaceOnFirstPinnedRequest();
+        SyncSummary consumer = await SyncAsync(b);
+        if (!keepOriginal)
+        {
+            // The pinned collection is gone; the replacement's copy of a's batch is never consumed.
+            Assert.That(consumer.Outcome, Is.EqualTo(SyncOutcome.StorageUnavailable));
+            Assert.That(Checkpoints(b), Is.EqualTo(statusB), "No checkpoint advanced.");
+        }
+        Assert.That(_graph.Snapshot("sync"), Is.EquivalentTo(replacement!), "Nothing was written to the replacement.");
+
+        _graph.Intercept = null;
+        replacement = null;
+        original = _graph.IdOf("sync");
+        a.Write(Craft("a", "3"));
+        string statusA = Checkpoints(a);
+        ReplaceOnFirstPinnedRequest();
+        SyncSummary publisher = await SyncAsync(a);
+        Assert.That(publisher.Outcome, Is.EqualTo(SyncOutcome.StorageUnavailable), publisher.Error);
+        Assert.That(publisher.UnpublishedChanges, Is.GreaterThan(0), "The publication checkpoint did not advance.");
+        Assert.That(Checkpoints(a), Is.EqualTo(statusA));
+        Assert.That(_graph.Snapshot("sync"), Is.EquivalentTo(replacement!), "Nothing was written to the replacement.");
+        Assert.That(_graph.Paths(), Has.None.EndsWith("000000000003.alhistory"), "No new batch was published anywhere.");
+    }
+
+    private static string Checkpoints(Device device)
+    {
+        SyncStatus status = device.Status;
+        return string.Join(";", status.Publications.Select(publication => $"{publication.Stream}:{publication.PublishedRevision}:{publication.PublishedBatches}")
+            .Concat(status.Consumption.Select(cursor => $"{cursor.RemoteStream}:{cursor.LastSequence}:{cursor.LastThroughRevision}")));
+    }
+
     [Test]
     public async Task AnAppFolderRemovedDuringARunIsUnavailableAndNotRecreated()
     {

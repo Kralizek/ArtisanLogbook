@@ -74,7 +74,7 @@ public sealed class SyncCommand(ApplicationPaths paths, IAnsiConsole console, On
             if (settings.OneDrive)
             {
                 OneDriveConnection connection = oneDrive.Connections(paths).Load()
-                    ?? throw new IOException("This installation is not connected to OneDrive. Run 'sync onedrive login --client-id <ID>' first.");
+                    ?? throw new IOException("This installation is not connected to OneDrive. Run 'sync onedrive login' first.");
                 // Silent acquisition only: synchronization never starts an interactive sign-in.
                 OneDriveAuthentication authentication = await oneDrive
                     .AuthenticateAsync(paths, connection.ClientId, cancellation.Token).ConfigureAwait(false);

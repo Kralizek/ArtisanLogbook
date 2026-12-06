@@ -362,8 +362,8 @@ reconciliation are unchanged. In summary:
 - delegated MSAL sign-in (personal accounts) with a platform-protected token
   cache, outside C08;
 - the root is the `sync` folder inside the application's OneDrive app folder,
-  addressed through the pinned drive and app-folder item IDs, with the C08
-  layout unchanged;
+  addressed through the pinned drive, app-folder and collection item IDs, with
+  the C08 layout unchanged;
 - `PublishIfAbsentAsync` uses upload sessions with
   `@microsoft.graph.conflictBehavior=fail`; a conflict is mapped to
   AlreadyExists only after the object is confirmed to exist, and an upload

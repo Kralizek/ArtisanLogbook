@@ -28,8 +28,8 @@ OpenID Connect scopes it needs to identify the account and renew tokens
 
 | Mode | How to select | Delegated permission | What Microsoft grants |
 | --- | --- | --- | --- |
-| **AppFolder** (default) | `sync onedrive login --client-id <ID>` | `Files.ReadWrite.AppFolder` | Only the application's own folder, `Apps/<application name>` |
-| **FullDrive** (opt-in) | `sync onedrive login --client-id <ID> --full-drive` | `Files.ReadWrite` | Read and write access to **all files in the user's OneDrive** |
+| **AppFolder** (default) | `sync onedrive login` | `Files.ReadWrite.AppFolder` | Only the application's own folder, `Apps/<application name>` |
+| **FullDrive** (opt-in) | `sync onedrive login --full-drive` | `Files.ReadWrite` | Read and write access to **all files in the user's OneDrive** |
 
 - **AppFolder is the default and the preferred least-privilege mode.**
 - **FullDrive is a fallback** for the known app-folder problem described
@@ -95,30 +95,47 @@ A `403` is reported as `PermissionDenied`, with the Graph error code and inner
 error codes. `login` then removes the new credential and writes no connection.
 Not every `403` is the app-folder problem. Before switching mode:
 
-1. Check that the registration has the delegated permission for the mode you
-   used, and that the user accepted the consent screen.
+1. Check that the user accepted the consent screen and, with a custom
+   `--client-id`, that its registration has the delegated permission for the
+   mode used. The official registration has both.
 2. Check the account at <https://account.live.com/consent/Manage>.
 3. Note the failing operation, HTTP status and inner error code.
 
 Only `403 accessDenied`/`serviceReadOnly` (or `serviceNotAvailable`) on
-app-folder operations for a new registration matches the reports above. Using
+app-folder operations for a new consent matches the reports above. Using
 FullDrive is a deliberate owner or user decision. Run
 `login --full-drive` explicitly; Companion never makes that choice itself.
 
 ## Application registration
 
-The repository does not ship a client ID yet. Every installation takes the
-client ID with `sync onedrive login --client-id <ID>`. That option stays
-available for development and testing. When an official Artisan Logbook
-registration exists, its public client ID can become the default for
-`--client-id`, so that users do not need their own registration. That change
-does not alter the location identity of existing connections, which keep the
-client ID they were created with. A client ID is public configuration, not a
-secret. No client secret or certificate is ever used.
+Companion ships the public application (client) ID of the official Artisan
+Logbook Companion registration, **`3747fa47-7ce5-44a3-9a7d-2f3bc9774b1a`**
+(`OneDriveConnection.DefaultClientId`). **Ordinary users do not register an
+application**; `sync onedrive login` uses it. The official registration is
+configured exactly as the steps below describe: personal Microsoft accounts
+only, mobile and desktop platform with `http://localhost`, public client flows
+enabled, both delegated file permissions and no client secret.
 
-The owner creates one public-client registration in the
-[Microsoft Entra admin center](https://entra.microsoft.com). A Microsoft Entra
-tenant is required to own app registrations, even for personal-account
+`--client-id <ID>` remains an optional override for forks, development and
+testing with a custom registration. The application used is chosen in this
+order:
+
+1. an explicit `--client-id`;
+2. otherwise, the application of the existing connection, so re-running
+   `login` (for example to change authorization mode) never switches an
+   existing connection to another application silently;
+3. otherwise, the official registration.
+
+Naming a different application than the connected one is refused until
+`logout`. The client ID is part of the location identity, so a connection
+keeps the client ID it was created with. A client ID is public configuration,
+not a secret. No client secret or certificate is ever used.
+
+### Creating a custom registration (optional)
+
+Only needed for a custom `--client-id`. Create a public-client registration in
+the [Microsoft Entra admin center](https://entra.microsoft.com). A Microsoft
+Entra tenant is required to own app registrations, even for personal-account
 applications.
 
 1. **App registrations → New registration**
@@ -152,21 +169,22 @@ applications.
      may label the application as unverified unless publisher verification is
      configured.
 5. Copy the **Application (client) ID** (a GUID) from **Overview** and pass it
-   to every installation with `--client-id`.
+   to each installation's first `login` with `--client-id`.
 
 Do not use another product's registration.
 
 ## Using it
 
 ```sh
-artisanlogbook sync onedrive login --client-id <ID>               # AppFolder mode, device code (terminal/headless)
-artisanlogbook sync onedrive login --client-id <ID> --browser     # AppFolder mode, system browser with PKCE
-artisanlogbook sync onedrive login --client-id <ID> --full-drive  # explicit FullDrive mode (Files.ReadWrite)
-artisanlogbook sync onedrive status                               # connection, mode, silent sign-in and app-folder check
-artisanlogbook sync --onedrive                                    # one manual synchronization cycle
+artisanlogbook sync onedrive login                    # AppFolder mode, device code (terminal/headless)
+artisanlogbook sync onedrive login --browser          # AppFolder mode, system browser with PKCE
+artisanlogbook sync onedrive login --full-drive       # explicit FullDrive mode (Files.ReadWrite)
+artisanlogbook sync onedrive login --client-id <ID>   # custom registration instead of the official one
+artisanlogbook sync onedrive status                   # connection, mode, silent sign-in and app-folder check
+artisanlogbook sync --onedrive                        # one manual synchronization cycle
 artisanlogbook sync --onedrive --database other.duckdb
-artisanlogbook sync status                                        # local checkpoints only, no network
-artisanlogbook sync onedrive logout                               # remove local credentials; keep remote history
+artisanlogbook sync status                            # local checkpoints only, no network
+artisanlogbook sync onedrive logout                   # remove local credentials; keep remote history
 ```
 
 - Sign-in is always explicit. `login` does not synchronize, and nothing
@@ -309,26 +327,39 @@ an item under `Files.ReadWrite.AppFolder`. Whether that holds for personal
 accounts is checked by [Stage A](#stage-a--restricted-permission). There is
 no fallback to alias-based addressing.
 
-The `sync` collection's item ID is pinned the first time it is seen. Its
-parent must be the pinned app folder. A different ID later in the same run is
-`RootUnavailable`.
+The `sync` collection's item ID is pinned the first time it is seen (or when
+it is created, including after losing a concurrent first-time creation race).
+Its parent must be the pinned app folder. From then on every object is
+addressed **relative to the pinned collection ID**, never by the collection's
+name, so a replacement folder named `sync` with identical child paths is never
+read or written, even though name-based requests against it would succeed.
+Before every publication the provider re-reads the pinned collection by ID and
+requires it to be an undeleted folder named `sync` whose parent is still the
+pinned app folder; a collection that was moved away, deleted or renamed is
+`RootUnavailable` and nothing is written. A `404` for a child is confirmed
+against the app folder and the collection name: a missing or different
+collection is `RootUnavailable`, never an absent object.
 
 | Purpose | Request |
 | --- | --- |
 | Discover app folder (created on first use) | `GET /me/drive/special/approot?$select=id,name,parentReference,specialFolder,folder` |
 | Verify the pinned app folder | `GET /drives/<d>/items/<root>?$select=id,folder,deleted` |
-| Read the collection | `GET /drives/<d>/items/<root>:/sync:?$select=id,name,size,file,folder,parentReference` |
+| Find the collection by name (anchoring and identity checks only) | `GET /drives/<d>/items/<root>:/sync:?$select=id,name,size,file,folder,parentReference` |
 | Create the collection (never once pinned) | `POST /drives/<d>/items/<root>/children` with `conflictBehavior: fail` |
-| Create a child folder | `POST /drives/<d>/items/<root>:/sync/<path>:/children` with `conflictBehavior: fail` |
-| List | `GET …:/sync/<path>:/children?$select=id,name,size,file,folder&$top=200`, following every `@odata.nextLink` |
-| Read | `GET …:/sync/<key>:/content` → `302` to a preauthenticated download URL, fetched **without** the bearer token |
-| Publish | `POST …:/sync/<key>:/createUploadSession` with `item: { @microsoft.graph.conflictBehavior: fail, name, fileSize }`, then `PUT` fragments to the preauthenticated `uploadUrl` **without** the bearer token |
+| Verify the pinned collection before writing | `GET /drives/<d>/items/<coll>?$select=id,name,folder,deleted,parentReference` |
+| Create a child folder | `POST /drives/<d>/items/<coll>/children` or `POST /drives/<d>/items/<coll>:/<path>:/children`, with `conflictBehavior: fail` |
+| List | `GET /drives/<d>/items/<coll>[:/<path>:]/children?$select=id,name,size,file,folder&$top=200`, following every `@odata.nextLink` |
+| Read | `GET /drives/<d>/items/<coll>:/<key>:/content` → `302` to a preauthenticated download URL, fetched **without** the bearer token |
+| Publish | `POST /drives/<d>/items/<coll>:/<key>:/createUploadSession` with `item: { @microsoft.graph.conflictBehavior: fail, name, fileSize }`, then `PUT` fragments to the preauthenticated `uploadUrl` **without** the bearer token |
 | Inspect or cancel a session | `GET` or `DELETE` on the `uploadUrl` |
-| Check an object | `GET …:/sync/<key>?$select=id,name,size,file,folder` |
+| Check an object | `GET /drives/<d>/items/<coll>:/<key>?$select=id,name,size,file,folder` |
 
-Every Graph address is built from validated `StorageKey` segments below the
-pinned app folder's `sync/` path. Nothing outside the collection is addressed
-in either authorization mode. `@odata.nextLink`, download `Location` and
+`<coll>` is the pinned collection item ID. Before the collection exists (a
+fresh app folder, first run only), the same requests address
+`/drives/<d>/items/<root>:/sync/<path>:`. Every Graph address is built from
+validated `StorageKey` segments below the pinned app folder or pinned
+collection. Nothing outside the collection is addressed in either
+authorization mode. `@odata.nextLink`, download `Location` and
 `uploadUrl` values must be absolute HTTPS URLs. Next links must stay on the
 configured Graph host. The bearer token is attached only to requests to that
 host.
@@ -406,7 +437,7 @@ Failures surface to C08 as `StorageUnavailableException`. Its inner
 | --- | --- | --- |
 | `AuthenticationRequired` | No cached account, interaction required, revoked consent, `401` after one forced token refresh | No. Run `login`. |
 | `PermissionDenied` | `403` (see [troubleshooting](#troubleshooting-permission-errors)) | No, and never escalated to FullDrive |
-| `RootUnavailable` | Pinned app folder missing, deleted, replaced or different from the connected one; pinned collection removed or replaced | No |
+| `RootUnavailable` | Pinned app folder missing, deleted, replaced or different from the connected one; pinned collection removed, moved, renamed or replaced | No |
 | `QuotaExceeded` | `507`, `quotaLimitReached` | No |
 | `Throttled` | `429`, `503` | Yes |
 | `Server` | Other `5xx` | Yes |
@@ -498,11 +529,12 @@ Never record tokens, device codes or preauthenticated URLs.
 
 ### Stage A — Restricted permission
 
-1. **Register** the application as described in
-   [Application registration](#application-registration), with only
-   `Files.ReadWrite.AppFolder`. Note the client ID.
+1. **Registration:** use the built-in official registration (no
+   `--client-id`). It also lists `Files.ReadWrite`, but dynamic consent means
+   an AppFolder sign-in requests and is granted only
+   `Files.ReadWrite.AppFolder`; confirm that on the consent screen.
 2. **Deploy** the PR build to the isolated installation.
-3. **Authenticate** in AppFolder mode: `sync onedrive login --client-id <ID>`,
+3. **Authenticate** in AppFolder mode: `sync onedrive login`,
    completing the device code with the test account. Expected: output says
    "Requesting delegated permission: Files.ReadWrite.AppFolder"; the consent
    screen lists only access to the application's own folder; login succeeds.
@@ -548,10 +580,11 @@ fails with the known problem.
    and write **every file in the user's OneDrive**. Companion still confines
    itself to the verified app folder, but the consent and the issued tokens
    are broader.
-2. **Configure:** add the delegated `Files.ReadWrite` permission to the
-   registration.
+2. **Configure:** nothing to change; the official registration already lists
+   the delegated `Files.ReadWrite` permission. (A custom registration needs it
+   added.)
 3. **Authenticate** in FullDrive mode on the same isolated installation:
-   `sync onedrive login --client-id <ID> --full-drive`. Expected: the warning
+   `sync onedrive login --full-drive`. Expected: the warning
    is printed before the device code; "Changing the authorization mode from
    AppFolder to FullDrive" if Stage A left a connection; the consent screen
    asks for access to all files; `status` shows
@@ -575,8 +608,8 @@ installation.
    the remote size equals the descriptor's.
 2. **Silent restart:** close the terminal or reboot, then run
    `sync onedrive status` and `sync --onedrive`. Expected: no prompt.
-3. **Two installations:** on machine B, log in with the same client ID,
-   account and mode, then run `sync --onedrive`. Expected: B imports A's
+3. **Two installations:** on machine B, log in (`sync onedrive login`, same
+   official application) with the same account and mode, then run `sync --onedrive`. Expected: B imports A's
    crafts.
 4. **Concurrent creation:** run `sync --onedrive` concurrently on two fresh
    installations against an empty app folder. Expected: one marker survives,
@@ -602,8 +635,8 @@ installation.
    application at <https://account.live.com/consent/Manage>, sign in again
    and confirm that consent is requested anew.
 
-**Result: not yet performed.** The implementing agent had neither an
-authorized account nor a registration.
+**Result: not yet performed.** The official registration exists, but the
+implementing agent has no authorized account; the owner performs these checks.
 
 ## Remaining work
 
@@ -615,6 +648,5 @@ authorized account nor a registration.
   - Coordinate exclusive DuckDB access with `serve`.
 - **C11 and C12:** status and sign-in UI.
 - Run [live acceptance](#live-acceptance) and decide, from Stage A's result,
-  whether AppFolder mode works for new registrations.
-- Publish an official Artisan Logbook client ID and make it the default for
-  `--client-id`.
+  whether AppFolder mode works for new consents with the official
+  registration.

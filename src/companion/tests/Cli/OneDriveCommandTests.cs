@@ -195,11 +195,13 @@ public sealed class OneDriveCommandTests
         Assert.That((await Run(a, "sync", "onedrive", "status")).Output,
             Does.Contain("Authorization mode: FullDrive (Files.ReadWrite)."));
 
-        string confined = $"v1.0/drives/{_graph.DriveId}/items/{_graph.AppRootId}";
+        string appFolder = $"v1.0/drives/{_graph.DriveId}/items/{_graph.AppRootId}";
+        string collection = $"v1.0/drives/{_graph.DriveId}/items/{_graph.IdOf("sync")}";
         Assert.That(_graph.Requests.Where(request => request.Uri.Host == FakeGraph.GraphHost)
                 .Select(request => request.Uri.AbsolutePath.TrimStart('/'))
                 .Where(path => path != "v1.0/me/drive/special/approot"),
-            Has.All.StartsWith(confined), "The broader token is still only used inside the verified app folder.");
+            Has.All.StartsWith(appFolder).Or.StartsWith(collection),
+            "The broader token is still only used inside the verified app folder and its pinned collection.");
     }
 
     [Test]
@@ -275,6 +277,39 @@ public sealed class OneDriveCommandTests
     }
 
     [Test]
+    public async Task TheOfficialApplicationIsTheDefaultAndConnectionsKeepTheirOwn()
+    {
+        // A connection made through a custom registration keeps using it when --client-id is omitted later.
+        ApplicationPaths custom = Installation("custom");
+        Seed(custom, Craft("c-1"));
+        Assert.That((await Run(custom, "sync", "onedrive", "login", "--client-id", ClientId)).Exit, Is.EqualTo(ExitCodes.Success));
+        (int exit, string output) = await Run(custom, "sync", "onedrive", "login");
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+        Assert.That(LoadConnection(custom).ClientId, Is.EqualTo(ClientId), "The existing application was reused, not replaced.");
+        Assert.That((await Run(custom, "sync", "--onedrive")).Exit, Is.EqualTo(ExitCodes.Success));
+
+        // A new connection without --client-id uses the official Artisan Logbook registration.
+        _identity.ClientId = OneDriveConnection.DefaultClientId;
+        ApplicationPaths official = Installation("official");
+        Seed(official, Craft("o-1"));
+        (exit, output) = await Run(official, "sync", "onedrive", "login");
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+        Assert.That(output, Does.Contain("Requesting delegated permission: Files.ReadWrite.AppFolder"), "AppFolder stays the default.");
+        Assert.That(LoadConnection(official).ClientId, Is.EqualTo(OneDriveConnection.DefaultClientId));
+        Assert.That(LoadConnection(official).AccessMode, Is.EqualTo(OneDriveAccessMode.AppFolder));
+        (exit, output) = await Run(official, "sync", "--onedrive");
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+
+        // The custom connection is never switched to the official application implicitly.
+        (exit, output) = await Run(custom, "sync", "onedrive", "login", "--client-id", OneDriveConnection.DefaultClientId);
+        Assert.That(exit, Is.EqualTo(ExitCodes.Rejected), output);
+        Assert.That(output, Does.Contain("different application"));
+    }
+
+    private OneDriveConnection LoadConnection(ApplicationPaths paths) =>
+        new OneDriveConnectionStore(paths.OneDriveDirectory).Load() ?? throw new AssertionException("Not connected.");
+
+    [Test]
     public async Task InvalidInvocationsAreUsageErrors()
     {
         ApplicationPaths a = Installation("a");
@@ -282,8 +317,8 @@ public sealed class OneDriveCommandTests
         [
             ["sync", "--onedrive", "--directory", _directory],
             ["sync", "--onedrive", "--directory"],
-            ["sync", "onedrive", "login"],
             ["sync", "onedrive", "login", "--client-id", "not-a-guid"],
+            ["sync", "onedrive", "login", "--client-id", "00000000-0000-0000-0000-000000000000"],
             ["sync", "onedrive", "status", "--directory", _directory],
             ["sync", "onedrive", "logout", "--onedrive"],
             ["sync", "status", "--onedrive"]

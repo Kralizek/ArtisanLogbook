@@ -47,7 +47,8 @@ public class OneDriveBranchSettings : SyncBranchSettings
 public sealed class OneDriveLoginSettings : OneDriveBranchSettings
 {
     [CommandOption("--client-id <ID>")]
-    [Description("Application (client) ID of your Microsoft Entra app registration (a GUID; public, not a secret).")]
+    [Description("Override the application (client) ID with your own Microsoft Entra app registration (a GUID; public, " +
+        "not a secret). Defaults to the connected application, or the official Artisan Logbook registration.")]
     public string? ClientId { get; init; }
 
     [CommandOption("--browser")]
@@ -63,8 +64,8 @@ public sealed class OneDriveLoginSettings : OneDriveBranchSettings
 
     public override ValidationResult Validate()
     {
-        if (!OneDriveConnection.IsValidClientId(ClientId))
-            return ValidationResult.Error("Specify the application (client) ID GUID with --client-id <ID>.");
+        if (ClientId is not null && !OneDriveConnection.IsValidClientId(ClientId))
+            return ValidationResult.Error("--client-id must be an application (client) ID GUID.");
         return base.Validate();
     }
 }
@@ -74,9 +75,10 @@ public sealed class OneDriveLoginCommand(ApplicationPaths paths, IAnsiConsole co
 {
     public override async Task<int> ExecuteAsync(CommandContext context, OneDriveLoginSettings settings)
     {
-        string clientId = Guid.Parse(settings.ClientId!).ToString("D");
         OneDriveConnectionStore store = environment.Connections(paths);
         OneDriveConnection? existing = store.Load();
+        // An existing connection keeps its application unless another is named explicitly; it never switches silently.
+        string clientId = Guid.Parse(settings.ClientId ?? existing?.ClientId ?? OneDriveConnection.DefaultClientId).ToString("D");
         if (existing is not null && !string.Equals(existing.ClientId, clientId, StringComparison.OrdinalIgnoreCase))
         {
             console.WriteLine($"This installation is connected through application {existing.ClientId}. " +
@@ -179,7 +181,7 @@ public sealed class OneDriveStatusCommand(ApplicationPaths paths, IAnsiConsole c
         OneDriveConnection? connection = environment.Connections(paths).Load();
         if (connection is null)
         {
-            console.WriteLine("This installation is not connected to OneDrive. Run 'sync onedrive login --client-id <ID>'.");
+            console.WriteLine("This installation is not connected to OneDrive. Run 'sync onedrive login'.");
             return ExitCodes.Success;
         }
         console.WriteLine($"Application: {connection.ClientId}.");

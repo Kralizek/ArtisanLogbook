@@ -525,14 +525,18 @@ published.
 ### OneDrive
 
 `--onedrive` synchronizes through Microsoft Graph with the account connected by
-`sync onedrive login`; the OneDrive desktop client is not needed. Set up the
-application registration first, as described in
-[OneDrive synchronization](onedrive.md).
+`sync onedrive login`; the OneDrive desktop client is not needed. `login` uses
+the official Artisan Logbook application registration, so no registration of
+your own is needed; `--client-id <APPLICATION-ID>` optionally uses a custom
+one instead (see [OneDrive synchronization](onedrive.md)). Without
+`--client-id`, an existing connection keeps the application it was created
+with.
 
 ```sh
+artisanlogbook sync onedrive login
+artisanlogbook sync onedrive login --browser
+artisanlogbook sync onedrive login --full-drive
 artisanlogbook sync onedrive login --client-id <APPLICATION-ID>
-artisanlogbook sync onedrive login --client-id <APPLICATION-ID> --browser
-artisanlogbook sync onedrive login --client-id <APPLICATION-ID> --full-drive
 artisanlogbook sync onedrive status
 artisanlogbook sync --onedrive
 artisanlogbook sync onedrive logout

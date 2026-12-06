@@ -11,6 +11,12 @@ public sealed record OneDriveConnection
 {
     public const int CurrentVersion = 1;
 
+    /// <summary>
+    /// Public application (client) ID of the official Artisan Logbook Companion registration: personal Microsoft
+    /// accounts, public client, <c>http://localhost</c> redirect, both delegated file permissions. Not a secret.
+    /// </summary>
+    public const string DefaultClientId = "3747fa47-7ce5-44a3-9a7d-2f3bc9774b1a";
+
     /// <summary>Folder below the app folder that holds the synchronization layout.</summary>
     public const string DefaultCollection = "sync";
 

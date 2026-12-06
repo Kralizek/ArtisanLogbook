@@ -70,8 +70,9 @@ public static class CompanionCommandApp
                         "'sync --onedrive'.");
                     onedrive.AddCommand<OneDriveLoginCommand>("login")
                         .WithDescription("Sign in with a personal Microsoft account (device code, or --browser) and bind its app folder.")
-                        .WithExample(["sync", "onedrive", "login", "--client-id", "00000000-0000-0000-0000-000000000000"])
-                        .WithExample(["sync", "onedrive", "login", "--client-id", "00000000-0000-0000-0000-000000000000", "--browser"]);
+                        .WithExample(["sync", "onedrive", "login"])
+                        .WithExample(["sync", "onedrive", "login", "--browser"])
+                        .WithExample(["sync", "onedrive", "login", "--full-drive"]);
                     onedrive.AddCommand<OneDriveLogoutCommand>("logout")
                         .WithDescription("Remove cached credentials and the connection; remote history is kept.")
                         .WithExample(["sync", "onedrive", "logout"]);
