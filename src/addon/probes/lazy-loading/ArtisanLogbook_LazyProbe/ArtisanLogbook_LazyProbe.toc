@@ -1,0 +1,7 @@
+## Interface: 120105, 120107, 16001
+## Title: Artisan Logbook Lazy Loading Probe
+## Notes: Disposable lifecycle investigation; does not record production history.
+## Version: 0.1.0
+## SavedVariables: ArtisanLogbookLazyProbeDB
+
+Probe.lua
