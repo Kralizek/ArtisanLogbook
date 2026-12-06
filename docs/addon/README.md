@@ -15,5 +15,6 @@ The [Artisan Logbook addon](../../README.md) records crafting activity in World 
 - [Resourcefulness measurements](resourcefulness.md) — coverage, normalization and statistical integrity.
 - [Public Lua API](lua-api.md) — projections and callbacks.
 - [Diagnostics inspector](diagnostics.md) — `/al_debug` and troubleshooting.
+- [Lazy-loading feasibility](lazy-loading.md) — proposed lifecycle and disposable live probe, not released behavior.
 
 For build and test commands, see [CONTRIBUTING](../../CONTRIBUTING.md).
