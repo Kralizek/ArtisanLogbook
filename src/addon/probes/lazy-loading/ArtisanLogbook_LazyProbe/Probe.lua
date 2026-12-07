@@ -108,6 +108,9 @@ function probe.Snapshot(operation, ...)
       local selections = operation == "CraftRecipe" and args[3] or args[4]
       if selections ~= nil and type(selections) ~= "table" then
         result.quote = { unavailable = "Unreadable reagent selections; no native query attempted" }
+      elseif operation == "CraftRecipe" and selections == nil then
+        -- Mirrors the production adapter, which skips quotes without selections.
+        result.quote = { unavailable = "No reagent selections; no native query attempted" }
       elseif operation == "CraftRecipe" then
         result.quote = args[5] ~= nil and
           probe.Query("GetCraftingOperationInfoForOrder", tradeSkill.GetCraftingOperationInfoForOrder,

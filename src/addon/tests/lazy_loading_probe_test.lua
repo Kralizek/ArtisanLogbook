@@ -203,6 +203,8 @@ local queryCount = 0
 snapshots.env.C_TradeSkillUI.GetCraftingOperationInfo = function() queryCount = queryCount + 1 end
 local inaccessible = snapshots.env.ArtisanLogbookLazyProbe.Snapshot("CraftRecipe", 2331, 1, secret, nil, nil, false)
 assert(inaccessible.quote.unavailable and queryCount == 0, "do not turn secret selections into native query arguments")
+local omitted = snapshots.env.ArtisanLogbookLazyProbe.Snapshot("CraftRecipe", 2331, 1)
+assert(omitted.quote.unavailable and queryCount == 0, "omitted selections must not become a nil native argument")
 
 local bounded = fixture()
 for _ = 1, 4010 do bounded.env.ArtisanLogbookLazyProbe.Record("FILL") end

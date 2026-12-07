@@ -113,6 +113,34 @@ Additional public Blizzard UI mirror inspection, resolved on 2026-12-06:
    upgrade/dependency behavior, independent Tracer and representative-ledger
    performance before accepting #106.
 
-No live client is available in the development environment. All gates above
-remain open. Probe tests demonstrate instrumentation under deliberately adverse
+## Forever live results
+
+Probe 0.1.0 on Forever `1.60.1.71309` (project 18), 2026-12-06/07. Production
+Core/UI were disabled; Tracer was loaded only in A/B. Raw exports stay with the
+tester; sanitized reports are on issue #106. This is evidence for that build
+only and does not certify Retail.
+
+| Gate | Result |
+| --- | --- |
+| A. Enabled-never-loaded SavedVariables | **Pass.** Payload file byte-identical (hash, length, write time) across login, `/reload`, logout, character switch and full exit; also while the payload was disabled or missing. Next load read the sentinel. |
+| B. Late load and repetition | **Pass.** One initialization per loaded session; repeated calls were no-ops; identity available after login. |
+| C. Profession-show activation | **Pass for the Blizzard window.** Activation on `TRADE_SKILL_SHOW` completed (≈1–6 ms for the tiny payload) before the first `TRADE_SKILL_CRAFT_BEGIN`, submission and player cast, for action-bar and `/cast` opening, batch, interruption, reopen and recast. Afterwards early and late streams matched. The newly loaded addon did **not** receive the `TRADE_SKILL_SHOW` that activated it. |
+| D. Alternative paths and post-hook activation | TSM 4.15.12's crafting window also emits `TRADE_SKILL_SHOW`, so show activation preceded its first craft. Activating inside the `CraftRecipe` post-hook **lost** the first craft's begin and triggering submission for both Blizzard and TSM: `TRADE_SKILL_CRAFT_BEGIN` fires inside `CraftRecipe`, before post-hooks, and also for attempts whose cast then fails. A closed-window `CraftRecipe` produced no craft. |
+| E. Restrictions and failures | Loading succeeded in combat (`ADDON_RESTRICTION_STATE_CHANGED` 0→1, nothing blocked) and in flight. Disabled and missing payloads returned `DISABLED`/`MISSING` with the chat diagnostic. `CRAFT_SHOW/UPDATE/CLOSE` are unknown events on this client. Dead/ghost and instances were not tested. |
+
+Consequences for the production design:
+
+- Activate Core on `TRADE_SKILL_SHOW`. A submission post-hook may still
+  activate Core for later crafts, but it cannot recover the triggering craft and
+  must be reported as a degraded activation, never as full capture.
+- Core activation must perform the profession enrichment it would otherwise
+  have done on `TRADE_SKILL_SHOW`, since it cannot observe that event.
+- Retail remains unvalidated: crafting orders, recrafting, salvage, enchanting
+  and its alternative interfaces need the same A–E evidence before release.
+
+The probe originally passed a nil `craftingReagents` to
+`GetCraftingOperationInfo` for closed-window calls (D2 `QUERY_ERROR`); it now
+skips that quote as the production adapter does.
+
+Probe tests demonstrate instrumentation under deliberately adverse
 synthetic ordering; they do not validate Blizzard behavior or production capture.
