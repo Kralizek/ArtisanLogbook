@@ -260,6 +260,21 @@ function Wait-ForDispatchedRun {
     throw "Timed out waiting for the workflow_dispatch run for $Sha."
 }
 
+function Wait-ForRunAvailable {
+    param([Parameter(Mandatory)]$RunId)
+
+    # A just-dispatched run can briefly return HTTP 404 before the API exposes it.
+    $deadline = [DateTimeOffset]::UtcNow.AddMinutes(2)
+    while ($true) {
+        & gh run view $RunId --repo $Repository --json status --jq '.status' 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) { return }
+        if ([DateTimeOffset]::UtcNow -ge $deadline) {
+            throw "Workflow run $RunId did not become available. No addons were copied."
+        }
+        Start-Sleep -Seconds 2
+    }
+}
+
 function Get-WorkflowRunsForCommit {
     param([Parameter(Mandatory)][string]$Sha)
 
@@ -492,6 +507,7 @@ try {
                 $runId = Wait-ForDispatchedRun -Branch $targetBranch -Sha $sha -StartedAfter $dispatchTime
             }
             Write-Host "Waiting for workflow run $runId..."
+            Wait-ForRunAvailable -RunId $runId
             Invoke-Gh run watch $runId --repo $Repository --exit-status
             $runSha = Invoke-Gh run view $runId --repo $Repository --json headSha --jq '.headSha'
             if (($runSha -join "").Trim() -ne $sha) {

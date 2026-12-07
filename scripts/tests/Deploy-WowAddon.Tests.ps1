@@ -8,7 +8,7 @@ New-Item -ItemType Directory -Path $temp | Out-Null
 $ConfigDirectory = Join-Path $temp "config"
 $ConfigPath = Join-Path $ConfigDirectory "deploy.json"
 $script:passed = 0
-$state = @{ dispatches = 0; downloads = 0; copies = 0; sha = "abc123"; missing = $false; wrong = $false; ref = $null; gitCalls = 0; crossRepo = $false; flavors = $null }
+$state = @{ dispatches = 0; downloads = 0; copies = 0; sha = "abc123"; missing = $false; wrong = $false; ref = $null; gitCalls = 0; crossRepo = $false; flavors = $null; unavailable = 0; watches = 0; existingRun = $false }
 function Assert($Condition, $Message) { if (-not $Condition) { throw $Message } }
 function Test($Name, [scriptblock]$Body) {
     & $Body
@@ -127,13 +127,20 @@ try {
             if ($args[2] -ne "42") { $global:LASTEXITCODE = 1; return }
             return (@{ headRefName = "feature/pr"; headRefOid = $state.sha; isCrossRepository = $state.crossRepo; state = "OPEN" } | ConvertTo-Json)
         }
-        if ($args[0] -eq "run" -and $args[1] -eq "list") { return "[]" }
+        if ($args[0] -eq "run" -and $args[1] -eq "list") {
+            if (-not $state.existingRun) { return "[]" }
+            return "[{`"databaseId`":98,`"headSha`":`"$($state.sha)`",`"createdAt`":`"2026-01-01T00:00:00Z`",`"status`":`"completed`",`"conclusion`":`"success`"}]"
+        }
         if ($args[0] -eq "workflow" -and $args[1] -eq "run") {
             $state.dispatches++
             $state.ref = $args[[array]::IndexOf($args, "--ref") + 1]
             return "https://github.com/Kralizek/ArtisanLogbook/actions/runs/99"
         }
-        if ($args[0] -eq "run" -and $args[1] -eq "watch") { return }
+        if ($args[0] -eq "run" -and $args[1] -eq "watch") { $state.watches++; return }
+        if ($args[0] -eq "run" -and $args[1] -eq "view" -and $args -contains "status") {
+            if ($state.unavailable -gt 0) { $state.unavailable--; $global:LASTEXITCODE = 1 }
+            return
+        }
         if ($args[0] -eq "run" -and $args[1] -eq "view") { return $state.sha }
         if ($args[0] -eq "run" -and $args[1] -eq "download") {
             $state.downloads++
@@ -209,6 +216,17 @@ try {
         & "$PSScriptRoot/../Deploy-WowAddon.ps1" -Branch feature/remote -WowPath $sharedRoot
         Assert ($state.copies -eq 4) "Local flavor definitions were used for a remote commit"
         $state.flavors = $null
+    }
+    Test "a dispatched run that is briefly unavailable is awaited before watching" {
+        $state.dispatches = 0; $state.copies = 0; $state.watches = 0; $state.unavailable = 1
+        & "$PSScriptRoot/../Deploy-WowAddon.ps1" -PullRequest 42 -Addon Core -WowPath $sharedRoot
+        Assert ($state.unavailable -eq 0 -and $state.watches -eq 1 -and $state.copies -eq 4) "Unavailable run was not awaited"
+    }
+    Test "an existing successful run for the commit is reused without dispatch" {
+        $state.dispatches = 0; $state.copies = 0; $state.watches = 0; $state.existingRun = $true
+        & "$PSScriptRoot/../Deploy-WowAddon.ps1" -PullRequest 42 -WowPath $sharedRoot
+        Assert ($state.dispatches -eq 0 -and $state.watches -eq 0 -and $state.copies -eq 8) "Successful run was not reused"
+        $state.existingRun = $false
     }
     Test "invalid configuration is never overwritten" {
         Set-Content $ConfigPath "{broken"
