@@ -154,9 +154,10 @@ requesting UI. The crafting-order window emits about 40
 
 - On both clients, activate Core on `TRADE_SKILL_SHOW`. On Retail this also
   covers crafting orders and TSM in the observed runs. A submission post-hook
-  may still activate Core for later crafts, but it cannot recover the
-  triggering craft. It must be reported as a degraded activation, never as
-  full capture.
+  may still activate Core, but only with degraded, partial capture of the
+  triggering craft: its begin, submission and snapshot are lost, while its
+  cast and result still arrive. It must be reported as a degraded activation,
+  never as full capture.
 - Core activation must perform the profession enrichment it would otherwise
   have done on `TRADE_SKILL_SHOW`, since it cannot observe that event.
 - Enchant and recraft submissions are expected to be preceded by the same
