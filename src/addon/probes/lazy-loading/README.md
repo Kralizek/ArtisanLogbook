@@ -155,6 +155,9 @@ Compare:
 2. Whether LATE_SUBMISSION sees the **triggering** invocation, rather than
    only the second craft.
 3. EARLY_SNAPSHOT versus LATE_SNAPSHOT metadata/requirements/quote availability.
+   Salvage quotes require readable selections, a target GUID and a concentration
+   flag. Unreadable or oversized query inputs are reported as unavailable, not
+   passed to the native getter as sanitized log values.
 4. Events received before PAYLOAD_READY versus the late listener stream.
 
 If required events precede activation, or getters have changed/disappeared,

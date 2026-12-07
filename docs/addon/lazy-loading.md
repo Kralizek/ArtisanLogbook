@@ -74,8 +74,9 @@ configuration and quote are unavailable and are not reconstructed:
   result has no matching submitted request.
 - Salvage, enchant and recraft triggers invalidate correlation under the
   existing non-personal policies.
-- A client that delivers the triggering call to the newly installed Core hook
-  is ignored once (`degradedSubmissionIgnored`), preventing a duplicate.
+- Core attaches to the Loader's existing submission hooks. The activating
+  invocation does not dispatch to the new handler; the next call does, even
+  with identical arguments.
 - Later crafts are captured normally.
 
 If a supported workflow is found that crafts without `TRADE_SKILL_SHOW`, report
@@ -111,7 +112,7 @@ loading on equivalent synthetic crafting observations:
 | Degraded Retail `CraftRecipe` | No fabricated request or inputs; later crafts equal eager loading |
 | Degraded Forever `CraftRecipe` | Exactly the triggering craft is absent; later crafts equal eager loading |
 | Degraded salvage, enchant, recraft | Later crafts equal eager loading |
-| Live hook delivery to the new Core hook | Triggering call ignored once; no duplicate |
+| Same-invocation hook delivery and identical subsequent submissions | No duplicate or lost subsequent request |
 | Logbook, inspector, failures, Tracer, identity retry, upgrade | Load order, single registrations, diagnostics, one Tracer attachment, angle migration and unchanged ledger |
 
 An outstanding non-personal operation (salvage, enchant, recraft) followed by a

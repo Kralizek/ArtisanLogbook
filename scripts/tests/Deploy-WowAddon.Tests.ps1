@@ -24,7 +24,7 @@ function Throws([scriptblock]$Body, [string]$Pattern) {
 }
 function Read-Host { throw "Unexpected installation path prompt" }
 function robocopy { $state.copies++; $global:LASTEXITCODE = 0 }
-function New-TestArchive($Name, $Interface, $Directories, $Target) {
+function New-TestArchive($Name, $Interface, $Directories, $Target, $LazyCore = $true) {
     $path = Join-Path $temp $Name
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [IO.Compression.ZipFile]::Open($path, [IO.Compression.ZipArchiveMode]::Create)
@@ -35,6 +35,7 @@ function New-TestArchive($Name, $Interface, $Directories, $Target) {
             try {
                 $writer.WriteLine("## Interface: $Interface")
                 $writer.WriteLine("## X-ArtisanLogbook-Flavor: $Target")
+                if ($LazyCore -and $directory -eq "ArtisanLogbook_Core") { $writer.WriteLine("## LoadOnDemand: 1") }
             } finally { $writer.Dispose() }
         }
     } finally { $zip.Dispose() }
@@ -83,14 +84,15 @@ try {
     $foreverBundle = New-TestArchive "ArtisanLogbook-Bundle-forever.zip" 16001 $dirs "forever"
     $retailCore = New-TestArchive "ArtisanLogbook_Core.zip" 120105 @("ArtisanLogbook_Core", "ArtisanLogbook_Loader") "retail"
     $foreverCore = New-TestArchive "ArtisanLogbook_Core-forever.zip" 16001 @("ArtisanLogbook_Core", "ArtisanLogbook_Loader") "forever"
-    $loaderless = New-TestArchive "ArtisanLogbook_Core-loaderless.zip" 120105 @("ArtisanLogbook_Core") "retail"
+    $loaderless = New-TestArchive "ArtisanLogbook_Core-loaderless.zip" 120105 @("ArtisanLogbook_Core", "ArtisanLogbook") "retail"
+    $eagerBundle = New-TestArchive "ArtisanLogbook-Bundle-eager.zip" 120105 @("ArtisanLogbook_Core", "ArtisanLogbook", "ArtisanLogbook_Tracer") "retail" $false
     Test "bundle validates TOCs for every selected addon" {
         $script:Addon = @("Core", "UI")
         $script:selectedAddons = @("Core", "UI")
         $script:flavorConfig = [pscustomobject]@{ Id = "retail"; Interface = 120105 }
-        Test-AddonArchive $retailBundle
+        Assert (((Test-AddonArchive $retailBundle) -join ",") -eq "ArtisanLogbook_Core,ArtisanLogbook,ArtisanLogbook_Loader") "Wrong lazy directories"
+        Assert (((Test-AddonArchive $eagerBundle) -join ",") -eq "ArtisanLogbook_Core,ArtisanLogbook") "Wrong eager directories"
         Throws { Test-AddonArchive $foreverBundle } "interface"
-        Assert ((@(Get-AddonDirectories) -join ",") -eq "ArtisanLogbook_Core,ArtisanLogbook_Loader,ArtisanLogbook") "Wrong selected directories"
         Throws { Test-AddonArchive $loaderless } "ArtisanLogbook_Loader.toc"
         $script:flavorConfig = [pscustomobject]@{ Id = "forever"; Interface = 16001 }
         Test-AddonArchive $foreverBundle
@@ -146,7 +148,7 @@ try {
             $state.downloads++
             $destination = $args[[array]::IndexOf($args, "--dir") + 1]
             $bundle = $script:archivePrefix -eq "ArtisanLogbook-Bundle"
-            Copy-Item $(if ($bundle) { $retailBundle } else { $retailCore }) (Join-Path $destination $(if ($bundle) { "ArtisanLogbook-Bundle.zip" } else { "ArtisanLogbook_Core.zip" }))
+            Copy-Item $(if ($bundle -and $state.eager) { $eagerBundle } elseif ($bundle) { $retailBundle } else { $retailCore }) (Join-Path $destination $(if ($bundle) { "ArtisanLogbook-Bundle.zip" } else { "ArtisanLogbook_Core.zip" }))
             if (-not $state.missing) {
                 Copy-Item $(if ($bundle) { $foreverBundle } else { $foreverCore }) (Join-Path $destination $(if ($bundle) { "ArtisanLogbook-Bundle-forever.zip" } else { "ArtisanLogbook_Core-forever.zip" }))
             }
@@ -227,6 +229,12 @@ try {
         & "$PSScriptRoot/../Deploy-WowAddon.ps1" -PullRequest 42 -WowPath $sharedRoot
         Assert ($state.dispatches -eq 0 -and $state.watches -eq 0 -and $state.copies -eq 8) "Successful run was not reused"
         $state.existingRun = $false
+    }
+    Test "an eager target installs only its three addon directories" {
+        $state.eager = $true; $state.copies = 0
+        & "$PSScriptRoot/../Deploy-WowAddon.ps1" -Branch feature/remote -Flavor Retail -WowPath $sharedRoot
+        Assert ($state.copies -eq 3) "Eager bundle did not deploy exactly three addons"
+        $state.eager = $false
     }
     Test "invalid configuration is never overwritten" {
         Set-Content $ConfigPath "{broken"

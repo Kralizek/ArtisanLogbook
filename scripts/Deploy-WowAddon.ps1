@@ -306,7 +306,7 @@ function Test-RunArtifact {
             $script:flavorConfig = $target.Flavor
             $archive = Join-Path $download "$archivePrefix$($flavorConfig.Suffix).zip"
             if (-not (Test-Path $archive -PathType Leaf)) { return $false }
-            try { Test-AddonArchive -Path $archive }
+            try { Test-AddonArchive -Path $archive | Out-Null }
             catch {
                 Write-Verbose "Run $RunId archive failed validation for $($flavorConfig.Id): $_"
                 return $false
@@ -377,20 +377,15 @@ function Copy-Addon {
     }
 }
 
-function Get-AddonDirectories {
-    # Core is LoadOnDemand and only starts through the always-loaded loader shipped with it.
-    $names = @{ UI = @("ArtisanLogbook"); Core = @("ArtisanLogbook_Core", "ArtisanLogbook_Loader"); Tracer = @("ArtisanLogbook_Tracer") }
-    $selected = if ($script:selectedAddons) { $script:selectedAddons } else { @(Get-SelectedAddons) }
-    foreach ($name in $selected) { foreach ($directory in $names[$name]) { $directory } }
-}
-
 function Test-AddonArchive {
     param([Parameter(Mandatory)][string]$Path)
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [IO.Compression.ZipFile]::OpenRead($Path)
     try {
-        $directories = @(Get-AddonDirectories)
+        $addons = @{ UI = "ArtisanLogbook"; Core = "ArtisanLogbook_Core"; Tracer = "ArtisanLogbook_Tracer" }
+        $selected = if ($script:selectedAddons) { $script:selectedAddons } else { @(Get-SelectedAddons) }
+        $directories = @($selected | ForEach-Object { $addons[$_] })
         $names = @{}
         foreach ($entry in $zip.Entries) {
             $name = $entry.FullName
@@ -403,7 +398,8 @@ function Test-AddonArchive {
             }
             $names[$name] = $true
         }
-        foreach ($directory in $directories) {
+        for ($index = 0; $index -lt $directories.Count; $index++) {
+            $directory = $directories[$index]
             $toc = $zip.GetEntry("$directory/$directory.toc")
             if (-not $toc) { throw "Package does not contain expected TOC '$directory.toc'." }
             $reader = [IO.StreamReader]::new($toc.Open())
@@ -418,22 +414,13 @@ function Test-AddonArchive {
             if ($target.Count -gt 1 -or ($target.Count -eq 1 -and $target[0].Groups[1].Value -ne $flavorConfig.Id)) {
                 throw "TOC '$directory.toc' targets the wrong flavor. No addons were copied."
             }
+            if ($directory -eq "ArtisanLogbook_Core" -and $text -match '(?m)^## LoadOnDemand:[ \t]*1[ \t]*\r?$') {
+                $directories += "ArtisanLogbook_Loader"
+            }
         }
+        return $directories
     }
     finally { $zip.Dispose() }
-}
-
-function Install-AddonArchive {
-    param([string]$Path, [string]$Expanded, [string]$Destination)
-
-    Test-AddonArchive -Path $Path
-    Expand-Archive -Path $Path -DestinationPath $Expanded -Force
-    foreach ($directory in @(Get-AddonDirectories)) {
-        $source = Join-Path $Expanded $directory
-        $target = Join-Path $Destination $directory
-        Write-Host "Deploying $directory -> $target"
-        Copy-Addon -Source $source -Destination $target
-    }
 }
 
 if ($MyInvocation.InvocationName -eq ".") { return }
@@ -528,18 +515,18 @@ try {
             Join-Path $temp "$archivePrefix$($flavorConfig.Suffix).zip"
         }
         if (-not (Test-Path $archive -PathType Leaf)) { throw "Missing archive '$archive'. No addons were copied." }
-        Test-AddonArchive -Path $archive
+        $directories = @(Test-AddonArchive -Path $archive)
         $expanded = Join-Path $temp ("expanded-" + $flavorConfig.Id)
         Expand-Archive -Path $archive -DestinationPath $expanded -Force
-        foreach ($directory in @(Get-AddonDirectories)) {
+        foreach ($directory in $directories) {
             if (-not (Test-Path (Join-Path $expanded $directory) -PathType Container)) {
                 throw "Archive missing directory '$directory'. No addons were copied."
             }
         }
-        $staged += [pscustomobject]@{ Flavor = $flavorConfig.Id; Expanded = $expanded; Destination = $target.Destination }
+        $staged += [pscustomobject]@{ Flavor = $flavorConfig.Id; Expanded = $expanded; Destination = $target.Destination; Directories = $directories }
     }
     foreach ($target in $staged) {
-        foreach ($directory in @(Get-AddonDirectories)) {
+        foreach ($directory in $target.Directories) {
             $source = Join-Path $target.Expanded $directory
             $destination = Join-Path $target.Destination $directory
             Write-Host "Deploying $directory ($($target.Flavor)) -> $destination"

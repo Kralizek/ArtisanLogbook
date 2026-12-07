@@ -605,8 +605,7 @@ function addon.Activate(trigger)
   end
   addon.activation = activation
   if activation.degraded and addon.adapter and type(addon.adapter.ObserveDegradedSubmission) == "function" then
-    pcall(addon.adapter.ObserveDegradedSubmission, activation.operation, activation.recipeId, activation.count,
-      trigger.submissionArguments)
+    pcall(addon.adapter.ObserveDegradedSubmission, activation.operation, activation.recipeId, activation.count)
   end
   if source == "profession-window" or source == "submission" then
     tryEnrich(enrichProfession, "TRADE_SKILL_SHOW")

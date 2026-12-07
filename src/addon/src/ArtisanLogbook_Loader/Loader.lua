@@ -197,6 +197,13 @@ function public.Status()
 end
 
 local submissions = { "CraftRecipe", "CraftEnchant", "CraftSalvage", "RecraftRecipe", "RecraftRecipeForOrder" }
+local submissionHooks, submissionHandlers = {}, {}
+
+function public.RegisterSubmissionHandler(operation, handler)
+  if not submissionHooks[operation] then return false end
+  submissionHandlers[operation] = handler
+  return true
+end
 
 -- Defensive only: the triggering craft cannot be captured fully once Core loads inside its post-hook.
 local function hookSubmissions()
@@ -205,16 +212,17 @@ local function hookSubmissions()
   for _, name in ipairs(submissions) do
     local operation = name
     if type(tradeSkill[operation]) == "function" then
-      pcall(hooksecurefunc, tradeSkill, operation, function(...)
+      submissionHooks[operation] = pcall(hooksecurefunc, tradeSkill, operation, function(...)
+        -- A handler installed during activation starts with the next invocation, not this one.
+        local handler = submissionHandlers[operation]
+        if handler then handler(...); return end
         -- A Core loaded by any other path already observes submissions through its own hooks.
         if state.activated or state.activating or state.core ~= "not-loaded" then return end
         local recipeId, count
         if operation == "CraftRecipe" or operation == "CraftSalvage" then
           recipeId, count = plainNumber((select(1, ...))), plainNumber((select(2, ...)))
         end
-        local arguments = { n = select("#", ...), ... }
-        public.ActivateCore({ source = "submission", operation = operation, recipeId = recipeId, count = count,
-          submissionArguments = arguments })
+        public.ActivateCore({ source = "submission", operation = operation, recipeId = recipeId, count = count })
       end)
     end
   end

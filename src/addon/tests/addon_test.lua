@@ -589,6 +589,7 @@ function environment.LoadTestLoader(settings)
   local frame = frames[frameStart + 1]
   frame.scripts.OnEvent(frame, "ADDON_LOADED", "ArtisanLogbook_Loader")
   environment.hooksecurefunc = savedHooks
+  namespace.public.RegisterSubmissionHandler = nil
   namespace.frame, namespace.hooks = frame, loaderHooks
   return namespace
 end

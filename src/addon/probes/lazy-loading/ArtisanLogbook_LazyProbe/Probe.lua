@@ -117,45 +117,93 @@ function probe.Record(event, ...)
   append(event, ...)
 end
 
-function probe.Query(label, method, ...)
+local function query(label, method, ...)
   if type(method) ~= "function" then return { unavailable = label } end
-  local results = probe.Pack(pcall(method, ...))
+  local function capture(ok, ...)
+    if ok then return probe.Pack(ok, ...), (...) end
+    return probe.Pack(ok, ...)
+  end
+  local results, first = capture(pcall(method, ...))
   if results[1] ~= true then
     probe.Record("QUERY_ERROR", label, results)
     probe.Notify("Query failed: " .. label .. "; inspect QUERY_ERROR.")
   end
-  return results
+  return results, first
+end
+
+function probe.Query(...)
+  return (query(...))
+end
+
+local function readable(value)
+  return type(issecretvalue) ~= "function" or not issecretvalue(value)
+end
+
+local function readableSelections(value, depth)
+  if not readable(value) then return false end
+  local kind = type(value)
+  if kind == "string" then return #value <= 512 end
+  if kind ~= "table" then return kind == "number" or kind == "boolean" end
+  if depth == 0 or type(canaccesstable) == "function" and not canaccesstable(value) then return false end
+  local count = 0
+  for key, item in next, value do
+    count = count + 1
+    if count > 128 or not readable(key) or (type(key) ~= "string" and type(key) ~= "number") or
+        not readableSelections(key, 0) or not readableSelections(item, depth - 1) then return false end
+  end
+  return true
+end
+
+local function positiveId(value)
+  return readable(value) and type(value) == "number" and value > 0 and value < math.huge and value % 1 == 0
 end
 
 function probe.Snapshot(operation, ...)
-  local args = probe.Pack(...)
+  local args = { ... }
   local tradeSkill = C_TradeSkillUI or {}
-  local result = { operation = operation, arguments = args }
+  local result = { operation = operation, arguments = probe.Pack(...) }
   if operation == "CraftRecipe" or operation == "CraftSalvage" then
     local recipeId = args[1]
-    if type(recipeId) == "number" and recipeId > 0 then
+    if positiveId(recipeId) then
       result.recipe = probe.Query("GetRecipeInfo", tradeSkill.GetRecipeInfo, recipeId)
-      result.schematic = probe.Query("GetRecipeSchematic", tradeSkill.GetRecipeSchematic,
-        recipeId, false, operation == "CraftRecipe" and args[4] or nil)
+      local level
+      if operation == "CraftRecipe" then level = args[4] end
+      if readable(level) and (level == nil or positiveId(level)) then
+        result.schematic = probe.Query("GetRecipeSchematic", tradeSkill.GetRecipeSchematic, recipeId, false, level)
+      else
+        result.schematic = { unavailable = "Unreadable or invalid recipe level" }
+      end
       result.profession = probe.Query("GetProfessionInfoByRecipeID",
         tradeSkill.GetProfessionInfoByRecipeID, recipeId)
-      local selections = operation == "CraftRecipe" and args[3] or args[4]
-      if selections ~= nil and type(selections) ~= "table" then
-        result.quote = { unavailable = "Unreadable reagent selections; no native query attempted" }
-      elseif operation == "CraftRecipe" and selections == nil then
-        -- Mirrors the production adapter, which skips quotes without selections.
-        result.quote = { unavailable = "No reagent selections; no native query attempted" }
-      elseif operation == "CraftRecipe" then
-        result.quote = args[5] ~= nil and
-          probe.Query("GetCraftingOperationInfoForOrder", tradeSkill.GetCraftingOperationInfoForOrder,
-            recipeId, args[3], args[5], args[6]) or
-          probe.Query("GetCraftingOperationInfo", tradeSkill.GetCraftingOperationInfo,
-            recipeId, args[3], nil, args[6])
+      local selections, orderId, concentration, guid
+      if operation == "CraftRecipe" then
+        selections, orderId, concentration = args[3], args[5], args[6]
+        if readable(concentration) and concentration == nil then concentration = false end
       else
-        local location = select(3, ...)
-        result.salvageItem = probe.Query("GetItemID", C_Item and C_Item.GetItemID, location)
-        result.salvageGUID = probe.Query("GetItemGUID", C_Item and C_Item.GetItemGUID, location)
+        local location = args[3]
+        selections, concentration = args[4], args[5]
+        if readable(location) and type(location) == "table" and
+            (type(canaccesstable) ~= "function" or canaccesstable(location)) then
+          result.salvageItem = probe.Query("GetItemID", C_Item and C_Item.GetItemID, location)
+          result.salvageGUID, guid = query("GetItemGUID", C_Item and C_Item.GetItemGUID, location)
+        end
       end
+      if type(selections) ~= "table" or not readableSelections(selections, 6) or
+          not readable(concentration) or type(concentration) ~= "boolean" or
+          not readable(orderId) or (orderId ~= nil and not positiveId(orderId)) then
+        result.quote = { unavailable = "Missing, unreadable or oversized operation arguments" }
+      elseif operation == "CraftSalvage" and
+          (not readable(guid) or type(guid) ~= "string" or guid == "" or #guid > 512) then
+        result.quote = { unavailable = "Readable salvage GUID required" }
+      elseif orderId ~= nil then
+        result.quote = probe.Query("GetCraftingOperationInfoForOrder", tradeSkill.GetCraftingOperationInfoForOrder,
+          recipeId, selections, orderId, concentration)
+      else
+        result.quote = probe.Query("GetCraftingOperationInfo", tradeSkill.GetCraftingOperationInfo,
+          recipeId, selections, guid, concentration)
+      end
+    else
+      result.quote = { unavailable = "Unreadable or invalid recipe ID" }
     end
   end
   return result

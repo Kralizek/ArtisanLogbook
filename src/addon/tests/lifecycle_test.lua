@@ -551,13 +551,25 @@ local function degradedRetail(hookDelivery)
 end
 
 test("degraded Retail submission activation records no fabricated request and recovers", function()
-  local core = degradedRetail()
-  assert(not core.adapter.capabilities.degradedSubmissionIgnored)
+  degradedRetail()
 end)
 
-test("a client delivering the triggering call to newly installed hooks cannot duplicate it", function()
-  local core = degradedRetail("live")
-  assert(core.adapter.capabilities.degradedSubmissionIgnored == true)
+test("a client dispatching newly registered hooks immediately cannot duplicate the triggering call", function()
+  degradedRetail("live")
+end)
+
+test("a later submission with identical arguments still supplies a request", function()
+  for _, delivery in ipairs({ "snapshot", "live" }) do
+    local world = World({ hookDelivery = delivery }).login()
+    local craft = world.env.C_TradeSkillUI.CraftRecipe
+    craft(1230868, 1)
+    local core = assert(world.core())
+    local db = core.ledger.database
+    assert(core.activation.degraded and #db.requests == 0)
+    world.openProfession({ 1230868 })
+    world.env.C_TradeSkillUI.CraftRecipe(1230868, 1)
+    assert(#db.requests == 1 and db.requests[1].recipeId == 1230868, delivery)
+  end
 end)
 
 test("degraded Forever activation drops the unobserved craft and captures the rest normally", function()

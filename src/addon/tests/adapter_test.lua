@@ -90,33 +90,6 @@ test("production hooks leave diagnostic call recording to Tracer", function()
   assert(adapter.capabilities.hooks.CraftSalvage == false)
 end)
 
-test("degraded submission suppression does not discard a distinct same-tick craft", function()
-  local api, _, hooks = environment()
-  api.GetTime = function() return 12 end
-  local submissions = {}
-  local adapter = addon.CreateFlavorAdapter(api, function() end,
-    function(recipeId, count) submissions[#submissions + 1] = { recipeId, count } end)
-
-  local activatingArguments = { n = 6, 456, 1, {}, nil, nil, false }
-  adapter.ObserveDegradedSubmission("CraftRecipe", 456, 1, activatingArguments)
-  -- Model a client that did not deliver the activating call to Core's new hook.
-  hooks.CraftRecipe(789, 1, {}, nil, nil, false)
-
-  assert(#submissions == 1 and submissions[1][1] == 789 and submissions[1][2] == 1)
-  assert(adapter.capabilities.degradedSubmissionIgnored ~= true)
-end)
-
-test("degraded submission suppression ignores only an identical activating invocation", function()
-  local api, _, hooks = environment()
-  local submissions = 0
-  local adapter = addon.CreateFlavorAdapter(api, function() end, function() submissions = submissions + 1 end)
-  local selections = {}
-  local activatingArguments = { n = 6, 456, 1, selections, nil, nil, false }
-  adapter.ObserveDegradedSubmission("CraftRecipe", 456, 1, activatingArguments)
-  hooks.CraftRecipe(456, 1, selections, nil, nil, false)
-  assert(submissions == 0 and adapter.capabilities.degradedSubmissionIgnored == true)
-end)
-
 test("Core adapter leaves diagnostic calls and quote probes to Tracer", function()
   local api, frame, hooks = environment()
   local received = {}

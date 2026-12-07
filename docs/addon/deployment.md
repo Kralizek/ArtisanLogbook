@@ -28,7 +28,10 @@ ADDON_FLAVOR=forever bash src/addon/scripts/package.sh
 
 The engineering deployment script `scripts/Deploy-WowAddon.ps1` deploys **all configured
 client flavors** and **all addons** when called without selectors. The `Core` selector installs
-both `ArtisanLogbook_Core` and `ArtisanLogbook_Loader`. Both
+`ArtisanLogbook_Core` and, for load-on-demand builds, `ArtisanLogbook_Loader`.
+When rolling back to a pre-Loader build, exit WoW and remove the leftover Loader
+folder from `Interface/AddOns` before relaunching; deployment only copies the selected
+addon folders. Both
 `-Flavor` and `-Addon` accept one or more comma-separated values:
 
 ```powershell

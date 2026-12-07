@@ -571,26 +571,11 @@ function addon.CreateModernCraftAdapter(api, handleEvent, submitCraft, invalidat
     end
   end)
 
-  local degradedSubmission
-  local function matchesSubmission(expected, ...)
-    if type(expected) ~= "table" or expected.n ~= select("#", ...) then return false end
-    for index = 1, expected.n do
-      local actual = select(index, ...)
-      local ok, matches = pcall(function() return expected[index] == actual end)
-      if not ok or not matches then return false end
-    end
-    return true
-  end
-
   -- Core was demand-loaded inside the post-hook of a submission it never observed. Its request,
   -- inputs, configuration and quote are unavailable, so none of them are reconstructed.
-  function adapter.ObserveDegradedSubmission(operation, recipeId, count, submissionArguments)
+  function adapter.ObserveDegradedSubmission(operation, recipeId, count)
     activeConfiguration = nil
     activeAttemptRecipeId = nil
-    degradedSubmission = {
-      operation = operation,
-      arguments = type(submissionArguments) == "table" and submissionArguments or nil,
-    }
     capabilities.degradedActivation = operation
     if type(invalidateCraft) ~= "function" or operation == "CraftRecipe" then return end
     if operation == "CraftSalvage" then
@@ -602,40 +587,38 @@ function addon.CreateModernCraftAdapter(api, handleEvent, submitCraft, invalidat
 
   for _, name in ipairs(craftFunctions) do
     local hookedName = name
-    if type(api.hooksecurefunc) == "function" and type(api.C_TradeSkillUI) == "table" and
+    local function onSubmission(...)
+      if hookedName == "CraftRecipe" then
+        local ok = pcall(submitPersonalCraft, select(1, ...), select(2, ...),
+          select(5, ...), select(6, ...), select(4, ...), select(3, ...))
+        if not ok then
+          capabilities.captureError = true
+          if type(invalidateCraft) == "function" then pcall(invalidateCraft) end
+        end
+      elseif type(invalidateCraft) == "function" then
+        activeConfiguration = nil
+        activeAttemptRecipeId = nil
+        local orderId = hookedName == "RecraftRecipeForOrder" and select(1, ...) or nil
+        local isRecraft = hookedName == "RecraftRecipe" or hookedName == "RecraftRecipeForOrder"
+        local observation = hookedName ~= "CraftSalvage" and { context = snapshotContext(orderId, isRecraft) } or nil
+        local recipeId = hookedName == "CraftSalvage" and select(1, ...) or nil
+        local count = hookedName == "CraftSalvage" and select(2, ...) or nil
+        local capture
+        if hookedName == "CraftSalvage" and not policy.fixedOnly then
+          local ok, snapshot = pcall(snapshotSalvage, recipeId, select(3, ...), select(4, ...), select(5, ...))
+          if ok then capture = snapshot else capabilities.captureError = true end
+        end
+        local ok = pcall(invalidateCraft, hookedName, observation, recipeId, count, capture)
+        if not ok then capabilities.captureError = true end
+      end
+    end
+    local loader = api.ArtisanLogbookLoader
+    if type(loader) == "table" and type(loader.RegisterSubmissionHandler) == "function" and
+        loader.RegisterSubmissionHandler(name, onSubmission) then
+      capabilities.hooks[name] = true
+    elseif type(api.hooksecurefunc) == "function" and type(api.C_TradeSkillUI) == "table" and
         type(api.C_TradeSkillUI[name]) == "function" then
-      capabilities.hooks[name] = pcall(api.hooksecurefunc, api.C_TradeSkillUI, name, function(...)
-        -- Clients that deliver the triggering call to a hook installed during it must not record it twice.
-        local degraded = degradedSubmission
-        degradedSubmission = nil
-        if degraded and degraded.operation == hookedName and matchesSubmission(degraded.arguments, ...) then
-          capabilities.degradedSubmissionIgnored = true
-          return
-        end
-        if hookedName == "CraftRecipe" then
-          local ok = pcall(submitPersonalCraft, select(1, ...), select(2, ...),
-            select(5, ...), select(6, ...), select(4, ...), select(3, ...))
-          if not ok then
-            capabilities.captureError = true
-            if type(invalidateCraft) == "function" then pcall(invalidateCraft) end
-          end
-        elseif type(invalidateCraft) == "function" then
-          activeConfiguration = nil
-          activeAttemptRecipeId = nil
-          local orderId = hookedName == "RecraftRecipeForOrder" and select(1, ...) or nil
-          local isRecraft = hookedName == "RecraftRecipe" or hookedName == "RecraftRecipeForOrder"
-          local observation = hookedName ~= "CraftSalvage" and { context = snapshotContext(orderId, isRecraft) } or nil
-          local recipeId = hookedName == "CraftSalvage" and select(1, ...) or nil
-          local count = hookedName == "CraftSalvage" and select(2, ...) or nil
-          local capture
-          if hookedName == "CraftSalvage" and not policy.fixedOnly then
-            local ok, snapshot = pcall(snapshotSalvage, recipeId, select(3, ...), select(4, ...), select(5, ...))
-            if ok then capture = snapshot else capabilities.captureError = true end
-          end
-          local ok = pcall(invalidateCraft, hookedName, observation, recipeId, count, capture)
-          if not ok then capabilities.captureError = true end
-        end
-      end)
+      capabilities.hooks[name] = pcall(api.hooksecurefunc, api.C_TradeSkillUI, name, onSubmission)
     else
       capabilities.hooks[name] = false
     end

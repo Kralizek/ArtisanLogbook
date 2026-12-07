@@ -220,6 +220,39 @@ assert(inaccessible.quote.unavailable and queryCount == 0, "do not turn secret s
 local omitted = snapshots.env.ArtisanLogbookLazyProbe.Snapshot("CraftRecipe", 2331, 1)
 assert(omitted.quote.unavailable and queryCount == 0, "omitted selections must not become a nil native argument")
 
+local probe = snapshots.env.ArtisanLogbookLazyProbe
+local trade = snapshots.env.C_TradeSkillUI
+local selections = { { reagent = { itemID = 9 }, quantity = 1 } }
+local schematicCalls = 0
+local queryErrors = #snapshots.rows("QUERY_ERROR")
+trade.GetRecipeSchematic = function() schematicCalls = schematicCalls + 1 end
+trade.GetCraftingOperationInfoForOrder = function(_, original, orderId)
+  assert(original == selections and orderId == 27)
+  queryCount = queryCount + 1
+end
+assert(probe.Snapshot("CraftRecipe", 2331, 1, selections, nil, 27, false).quote[1])
+assert(probe.Snapshot("CraftRecipe", 2331, 1, selections, secret, secret, false).schematic.unavailable)
+assert(schematicCalls == 1 and queryCount == 1)
+assert(probe.Snapshot("CraftRecipe", 2331, 1, { { reagent = { itemID = secret } } }).quote.unavailable)
+local oversized = {}
+for index = 1, 129 do oversized[index] = {} end
+assert(probe.Snapshot("CraftRecipe", 2331, 1, oversized).quote.unavailable)
+assert(queryCount == 1 and #snapshots.rows("QUERY_ERROR") == queryErrors)
+
+local location = {}
+local guid = "Item-123"
+snapshots.env.C_Item = { GetItemGUID = function(original) assert(original == location); return guid end }
+trade.GetCraftingOperationInfo = function(id, original, target, concentration)
+  assert(id == 2331 and original == selections and target == guid and concentration == true)
+  queryCount = queryCount + 1
+  return { baseSkill = 42 }
+end
+local salvage = probe.Snapshot("CraftSalvage", 2331, 1, location, selections, true)
+assert(salvage.quote[2].baseSkill == 42 and queryCount == 2)
+guid = secret
+assert(probe.Snapshot("CraftSalvage", 2331, 1, location, selections, true).quote.unavailable)
+assert(queryCount == 2)
+
 local noisy = fixture({ login = true })
 noisy.command("load")
 local baseline = #noisy.env.ArtisanLogbookLazyProbeDB.records
