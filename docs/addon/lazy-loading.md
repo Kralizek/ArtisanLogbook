@@ -128,15 +128,40 @@ only and does not certify Retail.
 | D. Alternative paths and post-hook activation | TSM 4.15.12's crafting window also emits `TRADE_SKILL_SHOW`, so show activation preceded its first craft. Activating inside the `CraftRecipe` post-hook **lost** the first craft's begin and triggering submission for both Blizzard and TSM: `TRADE_SKILL_CRAFT_BEGIN` fires inside `CraftRecipe`, before post-hooks, and also for attempts whose cast then fails. A closed-window `CraftRecipe` produced no craft. |
 | E. Restrictions and failures | Loading succeeded in combat (`ADDON_RESTRICTION_STATE_CHANGED` 0→1, nothing blocked) and in flight. Disabled and missing payloads returned `DISABLED`/`MISSING` with the chat diagnostic. `CRAFT_SHOW/UPDATE/CLOSE` are unknown events on this client. Dead/ghost and instances were not tested. |
 
-Consequences for the production design:
+## Retail live results
 
-- Activate Core on `TRADE_SKILL_SHOW`. A submission post-hook may still
-  activate Core for later crafts, but it cannot recover the triggering craft and
-  must be reported as a degraded activation, never as full capture.
+Probe 0.1.1 on Retail `12.1.7.71319` (interface 120107, project 1),
+2026-12-07, with TSM 4.15.12 enabled. Production Core, UI and Tracer were
+disabled. The test character had Alchemy and Herbalism.
+
+| Gate | Result |
+| --- | --- |
+| A. Enabled-never-loaded SavedVariables | **Pass.** The payload file stayed byte-identical (hash, length and write time; no `.bak` created) across `/reload`, logout, a second character and a full exit. The next load read the sentinel. |
+| B. Late load and repetition | **Pass.** One initialization per session, repeats were no-ops, and identity, including the realm, was available. A craft after manual activation was recorded identically early and late. |
+| C. Profession-show activation | **Pass.** `TRADE_SKILL_SHOW` activation (≈1–7 ms) completed before the first `TRADE_SKILL_CRAFT_BEGIN`, submission and cast for: an ordinary single craft, a batch, an interrupted batch, a reopen, a profession switch, an explicit quality-reagent choice, `CraftSalvage` and a fulfilled crafting order. The Crafting Orders NPC emitted `PLAYER_INTERACTION_MANAGER_FRAME_SHOW` `Gossip` (3), then `TRADE_SKILL_SHOW` (activation), then `Professions` (59). `ProfessionsCraftingOrder` (58) was not observed. The order submission carried its order and customer reagents, and `GetCraftingOperationInfoForOrder` answered after activation. `/cast` of the profession spell did not open the window. |
+| D. Alternative paths and post-hook activation | As on Forever, TSM's window emits `TRADE_SKILL_SHOW`, so show activation preceded TSM's first single and batch crafts. Post-hook activation lost the first craft's begin, submission and snapshot for both Blizzard and TSM; only its cast and result reached the late listener. A closed-window `CraftRecipe` produced no begin or cast, and no query error. |
+| E. Restrictions and failures | Not run on Retail. The Forever result covers combat, flight and disabled/missing payloads on that client only. |
+
+Not covered on Retail: enchanting onto vellum (`CraftEnchant`), recrafting
+(`RecraftRecipe`, `RecraftRecipeForOrder`), other crafting addons, restricted
+states, and memory. The source of the first `TRADE_SKILL_SHOW` in the TSM
+interface run is the tester's statement; the records don't identify the
+requesting UI. The crafting-order window emits about 40
+`CRAFTING_DETAILS_UPDATE` per second. That overflowed the probe's
+4,000-record log in one attempt, which was then repeated successfully.
+
+## Consequences for the production design
+
+- On both clients, activate Core on `TRADE_SKILL_SHOW`. On Retail this also
+  covers crafting orders and TSM in the observed runs. A submission post-hook
+  may still activate Core for later crafts, but it cannot recover the
+  triggering craft. It must be reported as a degraded activation, never as
+  full capture.
 - Core activation must perform the profession enrichment it would otherwise
   have done on `TRADE_SKILL_SHOW`, since it cannot observe that event.
-- Retail remains unvalidated: crafting orders, recrafting, salvage, enchanting
-  and its alternative interfaces need the same A–E evidence before release.
+- Enchant and recraft submissions are expected to be preceded by the same
+  window, but have no live evidence. Retail restricted-state activation is
+  also unverified. Both remain release acceptance checks with production Core.
 
 The probe originally passed a nil `craftingReagents` to
 `GetCraftingOperationInfo` for closed-window calls (D2 `QUERY_ERROR`); it now
