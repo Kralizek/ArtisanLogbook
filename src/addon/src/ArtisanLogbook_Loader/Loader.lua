@@ -66,7 +66,13 @@ local function load(name)
 end
 
 -- Core calls this from its own ADDON_LOADED handler, however it was loaded.
-function public.CoreLoaded()
+function public.CoreLoaded(initialized, reason)
+  if initialized ~= true then
+    state.core, state.failure = "failed", tostring(reason or "core-initialization-failed")
+    report("core:init:" .. state.failure, failureMessage("Artisan Logbook Core failed to initialize", reason) ..
+      " Crafts are not being recorded.")
+    return false, state.failure
+  end
   if state.core == "ready" then return end
   state.core = "ready"
   frame:UnregisterEvent("TRADE_SKILL_SHOW")
@@ -92,6 +98,7 @@ end
 function public.ActivateCore(trigger)
   if state.activated then return true end
   if state.activating then return false, "activation-in-progress" end
+  if state.core == "failed" then return false, state.failure end
   trigger = type(trigger) == "table" and trigger or { source = "api" }
   if not isLoaded(coreName) then
     local started = clock()
@@ -107,8 +114,7 @@ function public.ActivateCore(trigger)
     end
     trigger.loadMilliseconds = state.loadMilliseconds
   end
-  -- Older or damaged Core files may load without announcing readiness.
-  if state.core ~= "ready" then public.CoreLoaded() end
+  if state.core == "failed" then return false, state.failure end
   local management = ArtisanLogbookManagement
   if type(management) ~= "table" or type(management.Activate) ~= "function" then
     state.core, state.failure = "failed", "incompatible-core"
@@ -116,15 +122,25 @@ function public.ActivateCore(trigger)
       "Reinstall the complete Artisan Logbook package, then restart WoW.")
     return false, "incompatible-core"
   end
+  -- Older Core versions may not announce readiness. Accept only a successful status check.
+  if state.core ~= "ready" then
+    local statusOk, status, reason = false, nil, nil
+    if type(management.Status) == "function" then statusOk, status, reason = pcall(management.Status) end
+    public.CoreLoaded(statusOk and type(status) == "table",
+      statusOk and (reason or "ledger-not-ready") or "incompatible-core")
+    if state.core ~= "ready" then return false, state.failure end
+  end
+  local ok, accepted, reason = pcall(management.Activate, trigger)
+  if not ok or accepted ~= true then
+    state.failure = tostring(ok and (reason or "activation-rejected") or accepted)
+    report("core:activation:" .. state.failure,
+      "Artisan Logbook Core failed to activate: " .. state.failure .. " Crafts are not being recorded.")
+    return false, ok and (reason or state.failure) or state.failure
+  end
   state.activated, state.trigger = true, trigger.source
   state.degraded = trigger.source == "submission" or nil
-  local ok, accepted, reason = pcall(management.Activate, trigger)
-  if not ok then
-    state.failure = tostring(accepted)
-    report("core:activation", "Artisan Logbook Core failed to start: " .. state.failure)
-    return false, state.failure
-  end
-  return accepted == true, reason
+  state.failure = nil
+  return true, reason
 end
 
 -- The UI registers its window after initialization, or the reason it is unavailable.
@@ -138,7 +154,7 @@ end
 
 local function logbookWindow()
   local activated = public.ActivateCore({ source = "logbook" })
-  if not activated and state.core ~= "ready" then return nil end
+  if not activated then return nil end
   if state.logbook == "not-loaded" then
     local ok, reason = load(uiName)
     if not ok then
@@ -167,7 +183,7 @@ function public.ToggleLogbook()
 end
 
 function public.ToggleInspector()
-  public.ActivateCore({ source = "inspector" })
+  if not public.ActivateCore({ source = "inspector" }) then return end
   local management = ArtisanLogbookManagement
   if state.core == "ready" and type(management) == "table" and type(management.ToggleInspector) == "function" then
     management.ToggleInspector()
@@ -196,7 +212,9 @@ local function hookSubmissions()
         if operation == "CraftRecipe" or operation == "CraftSalvage" then
           recipeId, count = plainNumber((select(1, ...))), plainNumber((select(2, ...)))
         end
-        public.ActivateCore({ source = "submission", operation = operation, recipeId = recipeId, count = count })
+        local arguments = { n = select("#", ...), ... }
+        public.ActivateCore({ source = "submission", operation = operation, recipeId = recipeId, count = count,
+          submissionArguments = arguments })
       end)
     end
   end
@@ -213,7 +231,12 @@ frame:SetScript("OnEvent", function(_, event, loadedName)
   if type(ArtisanLogbookLoaderSettings) ~= "table" then ArtisanLogbookLoaderSettings = {} end
   hookSubmissions()
   if isLoaded(coreName) and type(ArtisanLogbookManagement) == "table" then
-    public.CoreLoaded()
+    local statusOk, status, reason = false, nil, nil
+    if type(ArtisanLogbookManagement.Status) == "function" then
+      statusOk, status, reason = pcall(ArtisanLogbookManagement.Status)
+    end
+    public.CoreLoaded(statusOk and type(status) == "table",
+      statusOk and (reason or "ledger-not-ready") or "incompatible-core")
   else
     frame:RegisterEvent("TRADE_SKILL_SHOW")
   end

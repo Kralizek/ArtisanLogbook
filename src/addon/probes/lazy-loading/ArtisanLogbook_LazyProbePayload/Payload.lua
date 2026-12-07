@@ -34,7 +34,9 @@ frame:SetScript("OnEvent", function(_, _, loadedName)
   end)
   probe.HookSubmissions(function(operation, ...)
     probe.Record("LATE_SUBMISSION", operation, ...)
-    probe.Record("LATE_SNAPSHOT", probe.Snapshot(operation, ...))
+    if probe.Mode() ~= "off" then
+      probe.Record("LATE_SNAPSHOT", probe.Snapshot(operation, ...))
+    end
   end)
   initialized, probe.payloadReady = true, true
   probe.Record("PAYLOAD_READY")

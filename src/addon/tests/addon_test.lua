@@ -4288,11 +4288,16 @@ print("PASS optional schema-v1 class and quality enrichment reuses historical di
   local again = reload(core.ledger.database)
   assert(again.ledger and environment.ArtisanLogbookManagement.Status().migratedFromSchemaVersion == nil)
   assert(#again.ledger.database.firstCraftRewards == 1 and #again.ledger.database.crafts == count + 2)
+  local noticesBeforeRejected = #notices
   local broken = dofile(fixturePath)
   broken.reagents[1].craftId = 999
   local rejected = reload(broken)
   assert(rejected.ledger == nil and environment.ArtisanLogbookDB == broken)
-  assert(rejected.ledgerError:find("migration failed", 1, true) and notices[#notices]:find("Ledger disabled", 1, true))
+  local ledgerDisabledReported = false
+  for index = noticesBeforeRejected + 1, #notices do
+    if notices[index]:find("Ledger disabled", 1, true) then ledgerDisabledReported = true end
+  end
+  assert(rejected.ledgerError:find("migration failed", 1, true) and ledgerDisabledReported)
   local expected = dofile(fixturePath)
   expected.reagents[1].craftId = 999
   assert(sameTable(broken, expected), "failed migration changed SavedVariables")

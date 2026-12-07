@@ -593,6 +593,7 @@ local submissionOperations = { CraftRecipe = true, CraftEnchant = true, CraftSal
 -- so the profession that triggered activation is enriched explicitly here.
 function addon.Activate(trigger)
   if addon.activation then return true, "already-active" end
+  if not addon.ledger then return false, addon.ledgerError or "not-ready" end
   trigger = type(trigger) == "table" and trigger or {}
   local source = activationSources[trigger.source] and trigger.source or "api"
   local activation = { source = source, at = GetServerTime(),
@@ -603,9 +604,9 @@ function addon.Activate(trigger)
     activation.recipeId, activation.count = safeNumber(trigger.recipeId), safeNumber(trigger.count)
   end
   addon.activation = activation
-  if not addon.ledger then return false, addon.ledgerError or "not-ready" end
   if activation.degraded and addon.adapter and type(addon.adapter.ObserveDegradedSubmission) == "function" then
-    pcall(addon.adapter.ObserveDegradedSubmission, activation.operation, activation.recipeId, activation.count)
+    pcall(addon.adapter.ObserveDegradedSubmission, activation.operation, activation.recipeId, activation.count,
+      trigger.submissionArguments)
   end
   if source == "profession-window" or source == "submission" then
     tryEnrich(enrichProfession, "TRADE_SKILL_SHOW")
@@ -688,5 +689,7 @@ lifecycle:SetScript("OnEvent", function(_, event, loadedName)
     DEFAULT_CHAT_FRAME:AddMessage("Artisan Logbook: Ledger disabled: " .. addon.ledgerError)
   end
   loader = ArtisanLogbookLoader
-  if type(loader) == "table" and type(loader.CoreLoaded) == "function" then pcall(loader.CoreLoaded) end
+  if type(loader) == "table" and type(loader.CoreLoaded) == "function" then
+    pcall(loader.CoreLoaded, addon.ledger ~= nil, addon.ledgerError)
+  end
 end)

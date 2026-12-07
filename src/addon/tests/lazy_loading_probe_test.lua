@@ -124,6 +124,19 @@ assert(late.rows("ACTIVATION_START")[1].combat == true)
 assert(late.rows("PAYLOAD_READY")[1].sequence < late.rows("ACTIVATION_RETURN")[1].sequence)
 late.env.C_TradeSkillUI.CraftRecipe(2331, 1, {}, nil, nil, false)
 assert(#late.rows("LATE_SUBMISSION") == 1)
+assert(#late.rows("LATE_SNAPSHOT") == 0, "off mode must not collect late snapshots")
+local getterCalls = 0
+for _, name in ipairs({ "GetRecipeInfo", "GetRecipeSchematic", "GetProfessionInfoByRecipeID",
+  "GetCraftingOperationInfo" }) do
+  local original = late.env.C_TradeSkillUI[name]
+  late.env.C_TradeSkillUI[name] = function(...)
+    getterCalls = getterCalls + 1
+    return original(...)
+  end
+end
+late.env.C_TradeSkillUI.CraftRecipe(2331, 1, {}, nil, nil, false)
+assert(#late.rows("LATE_SNAPSHOT") == 0 and getterCalls == 0,
+  "manually loaded payload must remain getter-free in off mode")
 late.command("seed unique-106")
 assert(late.env.ArtisanLogbookLazyProbePayloadDB.sentinel == "unique-106")
 late.command("sample settled")
@@ -152,6 +165,7 @@ assert(interface.calls() == 1)
 assert(#interface.rows("LATE_EVENT", "TRADE_SKILL_SHOW") == 0)
 interface.env.C_TradeSkillUI.CraftRecipe(2331, 1, {}, nil, nil, false)
 assert(#interface.rows("LATE_SUBMISSION") == 1)
+assert(#interface.rows("LATE_SNAPSHOT") == 1, "interface mode must keep late snapshots")
 local orders = fixture()
 orders.command("mode interface")
 orders.event("PLAYER_INTERACTION_MANAGER_FRAME_SHOW", 58)

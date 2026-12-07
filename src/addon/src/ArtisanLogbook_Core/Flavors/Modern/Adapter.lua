@@ -572,16 +572,25 @@ function addon.CreateModernCraftAdapter(api, handleEvent, submitCraft, invalidat
   end)
 
   local degradedSubmission
-  local function now()
-    return type(api.GetTime) == "function" and api.GetTime() or nil
+  local function matchesSubmission(expected, ...)
+    if type(expected) ~= "table" or expected.n ~= select("#", ...) then return false end
+    for index = 1, expected.n do
+      local actual = select(index, ...)
+      local ok, matches = pcall(function() return expected[index] == actual end)
+      if not ok or not matches then return false end
+    end
+    return true
   end
 
   -- Core was demand-loaded inside the post-hook of a submission it never observed. Its request,
   -- inputs, configuration and quote are unavailable, so none of them are reconstructed.
-  function adapter.ObserveDegradedSubmission(operation, recipeId, count)
+  function adapter.ObserveDegradedSubmission(operation, recipeId, count, submissionArguments)
     activeConfiguration = nil
     activeAttemptRecipeId = nil
-    degradedSubmission = { operation = operation, at = now() }
+    degradedSubmission = {
+      operation = operation,
+      arguments = type(submissionArguments) == "table" and submissionArguments or nil,
+    }
     capabilities.degradedActivation = operation
     if type(invalidateCraft) ~= "function" or operation == "CraftRecipe" then return end
     if operation == "CraftSalvage" then
@@ -599,7 +608,7 @@ function addon.CreateModernCraftAdapter(api, handleEvent, submitCraft, invalidat
         -- Clients that deliver the triggering call to a hook installed during it must not record it twice.
         local degraded = degradedSubmission
         degradedSubmission = nil
-        if degraded and degraded.at ~= nil and degraded.operation == hookedName and degraded.at == now() then
+        if degraded and degraded.operation == hookedName and matchesSubmission(degraded.arguments, ...) then
           capabilities.degradedSubmissionIgnored = true
           return
         end

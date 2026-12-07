@@ -674,6 +674,43 @@ test("dependency failures are reported once, actionably and without implying rea
   assert(restricted.env.ArtisanLogbookLoader.Status().core == "failed")
 end)
 
+test("a rejected ledger never marks Core ready or caches activation", function()
+  local savedLedger = { schemaVersion = 99, marker = "must remain untouched" }
+  local world = World({ saved = { ArtisanLogbookDB = savedLedger } }).login()
+  world.openProfession({ 1230868 })
+  local status = world.env.ArtisanLogbookLoader.Status()
+  assert(status.core == "failed" and not status.activated and status.failure)
+  assert(not world.loaded.ArtisanLogbook)
+  assert(world.noticesMatching("Ledger disabled") == 1)
+  assert(world.noticesMatching("failed to initialize") == 1)
+  world.slash("ARTISANLOGBOOK")
+  world.openProfession({ 1230868 })
+  status = world.env.ArtisanLogbookLoader.Status()
+  assert(status.core == "failed" and not status.activated)
+  assert(world.noticesMatching("failed to initialize") == 1)
+  local savedAfter = world.logout().ArtisanLogbookDB
+  assert(savedAfter.schemaVersion == 99 and savedAfter.marker == "must remain untouched")
+  assert(savedLedger.schemaVersion == 99 and savedLedger.marker == "must remain untouched")
+end)
+
+test("a rejected activation is reported and is not cached as successful", function()
+  local world = World().login()
+  assert(world.env.C_AddOns.LoadAddOn("ArtisanLogbook_Core"))
+  local management, attempts = world.env.ArtisanLogbookManagement, 0
+  management.Activate = function()
+    attempts = attempts + 1
+    return false, "synthetic activation rejection"
+  end
+
+  local loader = world.env.ArtisanLogbookLoader
+  assert(not loader.ActivateCore({ source = "api" }))
+  local status = loader.Status()
+  assert(status.core == "ready" and not status.activated and
+    status.failure == "synthetic activation rejection")
+  assert(not loader.ActivateCore({ source = "api" }) and attempts == 2)
+  assert(world.noticesMatching("failed to activate: synthetic activation rejection") == 1)
+end)
+
 test("Tracer attaches its Core observer once Core is demand-loaded and records activation", function()
   local world = World({ tracer = true }).login()
   local tracer = world.namespaces.ArtisanLogbook_Tracer

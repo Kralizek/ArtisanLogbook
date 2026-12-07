@@ -161,6 +161,10 @@ function probe.Snapshot(operation, ...)
   return result
 end
 
+function probe.Mode()
+  return database and database.mode or "off"
+end
+
 function probe.RegisterEvents(target, callback)
   for _, event in ipairs(probe.events) do
     local ok, reason = pcall(function()
