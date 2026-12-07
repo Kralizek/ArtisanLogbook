@@ -69,6 +69,12 @@ On reload the observer resumes a new numbered run. `dropped > 0` or snapshot
 markers `<truncated>`, `<depth-limit>`, `<secret>`, `<inaccessible>` or
 `_probeTruncated` invalidate claims requiring that missing evidence.
 The 4,000-record limit warns in chat; export and clear before long runs.
+`CRAFTING_DETAILS_UPDATE` is coalesced per listener (early and late): the first
+delivery of a burst keeps its normal record and sequence; repeats are counted
+and summarized in one `COALESCED` record (`firstSequence`, `suppressed`,
+first/last elapsed time and loaded state) written before the next distinct
+record. Ordering relative to activation, begins, submissions and casts is
+preserved; individual repeat payloads are not.
 Logs can contain cast/item GUIDs and error text: inspect/sanitize before
 posting publicly; do not publish unrelated account identifiers or real ledgers.
 

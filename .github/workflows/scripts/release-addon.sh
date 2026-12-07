@@ -10,6 +10,7 @@ asset_present() {
 toc_paths=(
   src/addon/src/ArtisanLogbook/ArtisanLogbook.toc
   src/addon/src/ArtisanLogbook_Core/ArtisanLogbook_Core.toc
+  src/addon/src/ArtisanLogbook_Loader/ArtisanLogbook_Loader.toc
   src/addon/src/ArtisanLogbook_Tracer/ArtisanLogbook_Tracer.toc
 )
 
@@ -61,7 +62,7 @@ case "${1:-}" in
     bundle="authoritative/$ASSET"
     [[ -s "$bundle" ]] || die "Missing bundle $ASSET"
     unzip -tq "$bundle"
-    for addon in ArtisanLogbook ArtisanLogbook_Core ArtisanLogbook_Tracer; do
+    for addon in ArtisanLogbook ArtisanLogbook_Core ArtisanLogbook_Loader ArtisanLogbook_Tracer; do
       unzip -p "$bundle" "$addon/$addon.toc" | grep -Fx "## X-Release-Tag: $TAG"
       unzip -p "$bundle" "$addon/$addon.toc" | grep -Fx "## Interface: $INTERFACE"
     done

@@ -78,18 +78,20 @@ try {
         Throws { Resolve-WowPath $retailRoot } "_forever_.*-WowPath"
         Assert ($state.copies -eq 0) "A copy occurred"
     }
-    $dirs = @("ArtisanLogbook_Core", "ArtisanLogbook", "ArtisanLogbook_Tracer")
+    $dirs = @("ArtisanLogbook_Core", "ArtisanLogbook_Loader", "ArtisanLogbook", "ArtisanLogbook_Tracer")
     $retailBundle = New-TestArchive "ArtisanLogbook-Bundle.zip" 120105 $dirs "retail"
     $foreverBundle = New-TestArchive "ArtisanLogbook-Bundle-forever.zip" 16001 $dirs "forever"
-    $retailCore = New-TestArchive "ArtisanLogbook_Core.zip" 120105 @("ArtisanLogbook_Core") "retail"
-    $foreverCore = New-TestArchive "ArtisanLogbook_Core-forever.zip" 16001 @("ArtisanLogbook_Core") "forever"
+    $retailCore = New-TestArchive "ArtisanLogbook_Core.zip" 120105 @("ArtisanLogbook_Core", "ArtisanLogbook_Loader") "retail"
+    $foreverCore = New-TestArchive "ArtisanLogbook_Core-forever.zip" 16001 @("ArtisanLogbook_Core", "ArtisanLogbook_Loader") "forever"
+    $loaderless = New-TestArchive "ArtisanLogbook_Core-loaderless.zip" 120105 @("ArtisanLogbook_Core") "retail"
     Test "bundle validates TOCs for every selected addon" {
         $script:Addon = @("Core", "UI")
         $script:selectedAddons = @("Core", "UI")
         $script:flavorConfig = [pscustomobject]@{ Id = "retail"; Interface = 120105 }
         Test-AddonArchive $retailBundle
         Throws { Test-AddonArchive $foreverBundle } "interface"
-        Assert ((@(Get-AddonDirectories) -join ",") -eq "ArtisanLogbook_Core,ArtisanLogbook") "Wrong selected directories"
+        Assert ((@(Get-AddonDirectories) -join ",") -eq "ArtisanLogbook_Core,ArtisanLogbook_Loader,ArtisanLogbook") "Wrong selected directories"
+        Throws { Test-AddonArchive $loaderless } "ArtisanLogbook_Loader.toc"
         $script:flavorConfig = [pscustomobject]@{ Id = "forever"; Interface = 16001 }
         Test-AddonArchive $foreverBundle
         Throws { Test-AddonArchive $foreverCore } "expected TOC"
@@ -149,16 +151,16 @@ try {
         throw "Unexpected gh: $args"
     }
     # PowerShell 5.1 supports neither ternary expressions nor null-coalescing operators.
-    Test "both flavors and all three addons use one dispatch and download" {
+    Test "both flavors and every addon directory use one dispatch and download" {
         $script:Flavor = @(); $script:Addon = @(); $script:selectedAddons = $null
         $state.dispatches = 0; $state.downloads = 0; $state.copies = 0
         & "$PSScriptRoot/../Deploy-WowAddon.ps1" -WowPath $sharedRoot
-        Assert ($state.dispatches -eq 1 -and $state.downloads -eq 1 -and $state.copies -eq 6) "Multi-target deployment failed"
+        Assert ($state.dispatches -eq 1 -and $state.downloads -eq 1 -and $state.copies -eq 8) "Multi-target deployment failed"
     }
     Test "explicit selection deploys only requested combinations" {
         $state.dispatches = 0; $state.downloads = 0; $state.copies = 0
         & "$PSScriptRoot/../Deploy-WowAddon.ps1" -Flavor Retail,Forever -Addon Core -WowPath $sharedRoot
-        Assert ($state.dispatches -eq 1 -and $state.downloads -eq 1 -and $state.copies -eq 2) "Selected addons/flavors ignored"
+        Assert ($state.dispatches -eq 1 -and $state.downloads -eq 1 -and $state.copies -eq 4) "Selected addons/flavors ignored"
     }
     Test "missing or wrong second flavor archive blocks every copy" {
         $state.missing = $true; $state.copies = 0
@@ -183,14 +185,14 @@ try {
     Test "branch deploys the remote branch head without the local checkout" {
         $state.dispatches = 0; $state.copies = 0; $state.gitCalls = 0
         & "$PSScriptRoot/../Deploy-WowAddon.ps1" -Branch feature/remote -WowPath $sharedRoot
-        Assert ($state.dispatches -eq 1 -and $state.ref -eq "feature/remote" -and $state.copies -eq 6) "Branch deployment failed"
+        Assert ($state.dispatches -eq 1 -and $state.ref -eq "feature/remote" -and $state.copies -eq 8) "Branch deployment failed"
         Assert ($state.gitCalls -eq 0) "Branch deployment consulted the local checkout"
         Throws { & "$PSScriptRoot/../Deploy-WowAddon.ps1" -Branch missing -WowPath $sharedRoot } "Unable to find branch"
     }
     Test "pull request deploys its head branch" {
         $state.dispatches = 0; $state.copies = 0; $state.gitCalls = 0
         & "$PSScriptRoot/../Deploy-WowAddon.ps1" -PullRequest 42 -Addon Core -WowPath $sharedRoot
-        Assert ($state.dispatches -eq 1 -and $state.ref -eq "feature/pr" -and $state.copies -eq 2) "PR deployment failed"
+        Assert ($state.dispatches -eq 1 -and $state.ref -eq "feature/pr" -and $state.copies -eq 4) "PR deployment failed"
         Assert ($state.gitCalls -eq 0) "PR deployment consulted the local checkout"
         Throws { & "$PSScriptRoot/../Deploy-WowAddon.ps1" -PullRequest 7 -WowPath $sharedRoot } "pull request #7"
     }
@@ -205,7 +207,7 @@ try {
         $state.copies = 0
         $state.flavors = @("flavors:", "  - id: retail", "    version: '12.1.5'")
         & "$PSScriptRoot/../Deploy-WowAddon.ps1" -Branch feature/remote -WowPath $sharedRoot
-        Assert ($state.copies -eq 3) "Local flavor definitions were used for a remote commit"
+        Assert ($state.copies -eq 4) "Local flavor definitions were used for a remote commit"
         $state.flavors = $null
     }
     Test "invalid configuration is never overwritten" {

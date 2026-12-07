@@ -31,9 +31,15 @@ API version 1 remains stable. PR #43 adds schema 5 over target schema 4;
 supported older persistence schemas migrate without changing API version.
 
 UI and addon consumers use the global `ArtisanLogbookAPI`, not SavedVariables,
-dimension rows, or the private Core addon namespace. The API is loaded before
-`ADDON_LOADED`; queries become available after `ArtisanLogbook_Core` initializes.
-Consumers should declare `## RequiredDeps: ArtisanLogbook_Core` and check
+dimension rows, or the private Core addon namespace. `ArtisanLogbook_Core` is
+load-on-demand ([lazy loading](lazy-loading.md)): `ArtisanLogbookAPI` and
+`ArtisanLogbookManagement` do not exist until Core is activated by a profession
+window, the logbook, the inspector or `ArtisanLogbookLoader.ActivateCore()`.
+Use `ArtisanLogbookLoader.OnCoreReady(callback)` to run once Core is ready
+without forcing activation. The API is loaded before Core's `ADDON_LOADED`;
+queries become available after Core initializes. A load-on-demand consumer may
+declare `## RequiredDeps: ArtisanLogbook_Core`; an always-loaded consumer
+should not, since that loads Core at login. Consumers should check
 `ArtisanLogbookAPI.GetVersion() == 1` before using this API. A different version
 is incompatible; there is no version negotiation. This contract version is
 independent of the Core addon's TOC version, persistence `schemaVersion`, and any future AL1
@@ -1011,7 +1017,9 @@ Core's [diagnostics inspector](diagnostics.md) uses these safe read APIs.
 
 `GetDiagnostics()` returns a detached, read-only snapshot of current Core
 capture capabilities and health, correlation state, and cached recipe-output
-recovery/repair diagnostics. It returns `nil, "not-ready"` before Core's ledger
+recovery/repair diagnostics. Its `lifecycle` table reports the activation
+`source`, whether it was `degraded` (a submission fallback, with `operation`,
+`recipeId` and `count` when readable), `loadMilliseconds` and `at`. It returns `nil, "not-ready"` before Core's ledger
 and adapter are ready. The snapshot contains scalar values and copied nested
 tables only; callers may modify it without changing Core state. It does not scan
 the retained ledger, discover recipes, or run repair analysis. Analysis requiring

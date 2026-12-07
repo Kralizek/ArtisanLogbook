@@ -1,0 +1,9 @@
+## Title: Artisan Logbook Loader
+## Notes: Starts Artisan Logbook when a profession or the logbook is opened.
+## Version: 0.0.0-dev
+## X-Release-Tag: dev
+## SavedVariables: ArtisanLogbookLoaderSettings
+
+Loader.lua
+Notifications.lua
+Launcher.lua

@@ -1893,28 +1893,6 @@ function UI.CraftOutput(craft)
   return output
 end
 
-function UI.CraftHighlights(craft)
-  local details = {}
-  if UI.Supports("concentrationSpent") and craft.concentrationSpent and craft.concentrationSpent > 0 then
-    details[#details + 1] = "Concentration " .. craft.concentrationSpent
-  end
-  if UI.Supports("multicraft") and craft.multicraftBonus and craft.multicraftBonus > 0 then
-    details[#details + 1] = "Multicraft +" .. craft.multicraftBonus
-  end
-  if UI.Supports("ingenuityRefund") and craft.hasIngenuityProc then
-    details[#details + 1] = craft.ingenuityRefund and craft.ingenuityRefund > 0 and
-      "Ingenuity +" .. craft.ingenuityRefund or "Ingenuity proc"
-  end
-  local returned = 0
-  for _, reagent in ipairs(craft.reagents or {}) do
-    if reagent.returnedQuantity and reagent.returnedQuantity > 0 then
-      returned = returned + reagent.returnedQuantity
-    end
-  end
-  if UI.Supports("resourcefulness") and returned > 0 then details[#details + 1] = "Returned material units: " .. returned end
-  return details
-end
-
 local function ingredientCandidates(requirement)
   local items = {}
   for _, item in ipairs(requirement.candidateItems or {}) do items[#items + 1] = item end

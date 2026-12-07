@@ -725,8 +725,8 @@ function Inspector.CreateWindow()
   return window
 end
 
-SLASH_ARTISANLOGBOOKDEBUG1 = "/al_debug"
-SlashCmdList.ARTISANLOGBOOKDEBUG = function()
+-- The always-loaded loader owns /al_debug and calls this after activating Core.
+function ArtisanLogbookManagement.ToggleInspector()
   local window = addon.debugWindow or Inspector.CreateWindow()
   if window:IsShown() then window:Hide() else window:Show() end
 end

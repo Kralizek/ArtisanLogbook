@@ -1,22 +1,163 @@
-# Lazy-loading feasibility (issue #106)
+# Lazy loading (issue #106)
 
-This is an investigation, not a released lifecycle change. Production Core,
-UI, Tracer, SavedVariables ownership and schema remain unchanged. The
-[disposable live probe](../../src/addon/probes/lazy-loading/README.md) must
-establish the runtime gates before production implementation.
+Artisan Logbook loads only a small `ArtisanLogbook_Loader` at login. Core and
+the production logbook UI are independent LoadOnDemand addons. This document
+describes the production lifecycle, what automated tests establish, and the
+manual acceptance still required in live clients. The investigation that led to
+the design follows from [Pre-implementation findings](#pre-implementation-findings).
 
-## Proposed boundary
+## Production lifecycle
 
-The always-loaded `ArtisanLogbook_Loader` would own `/al`,
-`/artisanlogbook`, `/al_debug`, activation diagnostics and minimal crafting
-entry detection. Core would retain its name, account-wide `ArtisanLogbookDB`
-and `ArtisanLogbookDebugSettings`, storage, adapters, management and API.
-The production UI would retain its name, Core dependency and
-`ArtisanLogbookUISettings`. Core and UI would be LoadOnDemand and remain
-resident after activation. No journal, new history store, schema migration,
-identity allocation change or Companion change is involved.
+| Addon | Load | Owns |
+| --- | --- | --- |
+| `ArtisanLogbook_Loader` | Always | `/al`, `/artisanlogbook`, `/al_debug`, the minimap button, craft notifications, activation and failure messages, `ArtisanLogbookLoaderSettings` (minimap angle) |
+| `ArtisanLogbook_Core` | On demand | Capture, ledger, `ArtisanLogbookDB`, `ArtisanLogbookDebugSettings`, `ArtisanLogbookAPI`, `ArtisanLogbookManagement`, the inspector |
+| `ArtisanLogbook` (UI) | On demand, requires Core | The logbook window, `ArtisanLogbookUISettings` |
+| `ArtisanLogbook_Tracer` | Disabled by default; optional dependency on the Loader only | Raw trace; attaches its Core observer when Core becomes ready |
 
-## Current implementation findings
+The loader does not depend on Core or the UI, and Core does not depend on the
+loader. The ledger schema, SavedVariables names and ownership, identity
+allocation and the Companion contract are unchanged; Companion still reads only
+`ArtisanLogbook_Core.lua`.
+
+Core is activated, at most once per session, by the first of:
+
+1. `TRADE_SKILL_SHOW`, the primary trigger on both clients. It covers the
+   Blizzard profession window, crafting orders and TSM's crafting window in the
+   observed live runs.
+2. Opening the logbook (`/al`, the minimap button) or the inspector
+   (`/al_debug`). The logbook loads Core, then the UI.
+3. Another addon calling `ArtisanLogbookLoader.ActivateCore()`.
+4. The defensive submission fallback described below.
+
+Core does not receive the event that loaded it. Activation therefore enriches
+the current profession explicitly, resolves identity immediately when the
+player is logged in, and retries identity on `PLAYER_ENTERING_WORLD` only
+while the realm is unreadable. The session's `startedAt` is the loader's login
+time. Startup maintenance (knowledge bootstrap, unknown-recipe repair and
+discovery, pruning) moves from login to activation.
+
+`ArtisanLogbookAPI` and `ArtisanLogbookManagement` do not exist until Core is
+activated. External consumers should call
+`ArtisanLogbookLoader.ActivateCore()` or `ArtisanLogbookLoader.OnCoreReady(callback)`
+rather than probing at login. `ArtisanLogbookLoader.Status()` returns `core`
+(`not-loaded`, `ready` or `failed`), `logbook`, `activated`, `trigger`,
+`degraded`, `failure`, `loadMilliseconds` and `callbackError`. Once active,
+`ArtisanLogbookAPI.GetDiagnostics().lifecycle` reports `source`, `degraded`,
+`operation`, `recipeId`, `count`, `loadMilliseconds` and `at`, and
+`ArtisanLogbookManagement.Status()` reports `activationSource` and
+`degradedActivation`. Tracer records one `lifecycle-activation` diagnostic.
+
+A session with no profession window, logbook or inspector use loads no Core,
+writes no session row and runs no maintenance. Its existing
+`ArtisanLogbookDB` is preserved unchanged, as established by the live probe.
+
+Craft notifications are owned by the loader, which subscribes to
+`CRAFT_COMMITTED` once Core is ready, so they appear without loading the UI.
+
+### Degraded submission fallback
+
+The loader post-hooks the five native submission functions. If one runs while
+Core is not loaded, it activates Core with the `submission` trigger. This is a
+defensive path for unexpected entry points, not a supported crafting workflow.
+Core loads inside the post-hook, after the native call has already emitted
+`TRADE_SKILL_CRAFT_BEGIN`, so the triggering craft's begin, request, inputs,
+configuration and quote are unavailable and are not reconstructed:
+
+- Activation is marked degraded in the loader status, lifecycle diagnostics,
+  management status, adapter capabilities (`degradedActivation`), Tracer and
+  a one-time chat message.
+- Retail `CraftRecipe`: the result, if it arrives, is recorded under the
+  existing unknown-request policies. It may later be attributed to a recipe only
+  through existing unique-output recovery.
+- Forever: the triggering craft is not recorded, because its zero-operation-ID
+  result has no matching submitted request.
+- Salvage, enchant and recraft triggers invalidate correlation under the
+  existing non-personal policies.
+- A client that delivers the triggering call to the newly installed Core hook
+  is ignored once (`degradedSubmissionIgnored`), preventing a duplicate.
+- Later crafts are captured normally.
+
+If a supported workflow is found that crafts without `TRADE_SKILL_SHOW`, report
+it: degraded capture is not an acceptable substitute for complete capture.
+
+### Failures
+
+Disabled, missing, damaged, out-of-date or dependency-blocked addons and load
+errors are reported once per reason with corrective advice. A Core failure
+states that crafts are not being recorded. A UI failure leaves Core capture and
+notifications active. Activation never enables addons.
+
+### Upgrade and installation
+
+The Core package (`ArtisanLogbook_Core.zip`) contains both Core and the Loader.
+The bundle contains all four addons. Installing or deploying only the UI also
+requires Core and the Loader. When the upgraded UI first loads, an existing UI
+minimap angle is copied once to
+`ArtisanLogbookLoaderSettings`. Existing ledgers are opened unchanged by Core
+at activation; no migration is introduced.
+
+## Automated validation
+
+`src/addon/tests/lifecycle_test.lua` runs the real Loader, Core, UI bootstrap
+and Tracer in a simulated client with load-on-demand, dependency, failure and
+hook semantics. It compares eager loading (Core loaded at login) with lazy
+loading on equivalent synthetic crafting observations:
+
+| Scenario | Result in the simulator |
+| --- | --- |
+| Login without crafting | No SavedVariables change, no chat output, Core and UI unloaded |
+| Retail and Forever show activation | Craft summaries and the persisted ledger equal eager loading, apart from random capture lineage/session identifiers, including the first craft |
+| Degraded Retail `CraftRecipe` | No fabricated request or inputs; later crafts equal eager loading |
+| Degraded Forever `CraftRecipe` | Exactly the triggering craft is absent; later crafts equal eager loading |
+| Degraded salvage, enchant, recraft | Later crafts equal eager loading |
+| Live hook delivery to the new Core hook | Triggering call ignored once; no duplicate |
+| Logbook, inspector, failures, Tracer, identity retry, upgrade | Load order, single registrations, diagnostics, one Tracer attachment, angle migration and unchanged ledger |
+
+An outstanding non-personal operation (salvage, enchant, recraft) followed by a
+personal craft sets `operationOwnershipUncertain` until a new session, under
+both eager and lazy loading. That is existing quarantine policy, not a
+lazy-loading regression.
+
+These tests do not prove Blizzard event ordering, hook semantics, combat
+behavior, memory or latency. No claim of live capture equivalence or memory
+improvement is made until the manual acceptance below has been run on the
+production build.
+
+## Manual acceptance
+
+Install the Retail or Forever bundle into a test installation with a copy of a
+representative ledger. Keep Tracer enabled for capture checks and export its
+trace for comparison. Use these commands:
+
+```lua
+/dump ArtisanLogbookLoader.Status()
+/dump ArtisanLogbookAPI.GetDiagnostics().lifecycle
+/run UpdateAddOnMemoryUsage() for _, n in ipairs({"ArtisanLogbook_Loader","ArtisanLogbook_Core","ArtisanLogbook"}) do print(n, GetAddOnMemoryUsage(n)) end
+```
+
+| Area | Check |
+| --- | --- |
+| Non-crafting session | Log in, play, `/reload` and log out without professions. Core and UI stay unloaded; `ArtisanLogbook.lua` SavedVariables are byte-identical; no chat output. |
+| Direct logbook | `/al` and the minimap button load Core then UI and open the window; repeated use toggles it. `/al_debug` opens the inspector without the UI. |
+| Native profession | Open a profession from the spellbook or action bar. Status shows `trigger = "profession-window"`, not degraded. The first craft, single and batch, has its request, inputs and quote, and matches an eager build's record for the same craft. A notification appears without loading the UI. |
+| TSM | Open TSM's crafting window first in a fresh session; craft single and batch. Activation is `profession-window` and the first craft is complete. |
+| Crafting orders | Fulfill an order as the first action after login, through the order NPC. The first craft carries order context. |
+| Enchanting and recrafting | As the first action after login: enchant onto vellum (`CraftEnchant`), recraft, and recraft for an order. Activation is not degraded; capture follows existing non-personal and recraft policy. |
+| Late and repeated activation | Activate from `/al` before opening a profession, then craft. Open and close professions, switch professions, `/reload`. One activation per session; one notification per craft; Tracer shows one `lifecycle-activation`. |
+| Restricted state and dependency failures | Activate in combat, in flight, while dead and in an instance. Disable Core, then the UI, then delete Core: each reports one actionable message; a UI failure keeps capture. |
+| Upgrade | Install over an existing release with a populated ledger and a moved minimap button. History, settings and button position are preserved; Companion imports the ledger unchanged. |
+| Memory and latency | Record loader-only memory after login, Core and UI memory after activation, and `loadMilliseconds` with a representative ledger. Compare with the previous release. |
+
+Report the client build, TSM version, ledger size and any degraded activation
+with its triggering path on issue #106.
+
+## Pre-implementation findings
+
+The remaining sections record the investigation before production changes.
+References to current behavior describe the eager implementation at that time.
+
+### Eager implementation findings
 
 | Area | Evidence and consequence |
 | --- | --- |
@@ -35,7 +176,7 @@ Maintenance and pruning currently paid at startup would move to Core activation.
 No-craft sessions would defer that maintenance; unknown-recipe recovery would
 not happen merely because the user reloaded without activating Core.
 
-### Entry-point inventory
+#### Entry-point inventory
 
 Follow native submissions rather than only Blizzard frame visibility:
 
@@ -59,7 +200,7 @@ public repository lookup. Historical mirrors/backports do not establish
 current Retail/Forever behavior. Record installed TSM version and actual
 runtime paths; do not certify TSM compatibility from those mirrors.
 
-## Source evidence, not live certification
+### Source evidence, not live certification
 
 Baseline: master `f9ac943f5053dbe76c604a4b70f7fdb504dff7b1`.
 The pinned API assistant remains
@@ -97,7 +238,7 @@ Additional public Blizzard UI mirror inspection, resolved on 2026-12-06:
   instead calls the native loader directly and reports failure. The probe
   also leaves enable state untouched, so disabled/missing cases remain observable.
 
-## Gates and next implementation decision
+### Gates and next implementation decision
 
 1. Confirm enabled-never-loaded payload SavedVariables preservation, including
    reload, logout, character switch and full restart, independently per client.
@@ -113,7 +254,7 @@ Additional public Blizzard UI mirror inspection, resolved on 2026-12-06:
    upgrade/dependency behavior, independent Tracer and representative-ledger
    performance before accepting #106.
 
-## Forever live results
+### Forever live results
 
 Probe 0.1.0 on Forever `1.60.1.71309` (project 18), 2026-12-06/07. Production
 Core/UI were disabled; Tracer was loaded only in A/B. Raw exports stay with the
@@ -128,7 +269,7 @@ only and does not certify Retail.
 | D. Alternative paths and post-hook activation | TSM 4.15.12's crafting window also emits `TRADE_SKILL_SHOW`, so show activation preceded its first craft. Activating inside the `CraftRecipe` post-hook **lost** the first craft's begin and triggering submission for both Blizzard and TSM: `TRADE_SKILL_CRAFT_BEGIN` fires inside `CraftRecipe`, before post-hooks, and also for attempts whose cast then fails. A closed-window `CraftRecipe` produced no craft. |
 | E. Restrictions and failures | Loading succeeded in combat (`ADDON_RESTRICTION_STATE_CHANGED` 0→1, nothing blocked) and in flight. Disabled and missing payloads returned `DISABLED`/`MISSING` with the chat diagnostic. `CRAFT_SHOW/UPDATE/CLOSE` are unknown events on this client. Dead/ghost and instances were not tested. |
 
-## Retail live results
+### Retail live results
 
 Probe 0.1.1 on Retail `12.1.7.71319` (interface 120107, project 1),
 2026-12-07, with TSM 4.15.12 enabled. Production Core, UI and Tracer were
@@ -150,7 +291,7 @@ requesting UI. The crafting-order window emits about 40
 `CRAFTING_DETAILS_UPDATE` per second. That overflowed the probe's
 4,000-record log in one attempt, which was then repeated successfully.
 
-## Consequences for the production design
+### Consequences for the production design
 
 - On both clients, activate Core on `TRADE_SKILL_SHOW`. On Retail this also
   covers crafting orders and TSM in the observed runs. A submission post-hook

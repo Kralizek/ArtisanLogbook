@@ -1,6 +1,6 @@
 # In-game addon documentation
 
-The [Artisan Logbook addon](../../README.md) records crafting activity in World of Warcraft. Core captures and stores observations; UI provides the in-game browser; Tracer is optional and intended for diagnostics.
+The [Artisan Logbook addon](../../README.md) records crafting activity in World of Warcraft. A small always-loaded Loader starts Core when a profession or the logbook is opened; Core captures and stores observations; UI provides the in-game browser; Tracer is optional and intended for diagnostics.
 
 ## Getting started
 
@@ -15,6 +15,6 @@ The [Artisan Logbook addon](../../README.md) records crafting activity in World 
 - [Resourcefulness measurements](resourcefulness.md) — coverage, normalization and statistical integrity.
 - [Public Lua API](lua-api.md) — projections and callbacks.
 - [Diagnostics inspector](diagnostics.md) — `/al_debug` and troubleshooting.
-- [Lazy-loading feasibility](lazy-loading.md) — proposed lifecycle and disposable live probe, not released behavior.
+- [Lazy loading](lazy-loading.md) — Loader, activation, degraded fallback, live evidence and manual acceptance.
 
 For build and test commands, see [CONTRIBUTING](../../CONTRIBUTING.md).

@@ -64,8 +64,12 @@ function probe.Loaded()
   return type(method) == "function" and method(payloadName) == true
 end
 
-function probe.Record(event, ...)
-  if not database then return end
+-- High-frequency events keep their first delivery in sequence; repeats are summarized in one
+-- COALESCED record written before the next distinct observation, preserving relative order.
+probe.coalesced = { CRAFTING_DETAILS_UPDATE = true }
+local bursts = {}
+
+local function append(event, ...)
   if #database.records >= limit then
     database.dropped = database.dropped + 1
     if not overflowNotified then
@@ -81,6 +85,36 @@ function probe.Record(event, ...)
     combat = type(InCombatLockdown) == "function" and InCombatLockdown() == true,
     arguments = probe.Pack(...),
   }
+end
+
+local function flush()
+  for _, kind in ipairs({ "EARLY_EVENT", "LATE_EVENT" }) do
+    local burst = bursts[kind]
+    bursts[kind] = nil
+    if burst and burst.suppressed > 0 then
+      append("COALESCED", { kind = kind, event = burst.event, firstSequence = burst.firstSequence,
+        suppressed = burst.suppressed, firstElapsed = burst.firstElapsed, lastElapsed = burst.lastElapsed,
+        lastLoaded = burst.lastLoaded })
+    end
+  end
+end
+
+function probe.Record(event, ...)
+  if not database then return end
+  local native = (event == "EARLY_EVENT" or event == "LATE_EVENT") and select(1, ...)
+  if native and probe.coalesced[native] then
+    local burst = bursts[event]
+    if burst and burst.event == native then
+      burst.suppressed, burst.lastElapsed, burst.lastLoaded = burst.suppressed + 1, clock(), probe.Loaded()
+      return
+    end
+    append(event, ...)
+    bursts[event] = { event = native, firstSequence = database.sequence, suppressed = 0,
+      firstElapsed = clock() }
+    return
+  end
+  flush()
+  append(event, ...)
 end
 
 function probe.Query(label, method, ...)
@@ -261,6 +295,7 @@ SlashCmdList.ARTISANLOGBOOKLAZYPROBE = function(message)
       probe.Notify("Sentinel set. Logout to save; use mode off and a new session for preservation tests.")
     end
   elseif command == "clear" then
+    bursts = {}
     database.records, database.dropped = {}, 0
     overflowNotified = nil
     probe.Record("CLEARED")

@@ -2,6 +2,7 @@
 ## Notes: Captures and stores observed crafting facts.
 ## Version: 0.0.0-dev
 ## X-Release-Tag: dev
+## LoadOnDemand: 1
 ## SavedVariables: ArtisanLogbookDB, ArtisanLogbookDebugSettings
 
 Storage/Ledger.lua

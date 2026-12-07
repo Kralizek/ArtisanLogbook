@@ -363,9 +363,10 @@ function Copy-Addon {
 }
 
 function Get-AddonDirectories {
-    $names = @{ UI = "ArtisanLogbook"; Core = "ArtisanLogbook_Core"; Tracer = "ArtisanLogbook_Tracer" }
+    # Core is LoadOnDemand and only starts through the always-loaded loader shipped with it.
+    $names = @{ UI = @("ArtisanLogbook"); Core = @("ArtisanLogbook_Core", "ArtisanLogbook_Loader"); Tracer = @("ArtisanLogbook_Tracer") }
     $selected = if ($script:selectedAddons) { $script:selectedAddons } else { @(Get-SelectedAddons) }
-    foreach ($name in $selected) { $names[$name] }
+    foreach ($name in $selected) { foreach ($directory in $names[$name]) { $directory } }
 }
 
 function Test-AddonArchive {
@@ -379,7 +380,7 @@ function Test-AddonArchive {
         foreach ($entry in $zip.Entries) {
             $name = $entry.FullName
             if ($name -match '\\|^/|:|(^|/)\.\.?(/|$)' -or
-                $name.Split('/')[0] -notin @('ArtisanLogbook_Core', 'ArtisanLogbook', 'ArtisanLogbook_Tracer') -or $names.ContainsKey($name)) {
+                $name.Split('/')[0] -notin @('ArtisanLogbook_Core', 'ArtisanLogbook_Loader', 'ArtisanLogbook', 'ArtisanLogbook_Tracer') -or $names.ContainsKey($name)) {
                 throw "Unsafe, duplicate or unexpected archive entry '$name'. No addons were copied."
             }
             if (($entry.ExternalAttributes -shr 16 -band 0xF000) -eq 0xA000) {

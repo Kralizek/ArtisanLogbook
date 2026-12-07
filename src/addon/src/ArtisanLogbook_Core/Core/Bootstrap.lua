@@ -1,6 +1,9 @@
 local addonName, addon = ...
 local lifecycle = CreateFrame("Frame")
-local loginStartedAt = GetServerTime()
+-- Core is LoadOnDemand; the session starts at the loader's login time, not at activation.
+local loader = ArtisanLogbookLoader
+local loginStartedAt = type(loader) == "table" and type(loader.loginStartedAt) == "number" and
+  loader.loginStartedAt or GetServerTime()
 local professionRecipeListSignature
 local professionRecipeListSettled = false
 
@@ -575,12 +578,58 @@ function addon.ResolveCurrentSessionIdentity()
   return addon.ledger:ResolveSessionIdentity(currentIdentity())
 end
 
+local function safeNumber(value, allowZero)
+  if type(issecretvalue) == "function" and issecretvalue(value) then return nil end
+  if type(value) == "number" and value == value and value < math.huge and
+      (value > 0 or allowZero and value == 0) then return value end
+end
+
+local activationSources = { ["profession-window"] = true, submission = true, logbook = true,
+  inspector = true, api = true }
+local submissionOperations = { CraftRecipe = true, CraftEnchant = true, CraftSalvage = true,
+  RecraftRecipe = true, RecraftRecipeForOrder = true }
+
+-- Called once by the loader after Core loads. Core never receives the event that loaded it,
+-- so the profession that triggered activation is enriched explicitly here.
+function addon.Activate(trigger)
+  if addon.activation then return true, "already-active" end
+  trigger = type(trigger) == "table" and trigger or {}
+  local source = activationSources[trigger.source] and trigger.source or "api"
+  local activation = { source = source, at = GetServerTime(),
+    loadMilliseconds = safeNumber(trigger.loadMilliseconds, true) }
+  if source == "submission" then
+    activation.degraded = true
+    activation.operation = submissionOperations[trigger.operation] and trigger.operation or "unknown"
+    activation.recipeId, activation.count = safeNumber(trigger.recipeId), safeNumber(trigger.count)
+  end
+  addon.activation = activation
+  if not addon.ledger then return false, addon.ledgerError or "not-ready" end
+  if activation.degraded and addon.adapter and type(addon.adapter.ObserveDegradedSubmission) == "function" then
+    pcall(addon.adapter.ObserveDegradedSubmission, activation.operation, activation.recipeId, activation.count)
+  end
+  if source == "profession-window" or source == "submission" then
+    tryEnrich(enrichProfession, "TRADE_SKILL_SHOW")
+  end
+  addon.ObserveDiagnostic("lifecycle-activation", { source = source, degraded = activation.degraded == true,
+    operation = activation.operation, recipeId = activation.recipeId, count = activation.count,
+    loadMilliseconds = activation.loadMilliseconds })
+  if activation.degraded then
+    DEFAULT_CHAT_FRAME:AddMessage("Artisan Logbook: Started by a craft outside an open profession " ..
+      "window. That craft may be recorded incompletely or not at all; later crafts are recorded normally.")
+  end
+  return true
+end
+
+local function resolveIdentity()
+  local ok, resolved, reason = pcall(addon.ResolveCurrentSessionIdentity)
+  -- Keep retrying only while the realm is still unreadable.
+  return not ok or resolved ~= false or reason ~= nil
+end
+
 lifecycle:RegisterEvent("ADDON_LOADED")
 lifecycle:SetScript("OnEvent", function(_, event, loadedName)
   if event == "PLAYER_LOGIN" or event == "PLAYER_ENTERING_WORLD" then
-    local ok, resolved, reason = pcall(addon.ResolveCurrentSessionIdentity)
-    -- Keep retrying only while the realm is still unreadable.
-    if not ok or resolved ~= false or reason ~= nil then
+    if resolveIdentity() then
       lifecycle:UnregisterEvent("PLAYER_LOGIN")
       lifecycle:UnregisterEvent("PLAYER_ENTERING_WORLD")
     end
@@ -599,8 +648,11 @@ lifecycle:SetScript("OnEvent", function(_, event, loadedName)
     local ok, sessionId, reason = pcall(addon.CreateCurrentSession, addon.ledger, loginStartedAt)
     if ok and sessionId then
       ArtisanLogbookDB = addon.ledger.database
-      lifecycle:RegisterEvent("PLAYER_LOGIN")
-      lifecycle:RegisterEvent("PLAYER_ENTERING_WORLD")
+      -- When demand-loaded after login, PLAYER_LOGIN has already fired.
+      if not (type(IsLoggedIn) == "function" and IsLoggedIn() and resolveIdentity()) then
+        lifecycle:RegisterEvent("PLAYER_LOGIN")
+        lifecycle:RegisterEvent("PLAYER_ENTERING_WORLD")
+      end
       addon.ledger.onCraftCommitted = addon.PublishCraftCommitted
       addon.ledger.onRecipeOutputKnowledgeChanged = addon.OnRecipeOutputKnowledgeChanged
       local bootstrapOk, knowledge, bootstrapReason = pcall(
@@ -635,4 +687,6 @@ lifecycle:SetScript("OnEvent", function(_, event, loadedName)
   if addon.ledgerError then
     DEFAULT_CHAT_FRAME:AddMessage("Artisan Logbook: Ledger disabled: " .. addon.ledgerError)
   end
+  loader = ArtisanLogbookLoader
+  if type(loader) == "table" and type(loader.CoreLoaded) == "function" then pcall(loader.CoreLoaded) end
 end)

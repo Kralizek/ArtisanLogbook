@@ -206,6 +206,26 @@ assert(inaccessible.quote.unavailable and queryCount == 0, "do not turn secret s
 local omitted = snapshots.env.ArtisanLogbookLazyProbe.Snapshot("CraftRecipe", 2331, 1)
 assert(omitted.quote.unavailable and queryCount == 0, "omitted selections must not become a nil native argument")
 
+local noisy = fixture({ login = true })
+noisy.command("load")
+local baseline = #noisy.env.ArtisanLogbookLazyProbeDB.records
+for _ = 1, 500 do noisy.event("CRAFTING_DETAILS_UPDATE") end
+noisy.event("TRADE_SKILL_CRAFT_BEGIN", 2331)
+for _ = 1, 3 do noisy.event("CRAFTING_DETAILS_UPDATE") end
+noisy.command("mark end")
+local details = noisy.rows("EARLY_EVENT", "CRAFTING_DETAILS_UPDATE")
+local lateDetails = noisy.rows("LATE_EVENT", "CRAFTING_DETAILS_UPDATE")
+local summaries = noisy.rows("COALESCED")
+assert(#details == 2 and #lateDetails == 2 and #summaries == 4, "bursts must be coalesced per observer")
+local beginRow = noisy.rows("EARLY_EVENT", "TRADE_SKILL_CRAFT_BEGIN")[1]
+assert(summaries[1].arguments[1].suppressed == 499 and summaries[2].arguments[1].suppressed == 499)
+assert(summaries[1].arguments[1].firstSequence == details[1].sequence)
+assert(details[1].sequence < summaries[1].sequence and summaries[2].sequence < beginRow.sequence,
+  "a burst summary must precede the next distinct observation")
+assert(beginRow.sequence < details[2].sequence and summaries[3].arguments[1].suppressed == 2)
+assert(summaries[4].sequence < noisy.rows("MARK")[1].sequence)
+assert(#noisy.env.ArtisanLogbookLazyProbeDB.records - baseline == 11)
+
 local bounded = fixture()
 for _ = 1, 4010 do bounded.env.ArtisanLogbookLazyProbe.Record("FILL") end
 assert(#bounded.env.ArtisanLogbookLazyProbeDB.records == 4000)

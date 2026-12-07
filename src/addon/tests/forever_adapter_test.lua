@@ -438,7 +438,8 @@ test("Forever UI bootstrap initializes and opens without touching Core capture",
       SetScript = function(_, name, callback) handlers[name] = callback end,
     }
   end
-  env.SlashCmdList = {}
+  local registered
+  env.ArtisanLogbookLoader = { RegisterLogbook = function(window) registered = window end }
   env.DEFAULT_CHAT_FRAME.AddMessage = function(_, message) notice = message end
   local shown, created = false, false
   local ui = { UI = { CheckPrimitives = function() return true end } }
@@ -453,7 +454,8 @@ test("Forever UI bootstrap initializes and opens without touching Core capture",
   setfenv(assert(loadfile(uiRoot .. "/Bootstrap.lua")), env)("ArtisanLogbook", ui)
   handlers.OnEvent(nil, "ADDON_LOADED", "ArtisanLogbook")
   assert(created and ui.productionWindow and notice and notice:find("Loaded", 1, true))
-  env.SlashCmdList.ARTISANLOGBOOK()
+  assert(registered == ui.productionWindow)
+  registered:Show()
   assert(shown)
   env.call(2331)
   env.fire("UNIT_SPELLCAST_START", "player", "cast", 2331)

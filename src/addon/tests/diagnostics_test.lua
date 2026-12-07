@@ -229,18 +229,18 @@ local function mouseClick(env, control)
   return target
 end
 
-test("Core is lazy and slash toggles one template-free instance on both clients", function()
+test("Core is lazy and the inspector toggles one template-free instance on both clients", function()
   for _, flavor in ipairs({ "retail", "forever" }) do
     local addon, env = environment(flavor)
-    assert(not addon.debugWindow and env.SLASH_ARTISANLOGBOOKDEBUG1 == "/al_debug")
+    assert(not addon.debugWindow and env.SLASH_ARTISANLOGBOOKDEBUG1 == nil)
     assert(not env.ArtisanLogbookTraceDB and not env.ArtisanLogbookUISettings)
     assert(env.ArtisanLogbookAPI.GetCapabilities().flavor == flavor)
-    env.SlashCmdList.ARTISANLOGBOOKDEBUG()
+    env.ArtisanLogbookManagement.ToggleInspector()
     local window, count = addon.debugWindow, #env.frames
     assert(window:IsShown() and not window.scripts.OnUpdate)
-    env.SlashCmdList.ARTISANLOGBOOKDEBUG()
+    env.ArtisanLogbookManagement.ToggleInspector()
     assert(not window:IsShown())
-    env.SlashCmdList.ARTISANLOGBOOKDEBUG()
+    env.ArtisanLogbookManagement.ToggleInspector()
     assert(window:IsShown() and count == #env.frames and addon.debugWindow == window)
     assert(#env.messages == 0)
   end
@@ -305,7 +305,7 @@ end)
 
 test("missing, thrown, nil, wrong-shaped and secret API responses are shown actionably", function()
   local addon, env = environment("forever")
-  env.SlashCmdList.ARTISANLOGBOOKDEBUG()
+  env.ArtisanLogbookManagement.ToggleInspector()
   local window, api = addon.debugWindow, env.ArtisanLogbookAPI
   api.GetDiagnostics = nil
   window:Section("Diagnostics")
@@ -367,7 +367,7 @@ test("large craft history stays paged, newest is easy to inspect and all public 
     assert(ledger:RecordResult({ operationID = index, itemID = 2455, quantity = 1 }))
   end
   local original = copy(ledger.database)
-  env.SlashCmdList.ARTISANLOGBOOKDEBUG()
+  env.ArtisanLogbookManagement.ToggleInspector()
   local window, count = addon.debugWindow, #env.frames
   window:Section("Crafts")
   assert(#window.records == 12 and window.records[1].id == 150)
@@ -403,7 +403,7 @@ end)
 
 test("copy/export covers whole text pages, paging is bounded, scrolling and resizing work", function()
   local addon, env = environment("forever", true)
-  env.SlashCmdList.ARTISANLOGBOOKDEBUG()
+  env.ArtisanLogbookManagement.ToggleInspector()
   local window = addon.debugWindow
   env.ArtisanLogbookAPI.GetDiagnostics = function() return { large = string.rep("x\n", 16000) } end
   window:Section("Diagnostics")
@@ -442,12 +442,13 @@ test("opening, refreshing and exporting all sections never executes management, 
   local addon, env = environment("retail")
   local before = copy(addon.ledger.database)
   local function forbidden() error("inspection executed a mutation") end
+  local toggleInspector = env.ArtisanLogbookManagement.ToggleInspector
   env.ArtisanLogbookManagement = setmetatable({}, { __index = function() return forbidden end })
   addon.ledger.onCraftCommitted, addon.diagnosticObserver = forbidden, forbidden
   env.ArtisanLogbookAPI.SetDiagnosticObserver = forbidden
   env.ArtisanLogbookAPI.RegisterCallback = forbidden
   env.ArtisanLogbookAPI.Execute = forbidden
-  env.SlashCmdList.ARTISANLOGBOOKDEBUG()
+  toggleInspector()
   for _, section in ipairs({ "Capabilities", "Diagnostics", "Crafts", "Sessions" }) do
     addon.debugWindow:Section(section)
     click(addon.debugWindow.controls.refresh)
@@ -459,7 +460,7 @@ end)
 
 test("raw rendering never polls APIs and closing or switching to Summary stops pending work", function()
   local addon, env = environment("forever")
-  env.SlashCmdList.ARTISANLOGBOOKDEBUG()
+  env.ArtisanLogbookManagement.ToggleInspector()
   local window, calls = addon.debugWindow, 0
   env.ArtisanLogbookAPI.GetDiagnostics = function()
     calls = calls + 1
@@ -473,7 +474,7 @@ test("raw rendering never polls APIs and closing or switching to Summary stops p
   click(window.controls.textNext)
   click(window.close)
   assert(not window.scripts.OnUpdate and calls == 1)
-  env.SlashCmdList.ARTISANLOGBOOKDEBUG()
+  env.ArtisanLogbookManagement.ToggleInspector()
   assert(calls == 2)
   click(window.controls.mode)
   assert(window.mode == "Summary" and not window.scripts.OnUpdate)
@@ -487,7 +488,7 @@ test("geometry preferences are separate, validated and reused without modifying 
   local original = copy(addon.ledger.database)
   local dump = function() end
   env.SlashCmdList.DUMP = dump
-  env.SlashCmdList.ARTISANLOGBOOKDEBUG()
+  env.ArtisanLogbookManagement.ToggleInspector()
   local window = addon.debugWindow
   assert(window:GetWidth() == 560 and window:GetHeight() == 520)
   assert(env.SlashCmdList.DUMP == dump)
@@ -497,7 +498,7 @@ test("geometry preferences are separate, validated and reused without modifying 
   local settings = copy(env.ArtisanLogbookDebugSettings)
   local nextAddon, nextEnv = environment("retail")
   nextEnv.ArtisanLogbookDebugSettings = settings
-  nextEnv.SlashCmdList.ARTISANLOGBOOKDEBUG()
+  nextEnv.ArtisanLogbookManagement.ToggleInspector()
   assert(nextAddon.debugWindow:GetWidth() == 900 and nextAddon.debugWindow:GetHeight() == 600)
   equal(settings, nextEnv.ArtisanLogbookDebugSettings)
   equal(original, addon.ledger.database)
@@ -506,7 +507,7 @@ end)
 test("X closes through mouse hit-testing above the draggable title bar and all close paths share cleanup", function()
   for _, flavor in ipairs({ "retail", "forever" }) do
     local addon, env = environment(flavor)
-    env.SlashCmdList.ARTISANLOGBOOKDEBUG()
+    env.ArtisanLogbookManagement.ToggleInspector()
     local window = addon.debugWindow
     local titleBar, close = window.titleBar, window.close
     assert(close:GetFrameLevel() > titleBar:GetFrameLevel())
@@ -519,7 +520,7 @@ test("X closes through mouse hit-testing above the draggable title bar and all c
     window.text:SetFocus()
     assert(mouseClick(env, close) == close)
     assert(not window:IsShown() and not window.scripts.OnUpdate and not window.text.focused)
-    env.SlashCmdList.ARTISANLOGBOOKDEBUG()
+    env.ArtisanLogbookManagement.ToggleInspector()
     assert(window:IsShown() and addon.debugWindow == window and window.section == "Diagnostics" and window.mode == "Raw")
     settle(window)
     -- Close while dragging: movement stops and geometry is saved exactly as on drag stop.
@@ -528,16 +529,16 @@ test("X closes through mouse hit-testing above the draggable title bar and all c
     assert(mouseClick(env, close) == close)
     assert(not window.moving and env.ArtisanLogbookDebugSettings.width == window:GetWidth())
     -- Escape uses UISpecialFrames, and /al_debug toggles: both hide the same instance.
-    env.SlashCmdList.ARTISANLOGBOOKDEBUG()
+    env.ArtisanLogbookManagement.ToggleInspector()
     window:Section("Crafts")
     for _, name in ipairs(env.UISpecialFrames) do env[name]:Hide() end
     assert(not window:IsShown() and not window.scripts.OnUpdate)
-    env.SlashCmdList.ARTISANLOGBOOKDEBUG()
+    env.ArtisanLogbookManagement.ToggleInspector()
     assert(window:IsShown() and window.section == "Crafts")
-    env.SlashCmdList.ARTISANLOGBOOKDEBUG()
+    env.ArtisanLogbookManagement.ToggleInspector()
     assert(not window:IsShown())
     -- Every visible control is a unique mouse target.
-    env.SlashCmdList.ARTISANLOGBOOKDEBUG()
+    env.ArtisanLogbookManagement.ToggleInspector()
     for _, control in pairs(window.controls) do
       if control.kind == "Button" and control:IsShown() then assert(hit(env, center(env, control)) == control) end
     end
@@ -552,7 +553,7 @@ test("tabs, selections and contextual controls follow list and detail navigation
     assert(ledger:SubmitCraft(2331, 1, false))
     assert(ledger:RecordResult({ operationID = index, itemID = 2455, quantity = 1 }))
   end
-  env.SlashCmdList.ARTISANLOGBOOKDEBUG()
+  env.ArtisanLogbookManagement.ToggleInspector()
   local window = addon.debugWindow
   local controls = window.controls
   local function shown(name) return controls[name]:IsShown() end
@@ -602,7 +603,7 @@ test("summaries use readable local time and accurate provenance while Raw View k
     inputComplete = true, reagents = { { itemId = 785, quantity = 1 }, { itemId = 2447, quantity = 1 } } }
   env.ArtisanLogbookAPI.GetCrafts = function() return { crafts = { craft } } end
   env.ArtisanLogbookAPI.GetCraft = function() return craft end
-  env.SlashCmdList.ARTISANLOGBOOKDEBUG()
+  env.ArtisanLogbookManagement.ToggleInspector()
   local window = addon.debugWindow
   window:Section("Crafts")
   local readable = os.date("%Y-%m-%d %H:%M:%S", stamp)
@@ -643,7 +644,7 @@ test("layout stays inside the window at minimum, default and large sizes", funct
     assert(ledger:SubmitCraft(2331, 1, false))
     assert(ledger:RecordResult({ operationID = index, itemID = 2455, quantity = 1 }))
   end
-  env.SlashCmdList.ARTISANLOGBOOKDEBUG()
+  env.ArtisanLogbookManagement.ToggleInspector()
   local window = addon.debugWindow
   assert(window:GetWidth() == 720 and window:GetHeight() == 520)
   local function inside(frame, area)
