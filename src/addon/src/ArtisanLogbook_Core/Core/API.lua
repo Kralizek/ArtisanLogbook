@@ -1442,6 +1442,9 @@ function API.GetDiagnostics()
       knowledgeDiagnostic = addon.lastRecipeOutputDiagnostic,
       maintenanceDiagnostic = addon.lastMaintenanceDiagnostic,
     },
+    lifecycle = copyDiagnosticFields(addon.activation, {
+      "source", "degraded", "operation", "recipeId", "count", "loadMilliseconds", "at",
+    }),
   }
 end
 

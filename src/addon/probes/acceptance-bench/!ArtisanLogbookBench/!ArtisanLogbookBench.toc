@@ -1,0 +1,5 @@
+## Interface: 0
+## Title: Artisan Logbook acceptance bench
+## Notes: Disposable timing and memory recorder for issue #106 acceptance. Not part of Artisan Logbook.
+## SavedVariables: ArtisanLogbookBenchDB
+Bench.lua

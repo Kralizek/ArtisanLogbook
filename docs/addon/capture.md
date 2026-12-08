@@ -110,7 +110,8 @@ earlier crafts; this does not prove native getter readiness at each request.
 
 ### Deploy and test Core + Tracer in game
 
-Core now includes the standalone **`/al_debug`** [diagnostics inspector](diagnostics.md).
+Core now includes the standalone **`/al_debug`** [diagnostics inspector](diagnostics.md);
+the always-loaded Loader owns the command and activates Core first.
 Use Capabilities/Diagnostics, select the latest Crafts row, and open its session
 without `/dump` or production UI. Raw View includes the public reagent
 and correlated request data; Copy/Export pages work independently of chat.
@@ -268,19 +269,20 @@ From the repository root, with Lua 5.1, ZIP, and unzip available:
 bash src/addon/scripts/package.sh
 ```
 
-Addon CI stamps all three TOC versions as `0.0.0-dev-<short commit SHA>` before
+Addon CI stamps all four TOC versions as `0.0.0-dev-<short commit SHA>` before
 packaging. The local deployment script copies these artifacts unchanged; release
-packaging retains its separately calculated release version. On successful UI
-initialization, chat announces that Artisan Logbook loaded and displays its TOC
-version.
+packaging retains its separately calculated release version. When the
+load-on-demand UI first initializes, chat announces that Artisan Logbook loaded
+and displays its TOC version.
 
-This runs the addon tests and produces individual Core, UI, and Tracer archives,
-plus `ArtisanLogbook-Bundle.zip`, in `src/addon/dist/`. Extract the bundle's
-sibling `ArtisanLogbook_Core`, `ArtisanLogbook`, and `ArtisanLogbook_Tracer`
-folders into the live client's `_retail_/Interface/AddOns/`, or install the
+This runs the addon tests and produces individual Core (with the Loader), UI,
+and Tracer archives, plus `ArtisanLogbook-Bundle.zip`, in `src/addon/dist/`.
+Extract the bundle's sibling `ArtisanLogbook_Loader`, `ArtisanLogbook_Core`,
+`ArtisanLogbook`, and `ArtisanLogbook_Tracer` folders into the live client's `_retail_/Interface/AddOns/`, or install the
 individual archives. Core's TOC must be at
 `Interface/AddOns/ArtisanLogbook_Core/ArtisanLogbook_Core.toc`; the UI requires
-Core, while Tracer integrates with Core optionally. Restart the client after the first installation.
+Core, while Tracer optionally depends on the Loader and attaches to Core when it
+is activated. Restart the client after the first installation.
 Enable **Artisan Logbook** for production capture and UI. **Artisan Logbook
 Tracer** is optional and its TOC sets `DefaultState: disabled`; enable it
 explicitly in the AddOns list before using `/al_trace`. Core and the UI continue

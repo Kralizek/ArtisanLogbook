@@ -190,6 +190,12 @@ environment.GetRealmName = function() return "TestRealm" end
 environment.GetRealmID = function() return 12 end
 environment.GetCurrentRegion = function() return 3 end
 environment.C_AddOns = { GetAddOnMetadata = function() return "0.1.0-tracer" end }
+environment.loadedAddOns = {}
+environment.C_AddOns.IsAddOnLoaded = function(name) return environment.loadedAddOns[name] == true end
+environment.C_AddOns.LoadAddOn = function(name)
+  if environment.loadedAddOns[name] then return true end
+  return false, "MISSING"
+end
 environment.RAID_CLASS_COLORS = { MAGE = { r = .2, g = .5, b = 1, colorStr = "ff3399ff" } }
 environment.GetItemIcon = function() return "Interface\\Icons\\INV_Misc_Gem_01" end
 environment.WOW_PROJECT_ID = 1
@@ -217,6 +223,7 @@ end
 
 local coreRoot = arg[1] or "src/ArtisanLogbook_Core"
 local uiRoot = arg[2] or "src/ArtisanLogbook"
+environment.loaderRoot = arg[4] or "src/ArtisanLogbook_Loader"
 local function load(root, name, afterFile)
   local namespace = {}
   for line in io.lines(root .. "/" .. name .. ".toc") do
@@ -539,12 +546,14 @@ local function reload(database, afterFile)
   local frameStart = #frames
   local reloaded = load(coreRoot, "ArtisanLogbook_Core", afterFile)
   local frame = frames[frameStart + 1]
+  environment.loadedAddOns.ArtisanLogbook_Core = true
   frame.scripts.OnEvent(frame, "ADDON_LOADED", "ArtisanLogbook_Core")
   return reloaded
 end
 
 local function loadUI()
   local frameStart = #frames
+  environment.loadedAddOns.ArtisanLogbook = true
   local ui = load(uiRoot, "ArtisanLogbook")
   local frame
   for index = frameStart + 1, #frames do
@@ -566,6 +575,23 @@ local function loadUI()
       "Unexpected UI initialization failure: " .. tostring(notices[#notices]))
   end
   return ui
+end
+
+-- The always-loaded loader owns slash commands, the minimap button and craft notifications.
+-- Its submission hooks are kept apart from Core's single-slot hook fixture.
+function environment.LoadTestLoader(settings)
+  local savedHooks = environment.hooksecurefunc
+  local loaderHooks = {}
+  environment.hooksecurefunc = function(_, name, callback) loaderHooks[name] = callback end
+  environment.ArtisanLogbookLoaderSettings = settings
+  local frameStart = #frames
+  local namespace = load(environment.loaderRoot, "ArtisanLogbook_Loader")
+  local frame = frames[frameStart + 1]
+  frame.scripts.OnEvent(frame, "ADDON_LOADED", "ArtisanLogbook_Loader")
+  environment.hooksecurefunc = savedHooks
+  namespace.public.RegisterSubmissionHandler = nil
+  namespace.frame, namespace.hooks = frame, loaderHooks
+  return namespace
 end
 
 local maintenance = reload(nil)
@@ -1109,6 +1135,7 @@ environment.GetProfessionInfo = function(index)
 end
 local uiCore = reload(nil)
 local uiLedger = uiCore.ledger
+environment.testLoader = environment.LoadTestLoader(nil)
 local savedAPI = environment.ArtisanLogbookAPI
 environment.ArtisanLogbookAPI = nil
 assert(not loadUI().productionWindow)
@@ -1583,9 +1610,9 @@ assert(activity[2].tooltip:find("Gemdust", 1, true) and
 assert(#UI.Activity({ recipe = { name = "Potion", maxQuality = 5 },
   outputItem = { name = "Potion" }, outputQuality = 0, multicraftBonus = 0,
   concentrationSpent = 0, reagents = {} }) == 0)
-assert(#UI.CraftHighlights({ concentrationSpent = 0, multicraftBonus = 0,
+assert(#environment.testLoader.CraftHighlights({ concentrationSpent = 0, multicraftBonus = 0,
   hasIngenuityProc = false, reagents = { { returnedQuantity = 0 } } }) == 0)
-local highlights = table.concat(UI.CraftHighlights({ concentrationSpent = 323,
+local highlights = table.concat(environment.testLoader.CraftHighlights({ concentrationSpent = 323,
   multicraftBonus = 4, hasIngenuityProc = true, ingenuityRefund = 162,
   reagents = { { returnedQuantity = 4 }, { returnedQuantity = 0 } } }), "; ")
 assert(highlights == "Concentration 323; Multicraft +4; Ingenuity +162; Returned material units: 4")
@@ -1823,7 +1850,7 @@ launcher.scripts.OnDragStart(launcher)
 assert(launcher.scripts.OnUpdate)
 launcher.scripts.OnUpdate(launcher)
 launcher.scripts.OnDragStop(launcher)
-assert(environment.ArtisanLogbookUISettings.minimapAngle == 0 and launcher.scripts.OnUpdate == nil)
+assert(environment.ArtisanLogbookLoaderSettings.minimapAngle == 0 and launcher.scripts.OnUpdate == nil)
 assert(math.abs(launcher.x - 72) < 0.01 and math.abs(launcher.y) < 0.01)
 launcher.scripts.OnClick()
 assert(not uiWindow:IsShown())
@@ -1955,7 +1982,7 @@ environment.C_Item = { GetItemInfo = function(id)
   assert(id == 123)
   return "Potion", cachedItemLink
 end }
-uiAddon.NotifyCraft({ outputItem = { id = 123, name = "Potion" }, outputQuantity = 3,
+environment.testLoader.NotifyCraft({ outputItem = { id = 123, name = "Potion" }, outputQuantity = 3,
   recipe = { name = "Potion recipe" },
   multicraftBonus = 2, hasIngenuityProc = true, ingenuityRefund = 10,
   reagents = { { returnedQuantity = 3 } } })
@@ -1963,7 +1990,7 @@ assert(#notices == noticeCount + 1 and notices[#notices] ==
   "|cffffd100Artisan Logbook:|r Crafted " .. cachedItemLink ..
   "x3 from Potion recipe (Multicraft +2; Ingenuity +10; Returned material units: 3)")
 environment.C_Item.GetItemInfo = function() return nil end
-uiAddon.NotifyCraft({ outputItem = { id = 123, name = "Potion" }, outputQuantity = 1,
+environment.testLoader.NotifyCraft({ outputItem = { id = 123, name = "Potion" }, outputQuantity = 1,
   recipe = { name = "Potion recipe" } })
 assert(notices[#notices] ==
   "|cffffd100Artisan Logbook:|r Crafted |Hitem:123|h[Potion]|hx1 from Potion recipe")
@@ -1971,7 +1998,7 @@ do
 local savedPopupShow = environment.StaticPopup_Show
 local popups = {}
 environment.StaticPopup_Show = function(name, text) popups[#popups + 1] = { name = name, text = text } end
-uiAddon.NotifyCraft({ outputItem = { id = 123, name = "Potion" }, outputQuantity = 1 })
+environment.testLoader.NotifyCraft({ outputItem = { id = 123, name = "Potion" }, outputQuantity = 1 })
 -- The first unknown craft opens a dialog; chat keeps only the ordinary craft line.
 assert(notices[#notices]:find("Unknown recipe", 1, true) and
   not notices[#notices]:find("recovery will be attempted after /reload", 1, true))
@@ -1985,9 +2012,9 @@ environment.ReloadUI = function() reloaded = true end
 unknownDialog.OnAccept()
 assert(reloaded)
 environment.ReloadUI = savedReloadUI
-uiAddon.NotifyCraft({ outputItem = { id = 124, name = "Second unknown output" }, outputQuantity = 1 })
+environment.testLoader.NotifyCraft({ outputItem = { id = 124, name = "Second unknown output" }, outputQuantity = 1 })
 assert(notices[#notices]:find("Second unknown output", 1, true) and #popups == 1)
-assert(uiAddon.UnknownCraftMessage({ recipe = { name = "Potion recipe" },
+assert(environment.testLoader.UnknownCraftMessage({ recipe = { name = "Potion recipe" },
   requestCorrelationReason = "ownership-quarantine" }):find("Until you reload", 1, true))
 environment.StaticPopup_Show = savedPopupShow
 end
@@ -4262,11 +4289,16 @@ print("PASS optional schema-v1 class and quality enrichment reuses historical di
   local again = reload(core.ledger.database)
   assert(again.ledger and environment.ArtisanLogbookManagement.Status().migratedFromSchemaVersion == nil)
   assert(#again.ledger.database.firstCraftRewards == 1 and #again.ledger.database.crafts == count + 2)
+  local noticesBeforeRejected = #notices
   local broken = dofile(fixturePath)
   broken.reagents[1].craftId = 999
   local rejected = reload(broken)
   assert(rejected.ledger == nil and environment.ArtisanLogbookDB == broken)
-  assert(rejected.ledgerError:find("migration failed", 1, true) and notices[#notices]:find("Ledger disabled", 1, true))
+  local ledgerDisabledReported = false
+  for index = noticesBeforeRejected + 1, #notices do
+    if notices[index]:find("Ledger disabled", 1, true) then ledgerDisabledReported = true end
+  end
+  assert(rejected.ledgerError:find("migration failed", 1, true) and ledgerDisabledReported)
   local expected = dofile(fixturePath)
   expected.reagents[1].craftId = 999
   assert(sameTable(broken, expected), "failed migration changed SavedVariables")
@@ -5786,6 +5818,7 @@ end)()
   assert(itemRequests[2454] == 1 and itemRequests[2452] == 1, "Core requests unnamed item data at startup")
   for id in pairs(itemRequests) do itemRequests[id] = nil end
   api = assert(environment.ArtisanLogbookAPI)
+  environment.LoadTestLoader({})
   local metadataFrameStart = #frames
   local loadedUI = loadUI()
   local window = assert(loadedUI.productionWindow)

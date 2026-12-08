@@ -19,7 +19,9 @@ for correlation, ambiguity, migration, measurement coverage and retention.
 ## SavedVariables and Versions
 
 `ArtisanLogbookDB` is account-wide SavedVariables for durable facts.
-`ArtisanLogbook_Core` owns `ArtisanLogbookDB`; optional
+`ArtisanLogbook_Core` owns `ArtisanLogbookDB`. Core is load-on-demand: a
+session in which it is never [activated](lazy-loading.md) leaves the saved file
+unchanged and records no session. Optional
 `ArtisanLogbook_Tracer` owns the independent bounded `ArtisanLogbookTraceDB`.
 The UI requires Core; Tracer uses Core optionally. Core and the production UI do
 not require Tracer. These Lua tables are private persistence, not supported in-game
@@ -773,9 +775,10 @@ verified runtime realm and character of the same GUID, provided exactly one
 such realm exists in that project and region and no known realm name or class
 contradicts it. Otherwise the session-scoped fallback is kept.
 
-The session is created at `ADDON_LOADED`, when the realm can still be
-unreadable. At `PLAYER_LOGIN` and later `PLAYER_ENTERING_WORLD`, Core retries
-the same identity rules. If they now produce a runtime (or verified) realm, the
+The session is created when Core is activated, with the loader's login time as
+`startedAt`. If the player is already logged in, identity is resolved
+immediately. While the realm is unreadable, Core retries the same identity rules
+at `PLAYER_LOGIN` and later `PLAYER_ENTERING_WORLD`. If they now produce a runtime (or verified) realm, the
 current session is repointed to it and its own `unresolved:session:<id>` realm
 and character rows are removed. This happens only while nothing references them:
 no pending craft, request, craft, series or reward of that session or character.

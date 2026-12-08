@@ -195,9 +195,19 @@ lifecycle:SetScript("OnEvent", function(_, event, loadedName)
     return
   end
   registerEvents(_G)
-  local registered, reason = addon.RegisterCoreObserver()
-  addon.capabilities.coreObserver = registered
-  if not registered then addon.Notify("Core diagnostic observer unavailable: " .. tostring(reason)) end
+  local function attachCoreObserver()
+    local registered, reason = addon.RegisterCoreObserver()
+    addon.capabilities.coreObserver = registered
+    if not registered then addon.Notify("Core diagnostic observer unavailable: " .. tostring(reason)) end
+  end
+  local loader = ArtisanLogbookLoader
+  -- Core is demand-loaded; attach when the loader reports it ready, including its activation.
+  if type(ArtisanLogbookAPI) ~= "table" and type(loader) == "table" and type(loader.OnCoreReady) == "function" then
+    addon.capabilities.coreObserver = false
+    loader.OnCoreReady(attachCoreObserver)
+  else
+    attachCoreObserver()
+  end
   local probesOK, probeError = pcall(addon.RegisterDiagnosticProbes, _G, addon.Emit, function()
     return addon.recorder ~= nil and addon.recorder.recording and addon.recorder.verbose == true
   end)

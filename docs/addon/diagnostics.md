@@ -1,6 +1,8 @@
 # Core diagnostics inspector
 
-`/al_debug` toggles **Artisan Logbook - Diagnostics**. Enable Core; neither
+`/al_debug` toggles **Artisan Logbook - Diagnostics**. The command belongs to the
+always-loaded Loader, which activates Core first and then calls
+`ArtisanLogbookManagement.ToggleInspector()`. Enable the Loader and Core; neither
 production UI nor Tracer is required. This is a read-only developer tool, not
 another crafting UI. It works alongside `/al_trace` and does not replace `/dump`.
 It does not repair recipes, clear history, modify retention, change
@@ -172,7 +174,7 @@ Live-client and UIForever visual validation have **not been run**. The simulator
 requires importing addon code into a third-party site; that transfer was not
 performed. A live acceptance session is still required on both clients:
 
-1. Deploy Core (`-Flavor Forever -Addon Core` for Forever), leave production UI
+1. Deploy Core and the Loader (`-Flavor Forever -Addon Core` for Forever), leave production UI
    and Tracer disabled, reload, and confirm `/al_debug` opens once without errors.
 2. Drag, resize to the minimum, scroll, and close/reopen using the command,
    Escape and X (click X directly, including right after dragging the title). Confirm no chat spam. Move/resize and reload to check geometry.

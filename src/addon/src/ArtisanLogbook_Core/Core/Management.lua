@@ -22,7 +22,13 @@ function management.Status()
     operationOwnershipUncertain = ledger.operationOwnershipUncertain == true,
     authoritativeCaptureSuspended = ledger.operationOwnershipUncertain == true or
       ledger.requestAmbiguous == true or ledger.ambiguousRecipe == true,
+    activationSource = addon.activation and addon.activation.source,
+    degradedActivation = addon.activation and addon.activation.degraded == true or false,
   }
+end
+
+function management.Activate(trigger)
+  return addon.Activate(trigger)
 end
 
 function management.CurrentCharacter()

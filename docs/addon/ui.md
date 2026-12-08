@@ -1,8 +1,12 @@
 # Production UI
 
 `/al` and `/artisanlogbook` open Artisan Logbook. The draggable minimap book
-toggles the same window. Its angle, recipe pins, and ignored-reagent preferences
-belong to `ArtisanLogbookUISettings`, never Core. Core owns the separate
+toggles the same window. The commands, minimap book (angle in
+`ArtisanLogbookLoaderSettings`) and craft notifications belong to the
+always-loaded `ArtisanLogbook_Loader`, which loads Core and then this
+load-on-demand UI when the logbook is first opened; see [lazy loading](lazy-loading.md).
+Recipe pins and ignored-reagent preferences belong to `ArtisanLogbookUISettings`,
+never Core. Core owns the separate
 capture and public API; the optional, default-disabled Tracer addon provides
 `/al_trace`. Its raw export is not a portable craft export.
 

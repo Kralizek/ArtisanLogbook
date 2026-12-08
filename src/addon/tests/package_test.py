@@ -32,11 +32,16 @@ class PackageTests(unittest.TestCase):
                 run = self.package(row["id"])
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                 suffix = "" if row["id"] == "retail" else f"-{row['id']}"
-                addons = ["ArtisanLogbook", "ArtisanLogbook_Core", "ArtisanLogbook_Tracer"]
-                for prefix in [*addons, "ArtisanLogbook-Bundle"]:
+                addons = ["ArtisanLogbook", "ArtisanLogbook_Core", "ArtisanLogbook_Loader", "ArtisanLogbook_Tracer"]
+                contents = {
+                    "ArtisanLogbook": ["ArtisanLogbook"],
+                    "ArtisanLogbook_Core": ["ArtisanLogbook_Core", "ArtisanLogbook_Loader"],
+                    "ArtisanLogbook_Tracer": ["ArtisanLogbook_Tracer"],
+                    "ArtisanLogbook-Bundle": addons,
+                }
+                for prefix, expected in contents.items():
                     with zipfile.ZipFile(ROOT / f"src/addon/dist/{prefix}{suffix}.zip") as archive:
                         self.assertIsNone(archive.testzip())
-                        expected = addons if prefix == "ArtisanLogbook-Bundle" else [prefix]
                         self.assertEqual({name.split("/")[0] for name in archive.namelist()}, set(expected))
                         for addon in expected:
                             toc = archive.read(f"{addon}/{addon}.toc").decode()
@@ -44,7 +49,8 @@ class PackageTests(unittest.TestCase):
                             self.assertEqual(toc.count("## Interface:"), 1)
                             self.assertIn(f"## X-ArtisanLogbook-Flavor: {row['id']}\n", toc)
                             if addon == "ArtisanLogbook_Tracer":
-                                self.assertIn("## OptionalDeps: ArtisanLogbook_Core", toc)
+                                self.assertIn("## OptionalDeps: ArtisanLogbook_Loader", toc)
+                                self.assertNotIn("## LoadOnDemand:", toc)
                                 self.assertNotIn("## RequiredDeps:", toc)
                                 self.assertIn("## DefaultState: disabled", toc)
                             if addon == "ArtisanLogbook_Core":
@@ -52,8 +58,17 @@ class PackageTests(unittest.TestCase):
                                 self.assertIn("Diagnostics/Window.lua", toc)
                                 self.assertIn("## SavedVariables: ArtisanLogbookDB, ArtisanLogbookDebugSettings", toc)
                                 self.assertNotIn("## RequiredDeps:", toc)
+                                self.assertIn("## LoadOnDemand: 1\n", toc)
                                 self.assertIn(f"{addon}/Diagnostics/Format.lua", archive.namelist())
                                 self.assertIn(f"{addon}/Diagnostics/Window.lua", archive.namelist())
+                            if addon == "ArtisanLogbook":
+                                self.assertIn("## LoadOnDemand: 1\n", toc)
+                                self.assertIn("## RequiredDeps: ArtisanLogbook_Core\n", toc)
+                            if addon == "ArtisanLogbook_Loader":
+                                self.assertIn("## SavedVariables: ArtisanLogbookLoaderSettings\n", toc)
+                                self.assertNotIn("## LoadOnDemand:", toc)
+                                self.assertNotIn("Deps:", toc)
+                                self.assertIn(f"{addon}/Loader.lua", archive.namelist())
 
     def test_wrong_suffix_and_unconfigured_flavor_are_rejected_without_overwriting(self):
         run = self.package("retail")

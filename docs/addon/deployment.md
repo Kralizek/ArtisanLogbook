@@ -4,7 +4,7 @@ This guide is for testers, maintainers, and anyone installing outside the normal
 
 ## Addon layout
 
-The combined bundle contains `ArtisanLogbook_Core`, `ArtisanLogbook` (the UI), and the optional `ArtisanLogbook_Tracer`. Core and UI are required for the normal browsing experience; Tracer is disabled by default. The three components share a version and release tag.
+The combined bundle contains `ArtisanLogbook_Loader`, `ArtisanLogbook_Core`, `ArtisanLogbook` (the UI), and the optional `ArtisanLogbook_Tracer`. The Loader is always loaded; Core and UI are load-on-demand and start when a profession or the logbook is opened (see [lazy loading](lazy-loading.md)). Loader, Core and UI are required for the normal browsing experience; Tracer is disabled by default. The components share a version and release tag. The `ArtisanLogbook_Core` archive contains both Core and the Loader, so installing it alone records crafts.
 
 The addon stores its crafting history in `ArtisanLogbookDB`; UI preferences and diagnostic recorder data are separate. Back up SavedVariables before experimenting with development builds.
 
@@ -27,14 +27,18 @@ ADDON_FLAVOR=forever bash src/addon/scripts/package.sh
 ## Local Windows deployment
 
 The engineering deployment script `scripts/Deploy-WowAddon.ps1` deploys **all configured
-client flavors** and **all three addons** when called without selectors. Both
+client flavors** and **all addons** when called without selectors. The `Core` selector installs
+`ArtisanLogbook_Core` and, for load-on-demand builds, `ArtisanLogbook_Loader`.
+When rolling back to a pre-Loader build, exit WoW and remove the leftover Loader
+folder from `Interface/AddOns` before relaunching; deployment only copies the selected
+addon folders. Both
 `-Flavor` and `-Addon` accept one or more comma-separated values:
 
 ```powershell
-.\scripts\Deploy-WowAddon.ps1                                  # Retail + Forever; Core + UI + Tracer
+.\scripts\Deploy-WowAddon.ps1                                  # Retail + Forever; Loader + Core + UI + Tracer
 .\scripts\Deploy-WowAddon.ps1 -Flavor Retail                   # All addons on Retail
 .\scripts\Deploy-WowAddon.ps1 -Flavor Forever                  # All addons on Forever
-.\scripts\Deploy-WowAddon.ps1 -Addon Core                      # Core on all flavors
+.\scripts\Deploy-WowAddon.ps1 -Addon Core                      # Core and Loader on all flavors
 .\scripts\Deploy-WowAddon.ps1 -Addon Core,UI                   # Core and UI on all flavors
 .\scripts\Deploy-WowAddon.ps1 -Flavor Retail,Forever -Addon UI,Tracer
 ```

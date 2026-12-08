@@ -17,19 +17,20 @@ For a normal Retail installation, install the **combined Artisan Logbook bundle*
 
 | Addon | Purpose |
 | --- | --- |
-| `ArtisanLogbook_Core` | Captures crafting events and stores history |
-| `ArtisanLogbook` | In-game browser and statistics UI; requires Core |
+| `ArtisanLogbook_Loader` | Small always-loaded starter: slash commands, minimap button and craft notifications |
+| `ArtisanLogbook_Core` | Captures crafting events and stores history; starts when you open a profession or the logbook |
+| `ArtisanLogbook` | In-game browser and statistics UI; requires Core and loads when first opened |
 | `ArtisanLogbook_Tracer` | Optional diagnostic recorder; disabled by default |
 
 Open the in-game browser with `/al` or `/artisanlogbook`.
 
-If installing separately, enable **Core and UI**. Tracer is not needed for normal gameplay. See [installation and supported game clients](docs/addon/deployment.md) for manual, local, and flavor-specific installation details.
+If installing separately, enable **Loader, Core and UI**. The Core archive includes the Loader. Tracer is not needed for normal gameplay. See [installation and supported game clients](docs/addon/deployment.md) for manual, local, and flavor-specific installation details.
 
 ## Other tools
 
 The optional [Companion CLI](src/companion/README.md) imports SavedVariables snapshots into a separate local DuckDB history database. It does not replace the in-game browser.
 
-Core also exposes a developer-only read-only inspector with `/al_debug`. See [diagnostics](docs/addon/diagnostics.md) if you are troubleshooting capture.
+Core also provides a developer-only read-only inspector, opened with `/al_debug`. See [diagnostics](docs/addon/diagnostics.md) if you are troubleshooting capture.
 
 ## Documentation
 
