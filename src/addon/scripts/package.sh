@@ -44,6 +44,7 @@ fi
 cd "$addon_root"
 if [[ "$skip_tests" == false ]]; then
 	"$lua_bin" tests/lazy_loading_probe_test.lua "$addon_root/probes/lazy-loading"
+	"$lua_bin" tests/acceptance_bench_test.lua "$addon_root/probes/acceptance-bench"
 	"$lua_bin" tests/trace_test.lua "$tracer_root" "$addon_root/tests"
 	"$lua_bin" tests/probes_test.lua "$tracer_root" "$addon_root/tests"
 	"$lua_bin" tests/tracer_compatibility_test.lua "$tracer_root"

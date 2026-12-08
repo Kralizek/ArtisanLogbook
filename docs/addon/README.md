@@ -16,5 +16,6 @@ The [Artisan Logbook addon](../../README.md) records crafting activity in World 
 - [Public Lua API](lua-api.md) — projections and callbacks.
 - [Diagnostics inspector](diagnostics.md) — `/al_debug` and troubleshooting.
 - [Lazy loading](lazy-loading.md) — Loader, activation, degraded fallback, live evidence and manual acceptance.
+- [Lazy-loading acceptance](lazy-loading-acceptance.md) — step-by-step production live acceptance and eager-versus-lazy measurement protocol.
 
 For build and test commands, see [CONTRIBUTING](../../CONTRIBUTING.md).

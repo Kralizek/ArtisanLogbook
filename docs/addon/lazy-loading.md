@@ -127,9 +127,13 @@ production build.
 
 ## Manual acceptance
 
-Install the Retail or Forever bundle into a test installation with a copy of a
-representative ledger. Keep Tracer enabled for capture checks and export its
-trace for comparison. Use these commands:
+The step-by-step [production acceptance protocol](lazy-loading-acceptance.md)
+details deployment, evidence, pass/fail criteria and eager-versus-lazy
+measurements with the disposable
+[acceptance bench](../../src/addon/probes/acceptance-bench/README.md). In
+summary, install the Retail or Forever bundle into a test installation with a
+copy of a representative ledger. Keep Tracer enabled for capture checks and
+export its trace for comparison. Use these commands:
 
 ```lua
 /dump ArtisanLogbookLoader.Status()
@@ -139,7 +143,7 @@ trace for comparison. Use these commands:
 
 | Area | Check |
 | --- | --- |
-| Non-crafting session | Log in, play, `/reload` and log out without professions. Core and UI stay unloaded; `ArtisanLogbook.lua` SavedVariables are byte-identical; no chat output. |
+| Non-crafting session | Log in, play, `/reload` and log out without professions. Core and UI stay unloaded; `ArtisanLogbook_Core.lua` (ledger) and `ArtisanLogbook.lua` (UI settings) SavedVariables are byte-identical; no chat output. |
 | Direct logbook | `/al` and the minimap button load Core then UI and open the window; repeated use toggles it. `/al_debug` opens the inspector without the UI. |
 | Native profession | Open a profession from the spellbook or action bar. Status shows `trigger = "profession-window"`, not degraded. The first craft, single and batch, has its request, inputs and quote, and matches an eager build's record for the same craft. A notification appears without loading the UI. |
 | TSM | Open TSM's crafting window first in a fresh session; craft single and batch. Activation is `profession-window` and the first craft is complete. |
