@@ -200,18 +200,15 @@ public sealed class HistoryStoreConcurrencyTests
             }
         };
         Assert.That(store.Write(Observation(0)).IsSuccessful, Is.True);
+        using ManualResetEventSlim shutdown = new();
+        using CancellationTokenRegistration shutdownRegistration = ObserveShutdown(store, shutdown);
         Task<CraftObservation?> read = Task.Run(() => store.Read(Observation(0).Identity));
         Task? dispose = null;
         try
         {
             Wait(entered);
             dispose = asynchronous ? store.DisposeAsync().AsTask() : Task.Run(store.Dispose);
-            Assert.That(SpinWait.SpinUntil(() =>
-            {
-                try { _ = store.SchemaVersion; return false; }
-                catch (ObjectDisposedException) { return true; }
-                catch (OperationCanceledException) { return true; }
-            }, Timeout), Is.True);
+            Wait(shutdown);
             Assert.That(dispose.IsCompleted, Is.False);
             Assert.Throws<ObjectDisposedException>(() => store.ReadAll());
             Assert.Throws<ObjectDisposedException>(() => store.Write(Observation(1)));
@@ -235,6 +232,8 @@ public sealed class HistoryStoreConcurrencyTests
         Store store = new(_path);
         using ManualResetEventSlim writing = new();
         using ManualResetEventSlim release = new();
+        using ManualResetEventSlim shutdown = new();
+        using CancellationTokenRegistration shutdownRegistration = ObserveShutdown(store, shutdown);
         Task<CraftHistoryBatchWriteResult> import = Task.Run(() => store.WriteBatch(new(
             new HistoryStorePerformanceTests.PausedImport([Observation(0), Observation(1)], () =>
             {
@@ -246,12 +245,7 @@ public sealed class HistoryStoreConcurrencyTests
         {
             Wait(writing);
             dispose = asynchronous ? store.DisposeAsync().AsTask() : Task.Run(store.Dispose);
-            Assert.That(SpinWait.SpinUntil(() =>
-            {
-                try { _ = store.SchemaVersion; return false; }
-                catch (ObjectDisposedException) { return true; }
-                catch (OperationCanceledException) { return true; }
-            }, Timeout), Is.True);
+            Wait(shutdown);
             Assert.Throws<ObjectDisposedException>(() => store.ReadAll());
             Assert.That(dispose.IsCompleted, Is.False);
         }
@@ -265,6 +259,10 @@ public sealed class HistoryStoreConcurrencyTests
         using Store reopened = new(_path);
         Assert.That(reopened.ReadAll(), Is.Empty);
     }
+
+    // Register before disposal so the test does not race a SQL probe against native cancellation.
+    private static CancellationTokenRegistration ObserveShutdown(Store store, ManualResetEventSlim shutdown) =>
+        store.ReadHistorySnapshot((_, token) => token.Register(shutdown.Set));
 
     [Test]
     public void FailedReadRollsBackReleasesAdmissionAndAllowsShutdown()
