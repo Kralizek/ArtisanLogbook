@@ -12,99 +12,129 @@ using Store = ArtisanLogbook.HistoryStore.HistoryStore;
 
 namespace ArtisanLogbook.Cli.Commands;
 
-/// <summary>Spectre binds a branch's options before selecting its default command, so sync options live here.</summary>
-public class SyncBranchSettings : DatabaseSettings
+/// <summary>Options shared by every provider's 'run' action; provider-specific options live on the provider's settings.</summary>
+public abstract class SyncRunSettings : DatabaseSettings
 {
     public const int MaximumTargetBatchMebibytes = 1024;
-
-    // A flag, not a provider value: Spectre would parse a value named 'onedrive' as the nested 'sync onedrive' branch.
-    [CommandOption("--onedrive")]
-    [Description("Synchronize through the connected personal OneDrive (see 'sync onedrive login') instead of --directory.")]
-    public bool OneDrive { get; init; }
-
-    [CommandOption("--directory <PATH>")]
-    [Description("Trusted shared synchronization directory (relative to the working directory). It must already exist.")]
-    public string? Directory { get; init; }
 
     [CommandOption("--target-batch-mib <MIB>")]
     [Description("Target archive size per published batch in MiB (default 8). A single larger record is still published.")]
     public int? TargetBatchMebibytes { get; init; }
 
     [CommandOption("--reinitialize")]
-    [Description("Create a new namespace marker in a previously used directory whose marker is missing.")]
+    [Description("Create a new namespace marker in a previously used location whose marker is missing.")]
     public bool Reinitialize { get; init; }
 
+    public override ValidationResult Validate() =>
+        TargetBatchMebibytes is < 1 or > MaximumTargetBatchMebibytes
+            ? ValidationResult.Error($"--target-batch-mib must be between 1 and {MaximumTargetBatchMebibytes}.")
+            : base.Validate();
+}
+
+public sealed class OneDriveRunSettings : SyncRunSettings
+{
     [CommandOption("--diagnostics")]
-    [Description("With --onedrive: print sanitized Microsoft Graph request diagnostics (no tokens, upload URLs or content).")]
+    [Description("Also print sanitized Microsoft Graph request diagnostics for this synchronization (no tokens, upload " +
+        "URLs or content). To probe the service without synchronizing, use 'sync onedrive diagnose'.")]
     public bool Diagnostics { get; init; }
 }
 
-public sealed class SyncSettings : SyncBranchSettings
+public sealed class DirectoryRunSettings : SyncRunSettings
 {
-    public override ValidationResult Validate()
+    [CommandArgument(0, "<PATH>")]
+    [Description("Trusted shared synchronization directory (relative to the working directory). It must already exist.")]
+    public string Path { get; init; } = "";
+
+    public override ValidationResult Validate() =>
+        string.IsNullOrWhiteSpace(Path) ? ValidationResult.Error("The shared synchronization directory PATH must not be empty.") : base.Validate();
+}
+
+public sealed class DirectoryStatusSettings : CommandSettings
+{
+    [CommandArgument(0, "<PATH>")]
+    [Description("Shared synchronization directory whose local state to show (relative to the working directory).")]
+    public string Path { get; init; } = "";
+
+    public override ValidationResult Validate() =>
+        string.IsNullOrWhiteSpace(Path) ? ValidationResult.Error("The shared synchronization directory PATH must not be empty.") : base.Validate();
+}
+
+public sealed class OneDriveSyncCommand(ApplicationPaths paths, IAnsiConsole console, OneDriveEnvironment oneDrive)
+    : AsyncCommand<OneDriveRunSettings>
+{
+    public override async Task<int> ExecuteAsync(CommandContext context, OneDriveRunSettings settings)
     {
-        if (OneDrive && Directory is not null)
-            return ValidationResult.Error("Choose one remote location: --directory <PATH> or --onedrive, not both.");
-        if (!OneDrive && string.IsNullOrWhiteSpace(Directory))
-            return ValidationResult.Error("Specify the shared synchronization directory with --directory <PATH>, or use --onedrive.");
-        if (TargetBatchMebibytes is < 1 or > MaximumTargetBatchMebibytes)
-            return ValidationResult.Error($"--target-batch-mib must be between 1 and {MaximumTargetBatchMebibytes}.");
-        if (Diagnostics && !OneDrive)
-            return ValidationResult.Error("--diagnostics applies only to --onedrive.");
-        return base.Validate();
+        string database = SyncRun.Database(paths, settings);
+        OneDriveDiagnosticsTrace? trace = settings.Diagnostics ? new() : null;
+        OneDriveAccessMode mode = OneDriveAccessMode.AppFolder;
+        return await SyncRun.RunAsync(console, async token =>
+        {
+            OneDriveConnection connection = oneDrive.Connections(paths).Load()
+                ?? throw new IOException("This installation is not connected to OneDrive. Run 'sync onedrive login' first.");
+            mode = connection.AccessMode;
+            // Silent acquisition only: synchronization never starts an interactive sign-in.
+            OneDriveAuthentication authentication = await oneDrive
+                .AuthenticateAsync(paths, connection.ClientId, token).ConfigureAwait(false);
+            using HttpClient http = oneDrive.HttpClient();
+            OneDriveStorage storage = oneDrive.Storage(http, authentication.ForAccount(connection.AccountId, connection.AccessMode),
+                paths, connection, trace is null ? null : trace.Add);
+            using Store store = new(database);
+            return await new SynchronizationService(store, storage, connection.LocationIdentity, paths.SynchronizationDirectory,
+                SyncRun.Options(settings)).SynchronizeAsync(token).ConfigureAwait(false);
+        }, () => trace?.Print(console, mode)).ConfigureAwait(false);
     }
 }
 
-public sealed class SyncCommand(ApplicationPaths paths, IAnsiConsole console, OneDriveEnvironment oneDrive)
-    : AsyncCommand<SyncSettings>
+public sealed class DirectorySyncCommand(ApplicationPaths paths, IAnsiConsole console) : AsyncCommand<DirectoryRunSettings>
 {
-    public override async Task<int> ExecuteAsync(CommandContext context, SyncSettings settings)
+    public override async Task<int> ExecuteAsync(CommandContext context, DirectoryRunSettings settings)
     {
-        string database = paths.ResolveDatabase(settings.Database);
+        string database = SyncRun.Database(paths, settings);
         string state = paths.SynchronizationDirectory;
         StringComparer comparer = InstallationDiscovery.PathComparer;
-        if (IsWithin(database, state, comparer) || IsWithin(database, paths.OneDriveDirectory, comparer)
+        string directory = paths.ResolveSource(settings.Path);
+        if (SyncRun.IsWithin(database, directory, comparer))
+            throw new IOException("Select a dedicated history database outside the synchronization directory and application state.");
+        if (SyncRun.IsWithin(directory, state, comparer) || SyncRun.IsWithin(state, directory, comparer)
+            || SyncRun.IsWithin(directory, paths.OneDriveDirectory, comparer))
+            throw new IOException("The shared synchronization directory must be separate from local synchronization state.");
+        return await SyncRun.RunAsync(console, async token =>
+        {
+            using Store store = new(database);
+            return await new SynchronizationService(store, new LocalDirectoryStorage(directory), directory, state,
+                SyncRun.Options(settings)).SynchronizeAsync(token).ConfigureAwait(false);
+        }).ConfigureAwait(false);
+    }
+}
+
+/// <summary>Provider-independent parts of one synchronization cycle: database guards, outcome reporting and exit codes.</summary>
+internal static class SyncRun
+{
+    public static string Database(ApplicationPaths paths, SyncRunSettings settings)
+    {
+        string database = paths.ResolveDatabase(settings.Database);
+        StringComparer comparer = InstallationDiscovery.PathComparer;
+        if (IsWithin(database, paths.SynchronizationDirectory, comparer) || IsWithin(database, paths.OneDriveDirectory, comparer)
             || comparer.Equals(paths.SettingsFile, database) || comparer.Equals(paths.ApplicationStateDatabase, database))
             throw new IOException("Select a dedicated history database outside the synchronization directory and application state.");
+        return database;
+    }
 
+    public static SynchronizationOptions Options(SyncRunSettings settings) => new()
+    {
+        TargetBatchBytes = (settings.TargetBatchMebibytes ?? 8) * 1024L * 1024L,
+        ReinitializeStorage = settings.Reinitialize
+    };
+
+    /// <param name="finished">Runs after the attempt and before the summary, whether or not it succeeded.</param>
+    public static async Task<int> RunAsync(IAnsiConsole console, Func<CancellationToken, Task<SyncSummary>> synchronize,
+        Action? finished = null)
+    {
         using HistoryTransferCancellation cancellation = new();
-        SynchronizationOptions options = new()
-        {
-            TargetBatchBytes = (settings.TargetBatchMebibytes ?? 8) * 1024L * 1024L,
-            ReinitializeStorage = settings.Reinitialize
-        };
         SyncSummary summary;
-        OneDriveDiagnosticsTrace? trace = settings.Diagnostics ? new() : null;
-        OneDriveAccessMode mode = OneDriveAccessMode.AppFolder;
         try
         {
-            if (settings.OneDrive)
-            {
-                OneDriveConnection connection = oneDrive.Connections(paths).Load()
-                    ?? throw new IOException("This installation is not connected to OneDrive. Run 'sync onedrive login' first.");
-                mode = connection.AccessMode;
-                // Silent acquisition only: synchronization never starts an interactive sign-in.
-                OneDriveAuthentication authentication = await oneDrive
-                    .AuthenticateAsync(paths, connection.ClientId, cancellation.Token).ConfigureAwait(false);
-                using HttpClient http = oneDrive.HttpClient();
-                OneDriveStorage storage = oneDrive.Storage(http, authentication.ForAccount(connection.AccountId, connection.AccessMode), paths, connection,
-                    trace is null ? null : trace.Add);
-                using Store store = new(database);
-                summary = await new SynchronizationService(store, storage, connection.LocationIdentity, state, options)
-                    .SynchronizeAsync(cancellation.Token).ConfigureAwait(false);
-            }
-            else
-            {
-                string directory = paths.ResolveSource(settings.Directory!);
-                if (IsWithin(database, directory, comparer))
-                    throw new IOException("Select a dedicated history database outside the synchronization directory and application state.");
-                if (IsWithin(directory, state, comparer) || IsWithin(state, directory, comparer)
-                    || IsWithin(directory, paths.OneDriveDirectory, comparer))
-                    throw new IOException("The shared synchronization directory must be separate from local synchronization state.");
-                using Store store = new(database);
-                summary = await new SynchronizationService(store, new LocalDirectoryStorage(directory), directory, state, options)
-                    .SynchronizeAsync(cancellation.Token).ConfigureAwait(false);
-            }
+            summary = await synchronize(cancellation.Token).ConfigureAwait(false);
         }
         catch (InvalidDataException exception)
         {
@@ -114,10 +144,10 @@ public sealed class SyncCommand(ApplicationPaths paths, IAnsiConsole console, On
         }
         finally
         {
-            trace?.Print(console, mode);
+            finished?.Invoke();
         }
 
-        Print(summary);
+        Print(console, summary);
         return summary.Outcome switch
         {
             SyncOutcome.Completed => ExitCodes.Success,
@@ -126,7 +156,7 @@ public sealed class SyncCommand(ApplicationPaths paths, IAnsiConsole console, On
         };
     }
 
-    private void Print(SyncSummary summary)
+    private static void Print(IAnsiConsole console, SyncSummary summary)
     {
         console.WriteLine(summary.Outcome switch
         {
@@ -156,33 +186,8 @@ public sealed class SyncCommand(ApplicationPaths paths, IAnsiConsole console, On
             console.WriteLine($"Warning: {warning}");
     }
 
-    private static bool IsWithin(string path, string directory, StringComparer comparer)
+    public static void PrintStatus(IAnsiConsole console, SyncStatus status)
     {
-        string relative = Path.GetRelativePath(directory, path);
-        return comparer.Equals(relative, ".")
-            || (!relative.StartsWith("..", StringComparison.Ordinal) && !Path.IsPathRooted(relative)
-                && comparer.Equals(Path.Combine(directory, relative), path));
-    }
-}
-
-public sealed class SyncStatusSettings : SyncBranchSettings
-{
-    public override ValidationResult Validate() =>
-        Directory is not null || Database is not null || TargetBatchMebibytes is not null || Reinitialize || OneDrive || Diagnostics
-            ? ValidationResult.Error("sync status reads local synchronization state only and accepts no options.")
-            : ValidationResult.Success();
-}
-
-public sealed class SyncStatusCommand(ApplicationPaths paths, IAnsiConsole console) : Command<SyncStatusSettings>
-{
-    public override int Execute(CommandContext context, SyncStatusSettings settings)
-    {
-        SyncStatus status = SynchronizationService.ReadStatus(paths.SynchronizationDirectory);
-        if (status.DeviceId is null)
-        {
-            console.WriteLine("This installation has not synchronized yet.");
-            return ExitCodes.Success;
-        }
         console.WriteLine($"Device: {status.DeviceId}.");
         foreach (SyncStorageBinding location in status.Locations)
             console.WriteLine($"Location {location.Location}: namespace {location.Namespace}.");
@@ -197,6 +202,49 @@ public sealed class SyncStatusCommand(ApplicationPaths paths, IAnsiConsole conso
         foreach (SyncIssueStatus issue in status.Issues)
             console.WriteLine($"Issue ({issue.Issue.Kind}, attempt {issue.Issue.Attempts}) database {issue.Database}, " +
                 $"stream {issue.Issue.RemoteStream}: {issue.Issue.Message}");
+    }
+
+    public static bool IsWithin(string path, string directory, StringComparer comparer)
+    {
+        string relative = System.IO.Path.GetRelativePath(directory, path);
+        return comparer.Equals(relative, ".")
+            || (!relative.StartsWith("..", StringComparison.Ordinal) && !System.IO.Path.IsPathRooted(relative)
+                && comparer.Equals(System.IO.Path.Combine(directory, relative), path));
+    }
+}
+
+public sealed class SyncStatusCommand(ApplicationPaths paths, IAnsiConsole console) : Command<EmptyCommandSettings>
+{
+    public override int Execute(CommandContext context, EmptyCommandSettings settings)
+    {
+        SyncStatus status = SynchronizationService.ReadStatus(paths.SynchronizationDirectory);
+        if (status.DeviceId is null)
+            console.WriteLine("This installation has not synchronized yet.");
+        else
+            SyncRun.PrintStatus(console, status);
+        return ExitCodes.Success;
+    }
+}
+
+/// <summary>Shows the local state recorded for one shared directory; the directory itself is not read.</summary>
+public sealed class DirectoryStatusCommand(ApplicationPaths paths, IAnsiConsole console) : Command<DirectoryStatusSettings>
+{
+    public override int Execute(CommandContext context, DirectoryStatusSettings settings)
+    {
+        string directory = paths.ResolveSource(settings.Path);
+        SyncStatus status = SynchronizationService.ReadStatus(paths.SynchronizationDirectory);
+        SyncStorageBinding[] bindings = [.. status.Locations
+            .Where(location => InstallationDiscovery.PathComparer.Equals(location.Location, directory))];
+        if (status.DeviceId is null || bindings.Length == 0)
+        {
+            console.WriteLine($"This installation has not synchronized with {directory} yet.");
+            return ExitCodes.Success;
+        }
+        HashSet<Guid> namespaces = [.. bindings.Select(binding => binding.Namespace)];
+        SyncRun.PrintStatus(console, new SyncStatus(status.DeviceId, bindings,
+            [.. status.Publications.Where(stream => namespaces.Contains(stream.Namespace))],
+            [.. status.Consumption.Where(cursor => namespaces.Contains(cursor.Namespace))],
+            [.. status.Issues.Where(issue => namespaces.Contains(issue.Namespace))]));
         return ExitCodes.Success;
     }
 }

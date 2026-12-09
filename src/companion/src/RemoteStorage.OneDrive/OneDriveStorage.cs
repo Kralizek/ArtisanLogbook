@@ -1016,7 +1016,7 @@ public sealed partial class OneDriveStorage : ISyncStorage
         if (diagnostics.RequestId is { } requestId)
             message += $" Microsoft request-id: {requestId}.";
         if (failure is OneDriveFailure.Protocol or OneDriveFailure.PermissionDenied)
-            message += " Run 'artisanlogbook sync --onedrive --diagnostics' for sanitized request details.";
+            message += " Run 'artisanlogbook sync onedrive run --diagnostics' for sanitized request details.";
         return new(failure, message) { ErrorCode = code, Diagnostics = diagnostics };
     }
 

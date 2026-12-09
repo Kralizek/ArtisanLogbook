@@ -73,16 +73,7 @@ internal sealed class OneDriveDiagnosticsTrace(int capacity = 40)
     }
 }
 
-/// <summary>OneDrive account commands accept only their own options, never the sync options of the parent branch.</summary>
-public class OneDriveBranchSettings : SyncBranchSettings
-{
-    public override ValidationResult Validate() =>
-        Directory is not null || Database is not null || TargetBatchMebibytes is not null || Reinitialize || OneDrive || Diagnostics
-            ? ValidationResult.Error("sync onedrive commands manage the OneDrive connection and accept no synchronization options.")
-            : ValidationResult.Success();
-}
-
-public sealed class OneDriveLoginSettings : OneDriveBranchSettings
+public sealed class OneDriveLoginSettings : CommandSettings
 {
     [CommandOption("--client-id <ID>")]
     [Description("Override the application (client) ID with your own Microsoft Entra app registration (a GUID; public, " +
@@ -183,15 +174,15 @@ public sealed class OneDriveLoginCommand(ApplicationPaths paths, IAnsiConsole co
         };
         store.Save(connection);
         console.WriteLine($"Signed in as {account.Username ?? account.AccountId} ({mode} mode); app folder {folder.AppFolderId} on drive {folder.DriveId}.");
-        console.WriteLine("Synchronization is not enabled automatically. Run 'sync --onedrive' to synchronize.");
+        console.WriteLine("Synchronization is not enabled automatically. Run 'sync onedrive run' to synchronize.");
         return ExitCodes.Success;
     }
 }
 
 public sealed class OneDriveLogoutCommand(ApplicationPaths paths, IAnsiConsole console, OneDriveEnvironment environment)
-    : AsyncCommand<OneDriveBranchSettings>
+    : AsyncCommand<EmptyCommandSettings>
 {
-    public override async Task<int> ExecuteAsync(CommandContext context, OneDriveBranchSettings settings)
+    public override async Task<int> ExecuteAsync(CommandContext context, EmptyCommandSettings settings)
     {
         OneDriveConnectionStore store = environment.Connections(paths);
         OneDriveConnection? connection = store.Load();
@@ -212,9 +203,9 @@ public sealed class OneDriveLogoutCommand(ApplicationPaths paths, IAnsiConsole c
 }
 
 public sealed class OneDriveStatusCommand(ApplicationPaths paths, IAnsiConsole console, OneDriveEnvironment environment)
-    : AsyncCommand<OneDriveBranchSettings>
+    : AsyncCommand<EmptyCommandSettings>
 {
-    public override async Task<int> ExecuteAsync(CommandContext context, OneDriveBranchSettings settings)
+    public override async Task<int> ExecuteAsync(CommandContext context, EmptyCommandSettings settings)
     {
         OneDriveConnection? connection = environment.Connections(paths).Load();
         if (connection is null)
@@ -248,7 +239,7 @@ public sealed class OneDriveStatusCommand(ApplicationPaths paths, IAnsiConsole c
     }
 }
 
-public sealed class OneDriveDiagnoseSettings : OneDriveBranchSettings
+public sealed class OneDriveDiagnoseSettings : CommandSettings
 {
     [CommandOption("--keep")]
     [Description("Keep the isolated diagnostics folder (and its probe object) in the app folder instead of deleting it.")]

@@ -50,7 +50,7 @@ OpenID Connect scopes it needs to identify the account and renew tokens
   explicit `login` with the other mode, which shows a new consent prompt when
   needed.
 - The mode is non-secret connection configuration stored in
-  `connection.json`. Silent token acquisition (`sync --onedrive`,
+  `connection.json`. Silent token acquisition (`sync onedrive run`,
   `onedrive status`) requests the persisted mode's permission. A connection
   saved before modes existed loads as AppFolder.
 - **The mode is a capability of the connection, not the identity of the
@@ -185,8 +185,10 @@ artisanlogbook sync onedrive login --browser          # AppFolder mode, system b
 artisanlogbook sync onedrive login --full-drive       # explicit FullDrive mode (Files.ReadWrite)
 artisanlogbook sync onedrive login --client-id <ID>   # custom registration instead of the official one
 artisanlogbook sync onedrive status                   # connection, mode, silent sign-in and app-folder check
-artisanlogbook sync --onedrive                        # one manual synchronization cycle
-artisanlogbook sync --onedrive --database other.duckdb
+artisanlogbook sync onedrive run                      # one manual synchronization cycle
+artisanlogbook sync onedrive run --database other.duckdb
+artisanlogbook sync onedrive run --diagnostics        # synchronize and print sanitized Graph requests
+artisanlogbook sync onedrive diagnose                 # isolated probes only; does not synchronize
 artisanlogbook sync status                            # local checkpoints only, no network
 artisanlogbook sync onedrive logout                   # remove local credentials; keep remote history
 ```
@@ -195,14 +197,14 @@ artisanlogbook sync onedrive logout                   # remove local credentials
   enables synchronization automatically.
 - `login` prints the permission it requests. `--full-drive` first prints a
   warning about the broader access. Both modes support `--browser`.
-- `sync --onedrive` and `onedrive status` only ever acquire tokens silently,
+- `sync onedrive run` and `onedrive status` only ever acquire tokens silently,
   for the persisted mode. If interaction is required (expired session, revoked
   consent, password change, or a mode whose permission was never granted),
   they fail and ask you to run `login` again. They never open a browser or
   show a device code.
 - `onedrive status` shows the authorization mode and its permission.
-- `--onedrive` and `--directory` are mutually exclusive. `sync --directory`
-  works exactly as before.
+- OneDrive and directories are separate providers (`sync onedrive run`,
+  `sync directory run <PATH>`); see the [command overview](cli.md#synchronization).
 - Changing accounts is deliberate. Signing in with a different account or
   application while connected is rejected, and the new credential is
   discarded. Run `logout` first. Changing only the mode is allowed: `login`
@@ -212,10 +214,10 @@ artisanlogbook sync onedrive logout                   # remove local credentials
   application on Microsoft's side (see
   [Revoking access](#revoking-access)). It does not delete remote batches or
   local checkpoints.
-- As for directory synchronization, stop `serve` before running `sync`.
+- As for directory synchronization, stop `serve` before running `sync onedrive run`.
 
 Exit codes and the synchronization summary are the same as for
-[`sync --directory`](cli.md#synchronization).
+[`sync directory run`](cli.md#synchronization).
 
 ### Revoking access
 
@@ -293,7 +295,7 @@ Absence and unavailability are distinct:
   disappearance or replacement in the same run is `RootUnavailable`, and it is
   never recreated implicitly. In a later run, a deleted collection looks like
   a missing namespace marker: a previously bound installation refuses to
-  publish until `sync --onedrive --reinitialize`, exactly as for an unmounted
+  publish until `sync onedrive run --reinitialize`, exactly as for an unmounted
   directory.
 - Authentication errors and transient failures are errors, never an empty
   listing.
@@ -560,10 +562,10 @@ Never record tokens, device codes or preauthenticated URLs.
    mode: AppFolder", "Connection check succeeded"; `Apps/<name>` exists in
    OneDrive on the web.
 5. **Create, list and retrieve:** record crafts (or `import` a fixture) and run
-   `sync --onedrive`. Expected: `sync/artisan-logbook-sync.json`,
+   `sync onedrive run`. Expected: `sync/artisan-logbook-sync.json`,
    `streams/<guid>/000000000001.alhistory` and `.json` appear. Download the
    payload through the web UI and check its size against the descriptor. Run
-   `sync --onedrive` again: 0 published, 0 imported.
+   `sync onedrive run` again: 0 published, 0 imported.
 6. **Immutable publication and upload sessions:** run the opt-in provider
    tests against the signed-in isolated installation from `src/companion`:
 
@@ -612,7 +614,7 @@ fails with the known problem.
    or modified outside `Apps/<name>`. The app folder is the same one (same
    item ID as `status` showed in Stage A, if Stage A got that far).
 6. **Continuity:** if Stage A had established a connection, `status` reports
-   the same `Location:` as before, and the next `sync --onedrive` neither
+   the same `Location:` as before, and the next `sync onedrive run` neither
    republishes earlier batches nor reinitializes the namespace.
 
 ### Two-device and recovery checks
@@ -624,27 +626,27 @@ installation.
    with `--target-batch-mib 64` and a large history. Expected: success, and
    the remote size equals the descriptor's.
 2. **Silent restart:** close the terminal or reboot, then run
-   `sync onedrive status` and `sync --onedrive`. Expected: no prompt.
+   `sync onedrive status` and `sync onedrive run`. Expected: no prompt.
 3. **Two installations:** on machine B, log in (`sync onedrive login`, same
-   official application) with the same account and mode, then run `sync --onedrive`. Expected: B imports A's
+   official application) with the same account and mode, then run `sync onedrive run`. Expected: B imports A's
    crafts.
-4. **Concurrent creation:** run `sync --onedrive` concurrently on two fresh
+4. **Concurrent creation:** run `sync onedrive run` concurrently on two fresh
    installations against an empty app folder. Expected: one marker survives,
    both summaries report the same namespace, and no object is replaced.
    Through the web UI, copy a scratch file into a stream folder under an
    existing batch name (OneDrive renames it), and confirm the original is
    unchanged.
 5. **Incremental convergence:** record new crafts on A and B, then run
-   `sync --onedrive` on A, B, A and B. Expected: each run transfers only the
+   `sync onedrive run` on A, B, A and B. Expected: each run transfers only the
    new batches, and `status` craft counts match.
-6. **No-op repeat:** run `sync --onedrive` twice more on each machine.
+6. **No-op repeat:** run `sync onedrive run` twice more on each machine.
    Expected: 0 published, 0 imported, and unchanged history revisions and
    remote object counts.
-7. **Disconnect and reconnect:** disable networking and run `sync --onedrive`
+7. **Disconnect and reconnect:** disable networking and run `sync onedrive run`
    (expected: "incomplete", local recording continues). Re-enable it and run
    again (expected: pending changes publish).
 8. **Root replacement:** on a scratch installation, delete `Apps/<name>` in
-   the web UI, then run `sync --onedrive`. Expected: `RootUnavailable`, no
+   the web UI, then run `sync onedrive run`. Expected: `RootUnavailable`, no
    new folder is created, and no checkpoint advances. Signing out and in again
    binds the new folder deliberately.
 9. **Sign out and revoke:** run `sync onedrive logout` (the next `status`
@@ -663,7 +665,7 @@ account and `sync onedrive login --browser` at build `4e37b8f`.
   ("Signed in successfully (AppFolder mode)"). Restricted consent and app
   folder discovery through `special/approot` work with the official
   registration.
-- The first `sync --onedrive` failed with: "Microsoft Graph could not create an
+- The first synchronization (then `sync --onedrive`, now `sync onedrive run`) failed with: "Microsoft Graph could not create an
   upload session (HTTP 400, invalidRequest)". Nothing was published or
   imported; 7008 changes remained pending at published revision 0.
 - The failure happens during namespace initialization, before any history
@@ -711,7 +713,7 @@ publication are unchanged. Quota exhaustion is now detected during the upload
 (see [uploads and service limits](#uploads-and-service-limits)).
 
 **Still not verified live:** fragment upload, immutable create-if-absent
-publication, byte-identical readback, a complete `sync --onedrive` and
+publication, byte-identical readback, a complete `sync onedrive run` and
 two-device synchronization. The diagnostic `end-to-end` step and the
 remaining Stage A steps cover them.
 
@@ -801,7 +803,7 @@ failure:
 ```sh
 artisanlogbook sync onedrive status
 artisanlogbook sync onedrive diagnose
-artisanlogbook sync --onedrive --diagnostics
+artisanlogbook sync onedrive run --diagnostics
 ```
 
 Share the full output; it contains no secrets. If every production-body
@@ -831,7 +833,7 @@ with the fixed build to verify `production` and `end-to-end` live.
     actionable state, and back off on `Throttled` and `Network`.
   - Coordinate exclusive DuckDB access with `serve`.
 - **C11 and C12:** status and sign-in UI.
-- Verify the `fileSize` fix live (`diagnose`, then `sync --onedrive`), then
+- Verify the `fileSize` fix live (`diagnose`, then `sync onedrive run`), then
   finish [live acceptance](#live-acceptance), including fragment upload,
   immutable publication and two-device synchronization, and record Stage A's
   result for AppFolder mode with the official registration.

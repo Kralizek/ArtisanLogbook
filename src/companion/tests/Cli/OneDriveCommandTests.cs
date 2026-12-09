@@ -60,13 +60,13 @@ public sealed class OneDriveCommandTests
         Assert.That((await Run(b, "sync", "onedrive", "login", "--client-id", ClientId)).Exit, Is.EqualTo(ExitCodes.Success));
         int signIns = _identity.DeviceCodeRequests;
 
-        (exit, output) = await Run(a, "sync", "--onedrive");
+        (exit, output) = await Run(a, "sync", "onedrive", "run");
         Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
         Assert.That(output, Does.Contain("Published: 1 batches"));
-        (exit, output) = await Run(b, "sync", "--onedrive");
+        (exit, output) = await Run(b, "sync", "onedrive", "run");
         Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
         Assert.That(output, Does.Contain("crafts inserted 2"));
-        Assert.That((await Run(a, "sync", "--onedrive")).Output, Does.Contain("crafts inserted 1"));
+        Assert.That((await Run(a, "sync", "onedrive", "run")).Output, Does.Contain("crafts inserted 1"));
         Assert.That(Crafts(a), Is.EquivalentTo(new[] { "a-1", "a-2", "b-1" }));
         Assert.That(Crafts(b), Is.EquivalentTo(new[] { "a-1", "a-2", "b-1" }));
         Assert.That(_identity.DeviceCodeRequests, Is.EqualTo(signIns), "Later runs authenticate silently.");
@@ -81,7 +81,7 @@ public sealed class OneDriveCommandTests
         // The directory provider remains available and independent.
         string shared = Path.Combine(_directory, "shared");
         Directory.CreateDirectory(shared);
-        Assert.That((await Run(a, "sync", "--directory", shared)).Exit, Is.EqualTo(ExitCodes.Success));
+        Assert.That((await Run(a, "sync", "directory", "run", shared)).Exit, Is.EqualTo(ExitCodes.Success));
     }
 
     [Test]
@@ -90,7 +90,7 @@ public sealed class OneDriveCommandTests
         ApplicationPaths a = Installation("a");
         Seed(a, Craft("a-1"));
         Assert.That((await Run(a, "sync", "onedrive", "login", "--client-id", ClientId)).Exit, Is.EqualTo(ExitCodes.Success));
-        Assert.That((await Run(a, "sync", "--onedrive")).Exit, Is.EqualTo(ExitCodes.Success));
+        Assert.That((await Run(a, "sync", "onedrive", "run")).Exit, Is.EqualTo(ExitCodes.Success));
         int objects = _graph.Paths().Count;
 
         (int exit, string output) = await Run(a, "sync", "onedrive", "logout");
@@ -99,7 +99,7 @@ public sealed class OneDriveCommandTests
         Assert.That(_graph.Paths(), Has.Count.EqualTo(objects));
         Assert.That(File.Exists(Path.Combine(a.OneDriveDirectory, "connection.json")), Is.False);
 
-        (exit, output) = await Run(a, "sync", "--onedrive");
+        (exit, output) = await Run(a, "sync", "onedrive", "run");
         Assert.That(exit, Is.EqualTo(ExitCodes.Failed), output);
         Assert.That(output, Does.Contain("not connected to OneDrive"));
         Assert.That((await Run(a, "sync", "onedrive", "status")).Output, Does.Contain("not connected"));
@@ -115,6 +115,14 @@ public sealed class OneDriveCommandTests
         (int exit, string output) = await Run(a, "sync", "onedrive", "login", "--client-id", "99999999-2222-3333-4444-555555555555");
         Assert.That(exit, Is.EqualTo(ExitCodes.Rejected), output);
         Assert.That(output, Does.Contain("different application"));
+
+        // Every login option together still routes to login, and the application check precedes any sign-in.
+        int signIns = _identity.DeviceCodeRequests;
+        (exit, output) = await Run(a, "sync", "onedrive", "login", "--browser", "--full-drive", "--client-id",
+            "99999999-2222-3333-4444-555555555555");
+        Assert.That(exit, Is.EqualTo(ExitCodes.Rejected), output);
+        Assert.That(output, Does.Contain("different application"));
+        Assert.That(_identity.DeviceCodeRequests, Is.EqualTo(signIns));
 
         _identity.UserObjectId = "00000000-0000-0000-aaaa-000000000002";
         _identity.Username = "someone-else@example.test";
@@ -136,7 +144,7 @@ public sealed class OneDriveCommandTests
         _identity.RefreshError = "invalid_grant";
         int signIns = _identity.DeviceCodeRequests;
 
-        (int exit, string output) = await Run(a, "sync", "--onedrive");
+        (int exit, string output) = await Run(a, "sync", "onedrive", "run");
         Assert.That(exit, Is.EqualTo(ExitCodes.Failed), output);
         Assert.That(output, Does.Contain("sync onedrive login"));
         (exit, output) = await Run(a, "sync", "onedrive", "status");
@@ -189,7 +197,7 @@ public sealed class OneDriveCommandTests
         Assert.That(FileScopesRequested(), Has.All.EqualTo("Files.ReadWrite"));
 
         int refreshes = _identity.RequestedScopes.Count;
-        (exit, output) = await Run(a, "sync", "--onedrive");
+        (exit, output) = await Run(a, "sync", "onedrive", "run");
         Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
         Assert.That(FileScopesRequested().Skip(refreshes), Has.All.EqualTo("Files.ReadWrite"));
         Assert.That((await Run(a, "sync", "onedrive", "status")).Output,
@@ -212,8 +220,8 @@ public sealed class OneDriveCommandTests
         Seed(b, Craft("b-1"));
         Assert.That((await Run(a, "sync", "onedrive", "login", "--client-id", ClientId)).Exit, Is.EqualTo(ExitCodes.Success));
         Assert.That((await Run(b, "sync", "onedrive", "login", "--client-id", ClientId)).Exit, Is.EqualTo(ExitCodes.Success));
-        Assert.That((await Run(a, "sync", "--onedrive")).Exit, Is.EqualTo(ExitCodes.Success));
-        Assert.That((await Run(b, "sync", "--onedrive")).Exit, Is.EqualTo(ExitCodes.Success));
+        Assert.That((await Run(a, "sync", "onedrive", "run")).Exit, Is.EqualTo(ExitCodes.Success));
+        Assert.That((await Run(b, "sync", "onedrive", "run")).Exit, Is.EqualTo(ExitCodes.Success));
         string location = Location((await Run(a, "sync", "onedrive", "status")).Output);
 
         (int exit, string output) = await Run(a, "sync", "onedrive", "login", "--client-id", ClientId, "--full-drive");
@@ -225,11 +233,11 @@ public sealed class OneDriveCommandTests
 
         // Existing checkpoints remain valid: only the journal entries recorded since the last run are published and
         // only the peer's new batch is imported, exactly as without the mode change.
-        (exit, output) = await Run(a, "sync", "--onedrive");
+        (exit, output) = await Run(a, "sync", "onedrive", "run");
         Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
         Assert.That(output, Does.Contain("Published: 1 batches, 1 changes.").And.Contain("Imported: 1 batches, 1 canonical changes"));
         Assert.That(Crafts(a), Is.EquivalentTo(new[] { "a-1", "b-1" }));
-        (exit, output) = await Run(a, "sync", "--onedrive");
+        (exit, output) = await Run(a, "sync", "onedrive", "run");
         Assert.That(output, Does.Contain("Published: 0 batches").And.Contain("Imported: 0 batches"), output);
 
         _identity.UserObjectId = "00000000-0000-0000-aaaa-000000000002";
@@ -251,7 +259,7 @@ public sealed class OneDriveCommandTests
             ? FakeGraph.Error(System.Net.HttpStatusCode.Forbidden, "accessDenied")
             : null;
 
-        (int exit, string output) = await Run(a, "sync", "--onedrive");
+        (int exit, string output) = await Run(a, "sync", "onedrive", "run");
         Assert.That(exit, Is.EqualTo(ExitCodes.Failed), output);
         Assert.That(output, Does.Contain("PermissionDenied").Or.Contain("consent"));
         Assert.That(FileScopesRequested(), Has.None.EqualTo("Files.ReadWrite"));
@@ -286,7 +294,7 @@ public sealed class OneDriveCommandTests
         (int exit, string output) = await Run(custom, "sync", "onedrive", "login");
         Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
         Assert.That(LoadConnection(custom).ClientId, Is.EqualTo(ClientId), "The existing application was reused, not replaced.");
-        Assert.That((await Run(custom, "sync", "--onedrive")).Exit, Is.EqualTo(ExitCodes.Success));
+        Assert.That((await Run(custom, "sync", "onedrive", "run")).Exit, Is.EqualTo(ExitCodes.Success));
 
         // A new connection without --client-id uses the official Artisan Logbook registration.
         _identity.ClientId = OneDriveConnection.DefaultClientId;
@@ -297,7 +305,7 @@ public sealed class OneDriveCommandTests
         Assert.That(output, Does.Contain("Requesting delegated permission: Files.ReadWrite.AppFolder"), "AppFolder stays the default.");
         Assert.That(LoadConnection(official).ClientId, Is.EqualTo(OneDriveConnection.DefaultClientId));
         Assert.That(LoadConnection(official).AccessMode, Is.EqualTo(OneDriveAccessMode.AppFolder));
-        (exit, output) = await Run(official, "sync", "--onedrive");
+        (exit, output) = await Run(official, "sync", "onedrive", "run");
         Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
 
         // The custom connection is never switched to the official application implicitly.
@@ -321,13 +329,13 @@ public sealed class OneDriveCommandTests
             return response;
         };
 
-        (int exit, string output) = await Run(a, "sync", "--onedrive");
+        (int exit, string output) = await Run(a, "sync", "onedrive", "run");
         Assert.That(exit, Is.EqualTo(ExitCodes.Failed), output);
         Assert.That(output, Does.Contain("could not create an upload session (HTTP 400, invalidRequest)")
-            .And.Contain("request-id: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").And.Contain("sync --onedrive --diagnostics"));
+            .And.Contain("request-id: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").And.Contain("sync onedrive run --diagnostics"));
         Assert.That(output, Does.Not.Contain("OneDrive request diagnostics"), "Normal output stays concise.");
 
-        (exit, output) = await Run(a, "sync", "--onedrive", "--diagnostics");
+        (exit, output) = await Run(a, "sync", "onedrive", "run", "--diagnostics");
         Assert.That(exit, Is.EqualTo(ExitCodes.Failed), output);
         Assert.That(output, Does.Contain("OneDrive request diagnostics (AppFolder authorization;"));
         string failed = output.Split('\n').Single(line => line.TrimStart().StartsWith("FAILED ", StringComparison.Ordinal));
@@ -345,7 +353,7 @@ public sealed class OneDriveCommandTests
         ApplicationPaths a = Installation("a");
         Seed(a, Craft("a-1"));
         Assert.That((await Run(a, "sync", "onedrive", "login", "--client-id", ClientId)).Exit, Is.EqualTo(ExitCodes.Success));
-        Assert.That((await Run(a, "sync", "--onedrive")).Exit, Is.EqualTo(ExitCodes.Success));
+        Assert.That((await Run(a, "sync", "onedrive", "run")).Exit, Is.EqualTo(ExitCodes.Success));
         IReadOnlyList<string> remote = _graph.Paths();
         IReadOnlyDictionary<string, string> sync = _graph.Snapshot("sync");
         string status = SyncStatus(a);
@@ -379,29 +387,56 @@ public sealed class OneDriveCommandTests
         new OneDriveConnectionStore(paths.OneDriveDirectory).Load() ?? throw new AssertionException("Not connected.");
 
     [Test]
-    public async Task InvalidInvocationsAreUsageErrors()
+    public async Task InvalidInvocationsAndHelpNeitherAuthenticateNorTouchStorage()
     {
         ApplicationPaths a = Installation("a");
         string[][] invocations =
         [
-            ["sync", "--onedrive", "--directory", _directory],
-            ["sync", "--onedrive", "--directory"],
+            ["sync", "--onedrive"],
+            ["sync", "--onedrive", "--diagnostics"],
+            ["sync", "onedrive", "bogus"],
+            ["sync", "onedrive", "run", "--directory", _directory],
+            ["sync", "onedrive", "run", "--browser"],
+            ["sync", "onedrive", "run", "--target-batch-mib", "0"],
+            ["sync", "onedrive", "run", "extra"],
             ["sync", "onedrive", "login", "--client-id", "not-a-guid"],
             ["sync", "onedrive", "login", "--client-id", "00000000-0000-0000-0000-000000000000"],
-            ["sync", "onedrive", "status", "--directory", _directory],
-            ["sync", "onedrive", "logout", "--onedrive"],
-            ["sync", "status", "--onedrive"],
-            ["sync", "--directory", _directory, "--diagnostics"],
-            ["sync", "status", "--diagnostics"],
+            ["sync", "onedrive", "login", "--client-id"],
+            ["sync", "onedrive", "login", "--diagnostics"],
+            ["sync", "onedrive", "login", "--database", "history.duckdb"],
             ["sync", "onedrive", "status", "--diagnostics"],
-            ["sync", "onedrive", "diagnose", "--onedrive"]
+            ["sync", "onedrive", "status", "--target-batch-mib", "8"],
+            ["sync", "onedrive", "logout", "--browser"],
+            ["sync", "onedrive", "diagnose", "--diagnostics"],
+            ["sync", "onedrive", "diagnose", "--reinitialize"],
+            ["sync", "status", "--diagnostics"],
+            ["sync", "directory", "run", _directory, "--diagnostics"],
+            ["sync", "directory", "status", _directory, "--keep"],
+            ["sync", "onedrive", "--diagnostics"],
+            ["sync", "onedrive"]
         ];
         foreach (string[] invocation in invocations)
         {
             (int exit, string output) = await Run(a, invocation);
             Assert.That(exit, Is.EqualTo(ExitCodes.Usage), () => $"{string.Join(' ', invocation)}: {output}");
         }
+        string[][] helps =
+        [
+            ["sync", "--help"], ["sync", "onedrive", "--help"], ["sync", "onedrive", "run", "--help"],
+            ["sync", "onedrive", "login", "--help"], ["sync", "onedrive", "status", "--help"],
+            ["sync", "onedrive", "diagnose", "--help"], ["sync", "onedrive", "logout", "--help"]
+        ];
+        foreach (string[] help in helps)
+        {
+            (int exit, string output) = await Run(a, help);
+            Assert.That(exit, Is.EqualTo(ExitCodes.Success), () => $"{string.Join(' ', help)}: {output}");
+        }
         Assert.That(_identity.DeviceCodeRequests, Is.Zero);
+        Assert.That(_identity.RequestedScopes, Is.Empty);
+        Assert.That(_graph.Requests, Is.Empty);
+        Assert.That(Directory.Exists(a.OneDriveDirectory), Is.False);
+        Assert.That(Directory.Exists(a.SynchronizationDirectory), Is.False);
+        Assert.That(File.Exists(a.ResolveDatabase(null)), Is.False);
     }
 
     private IEnumerable<string> FileScopesRequested() =>

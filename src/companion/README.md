@@ -12,14 +12,15 @@ The Companion reads source files without modifying them. Importing a snapshot ag
 | `artisanlogbook import [source-file] [--verbose]` | Import one explicit snapshot, or discover snapshots using configured roots |
 | `artisanlogbook history export <file>` | Stream the existing history database to a portable `.alhistory` ZIP archive |
 | `artisanlogbook history import <file>` | Verify a portable history archive and merge it in one transaction |
-| `artisanlogbook sync --directory <path>` | Incrementally synchronize history with other installations through a trusted shared directory |
+| `artisanlogbook sync directory run <path>` | Incrementally synchronize history with other installations through a trusted shared directory |
+| `artisanlogbook sync onedrive login`, then `sync onedrive run` | Incrementally synchronize history through the personal OneDrive app folder |
 | `artisanlogbook sync status` | Show local synchronization identity, checkpoints and outstanding issues |
 | `artisanlogbook status` | Show database status and craft counts without modifying the database |
 | `artisanlogbook serve` | Run the local Companion host until Ctrl+C or termination |
 | `artisanlogbook erase [--yes]` | Permanently delete the history database (after confirmation) so SavedVariables can be reimported |
 | `artisanlogbook --help` | Show available help |
 
-`import`, `history export`, `history import`, `sync`, `status`, `serve`, and `erase`
+`import`, `history export`, `history import`, `sync … run`, `status`, `serve`, and `erase`
 accept `--database <path>` to override the default database location.
 
 See [portable history](../../docs/companion/cli.md#portable-history) for
