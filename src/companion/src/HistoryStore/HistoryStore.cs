@@ -155,7 +155,8 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
     internal Action<string>? ReadCheckpoint { get; init; }
 
     public string DatabasePath { get; }
-    public static TimeSpan DefaultShutdownGracePeriod => TimeSpan.FromSeconds(5);
+    // Test assemblies widen this bound: closing DuckDB flushes to disk, which can stall on loaded CI runners.
+    public static TimeSpan DefaultShutdownGracePeriod { get; internal set; } = TimeSpan.FromSeconds(5);
     public TimeSpan ShutdownGracePeriod { get; }
 
     public int SchemaVersion => GetSchemaVersion();

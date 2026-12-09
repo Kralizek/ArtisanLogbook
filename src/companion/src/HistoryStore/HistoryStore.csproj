@@ -8,6 +8,9 @@
     <PackageReference Include="Dapper" />
     <PackageReference Include="DuckDB.NET.Data.Full" />
     <InternalsVisibleTo Include="Tests.HistoryStore" />
+    <InternalsVisibleTo Include="Tests.ImportService" />
+    <InternalsVisibleTo Include="Tests.Synchronization" />
+    <InternalsVisibleTo Include="Tests.Cli" />
   </ItemGroup>
 
   <PropertyGroup>
