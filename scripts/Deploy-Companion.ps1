@@ -41,19 +41,33 @@ function Resolve-RemoteSource {
     return [pscustomobject]@{ Branch = $Branch; Sha = $sha; Label = $Branch }
 }
 
+# GitHub's API is eventually consistent: a run URL returned by a dispatch can 404 for a while,
+# and transient errors happen. Retry a gh invocation until it succeeds or the attempts run out.
+function Invoke-GhWithRetry {
+    param([Parameter(Mandatory)][scriptblock]$Command, [int]$Attempts = 10, [int]$DelaySeconds = 3)
+    for ($attempt = 1; ; $attempt++) {
+        $output = & $Command 2>$null
+        if ($LASTEXITCODE -eq 0) { return $output }
+        if ($attempt -ge $Attempts) { return $null }
+        Start-Sleep -Seconds $DelaySeconds
+    }
+}
+
 function Get-DispatchedRuns {
     param([string]$Sha)
-    $json = & gh run list --repo $Repository --workflow $Workflow --event workflow_dispatch --commit $Sha `
-        --limit 20 --json databaseId,headSha,createdAt,status,conclusion
-    if ($LASTEXITCODE -ne 0) { throw "Unable to list $Workflow runs for $Sha." }
+    $json = Invoke-GhWithRetry {
+        gh run list --repo $Repository --workflow $Workflow --event workflow_dispatch --commit $Sha `
+            --limit 20 --json databaseId,headSha,createdAt,status,conclusion
+    }
+    if ($null -eq $json) { throw "Unable to list $Workflow runs for $Sha." }
     return @(($json -join "`n") | ConvertFrom-Json | Where-Object { $_.headSha -eq $Sha } |
         Sort-Object { ConvertTo-RunTime $_.createdAt } -Descending)
 }
 
 function Test-RunArtifact {
     param($RunId)
-    $json = & gh api "repos/$Repository/actions/runs/$RunId/artifacts?per_page=100"
-    if ($LASTEXITCODE -ne 0) { throw "Unable to inspect artifacts for workflow run $RunId." }
+    $json = Invoke-GhWithRetry { gh api "repos/$Repository/actions/runs/$RunId/artifacts?per_page=100" }
+    if ($null -eq $json) { throw "Unable to inspect artifacts for workflow run $RunId." }
     $artifacts = @((($json -join "`n") | ConvertFrom-Json).artifacts)
     return (@($artifacts | Where-Object { $_.name -eq $ArtifactName -and -not $_.expired }).Count -gt 0)
 }
@@ -93,11 +107,42 @@ function Start-CompanionRun {
     return $runId
 }
 
+function Get-RunStatus {
+    param([Parameter(Mandatory)]$RunId)
+    $json = Invoke-GhWithRetry { gh api "repos/$Repository/actions/runs/$RunId" --jq '{status: .status, headSha: .head_sha}' }
+    if ($null -eq $json) { return $null }
+    return ($json -join "`n") | ConvertFrom-Json
+}
+
+function Wait-CompanionRun {
+    param([Parameter(Mandatory)]$RunId)
+
+    # A freshly dispatched run may not be visible through the API yet.
+    $deadline = [DateTimeOffset]::UtcNow.AddMinutes(3)
+    while (-not (Get-RunStatus $RunId)) {
+        if ([DateTimeOffset]::UtcNow -gt $deadline) { throw "Workflow run $RunId did not become visible through the GitHub API." }
+        Start-Sleep -Seconds 5
+    }
+    # gh run watch can exit early on transient API errors; resume watching until the run completes.
+    for ($attempt = 1; ; $attempt++) {
+        # A top-level statement, so gh writes to the console and renders its live view
+        # instead of reprinting the whole job list into captured output.
+        & gh run watch $RunId --repo $Repository
+        $run = Get-RunStatus $RunId
+        if ($run -and $run.status -eq 'completed') { return }
+        if ($attempt -ge 5) { throw "Lost track of workflow run $RunId before it completed. Existing installation is unchanged." }
+        Write-Warning "Watching workflow run $RunId was interrupted; retrying..."
+        Start-Sleep -Seconds 10
+    }
+}
+
 function Confirm-CompanionRun {
     param([Parameter(Mandatory)]$Source, [Parameter(Mandatory)]$RunId)
 
     $runId = $RunId
-    $runSha = (& gh run view $runId --repo $Repository --json headSha --jq '.headSha' | Out-String).Trim()
+    $run = Get-RunStatus $runId
+    if (-not $run) { throw "Unable to inspect workflow run $runId. Existing installation is unchanged." }
+    $runSha = $run.headSha
     if ($runSha -ne $Source.Sha) {
         throw "Workflow run $runId built $runSha instead of $($Source.Sha); did the branch move? Existing installation is unchanged."
     }
@@ -157,9 +202,7 @@ try {
         else {
             $runId = Start-CompanionRun -Source $source
             Write-Host "Waiting for workflow run $runId..."
-            # A top-level statement, so gh writes to the console and renders its live view
-            # instead of reprinting the whole job list into captured output.
-            & gh run watch $runId --repo $Repository
+            Wait-CompanionRun -RunId $runId
             Confirm-CompanionRun -Source $source -RunId $runId
         }
         Write-Host "Downloading Companion build from workflow run $runId..."
