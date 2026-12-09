@@ -295,13 +295,14 @@ public sealed class HistoryStoreConcurrencyTests
         CraftObservation[] crafts = Enumerable.Range(0, 40).Select(Observation).ToArray();
         Assert.That(store.WriteBatch(new(crafts[..10], CraftDimensions.Empty)).IsSuccessful, Is.True);
         using Barrier start = new(6);
-        Task[] writers = Enumerable.Range(0, 2).Select(_ => Task.Run(() =>
+        // Barrier participants block, so they use dedicated threads rather than a possibly saturated pool.
+        Task[] writers = Enumerable.Range(0, 2).Select(_ => Task.Factory.StartNew(() =>
         {
             Assert.That(start.SignalAndWait(Timeout), Is.True);
             foreach (CraftObservation[] batch in crafts.Chunk(5))
                 Assert.That(store.WriteBatch(new(batch, CraftDimensions.Empty)).IsSuccessful, Is.True);
-        })).ToArray();
-        Task[] readers = Enumerable.Range(0, 4).Select(worker => Task.Run(() =>
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
+        Task[] readers = Enumerable.Range(0, 4).Select(worker => Task.Factory.StartNew(() =>
         {
             Assert.That(start.SignalAndWait(Timeout), Is.True);
             for (int i = 0; i < 15; i++)
@@ -315,7 +316,7 @@ public sealed class HistoryStoreConcurrencyTests
                 HistoryStoreStatus status = store.ReadStatus();
                 Assert.That(status.Contexts.Sum(x => x.CraftCount), Is.EqualTo(status.TotalCraftCount));
             }
-        })).ToArray();
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
         await Task.WhenAll(writers.Concat(readers)).WaitAsync(TimeSpan.FromSeconds(90));
         Assert.That(store.ReadAll(), Is.EquivalentTo(crafts));
         store.Dispose();

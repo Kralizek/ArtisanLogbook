@@ -138,17 +138,21 @@ public sealed class ApplicationStateStoreTests
 
     private static async Task RunTogether(params Func<Task>[] operations)
     {
-        using Barrier start = new(operations.Length + 1);
+        // An asynchronous rendezvous does not block thread-pool threads, so a loaded pool cannot time out the start.
+        TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource start = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int arrived = 0;
         Task[] tasks = operations.Select(operation => Task.Run(async () =>
         {
-            if (!start.SignalAndWait(TimeSpan.FromSeconds(10)))
-                throw new TimeoutException("Concurrent application-state operations did not reach the start barrier.");
+            if (Interlocked.Increment(ref arrived) == operations.Length)
+                ready.SetResult();
+            await start.Task;
             await operation();
         })).ToArray();
 
-        if (!start.SignalAndWait(TimeSpan.FromSeconds(10)))
-            throw new TimeoutException("Concurrent application-state operations did not start.");
-        await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(30));
+        await ready.Task.WaitAsync(TimeSpan.FromMinutes(2));
+        start.SetResult();
+        await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromMinutes(2));
     }
 
     [Test]
