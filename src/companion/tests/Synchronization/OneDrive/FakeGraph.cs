@@ -65,6 +65,9 @@ internal sealed class FakeGraph : HttpMessageHandler
     /// <summary>Runs before any emulation; a non-null response (or an exception) replaces the normal handling.</summary>
     public Func<HttpRequestMessage, HttpResponseMessage?>? Intercept { get; set; }
 
+    /// <summary>Serves the /me/drive comparison requests of the upload diagnostics instead of flagging them.</summary>
+    public bool AllowDiagnosticAliases { get; set; }
+
     /// <summary>Called inside the commit of an upload session before the name check (e.g. to let a rival win).</summary>
     public Action<string>? BeforeCommit { get; set; }
 
@@ -252,7 +255,13 @@ internal sealed class FakeGraph : HttpMessageHandler
                     _items[""] = new(NewId(), null);
                 return Json(HttpStatusCode.OK, Describe("", _items[""], root: true));
             }
-            if (path.StartsWith("me/", StringComparison.Ordinal))
+            if (AllowDiagnosticAliases && path == "me/drive" && request.Method == HttpMethod.Get)
+                return Json(HttpStatusCode.OK, new JsonObject { ["id"] = DriveId, ["driveType"] = "personal" });
+            if (AllowDiagnosticAliases && path.StartsWith("me/drive/items/", StringComparison.Ordinal))
+                path = $"drives/{DriveId}/items/{path["me/drive/items/".Length..]}";
+            else if (AllowDiagnosticAliases && path.StartsWith("me/drive/special/approot:/", StringComparison.Ordinal))
+                path = $"drives/{DriveId}/items/{_items[""].Id}:/{path["me/drive/special/approot:/".Length..]}";
+            else if (path.StartsWith("me/", StringComparison.Ordinal))
             {
                 Violation($"An object was addressed through a mutable alias: {path}.");
                 return Error(HttpStatusCode.BadRequest, "invalidRequest");
@@ -292,6 +301,7 @@ internal sealed class FakeGraph : HttpMessageHandler
                     ? Redirect(file)
                     : Error(HttpStatusCode.NotFound, "itemNotFound"),
                 ("/createUploadSession", "POST") => CreateSession(item, body),
+                ("", "DELETE") => DeleteItem(item),
                 _ => Error(HttpStatusCode.BadRequest, "invalidRequest")
             };
         }
@@ -339,14 +349,24 @@ internal sealed class FakeGraph : HttpMessageHandler
         return Json(HttpStatusCode.Created, Describe(path, folder));
     }
 
+    private HttpResponseMessage DeleteItem(string path)
+    {
+        if (path.Length == 0 || !_items.ContainsKey(path))
+            return Error(HttpStatusCode.NotFound, "itemNotFound");
+        foreach (string key in _items.Keys.Where(key => key == path || key.StartsWith(path + "/", StringComparison.Ordinal)).ToArray())
+            _items.Remove(key);
+        return new HttpResponseMessage(HttpStatusCode.NoContent);
+    }
+
     private HttpResponseMessage CreateSession(string path, byte[] body)
     {
-        JsonObject item = JsonNode.Parse(body)!.AsObject()["item"]!.AsObject();
-        if (item["@microsoft.graph.conflictBehavior"]?.GetValue<string>() != "fail")
+        // Graph documents the body as optional; conflictBehavior then defaults to fail.
+        JsonObject item = (body.Length == 0 ? null : JsonNode.Parse(body)?["item"] as JsonObject) ?? [];
+        if (item["@microsoft.graph.conflictBehavior"]?.GetValue<string>() is not (null or "fail"))
             Violation("An upload session was created without conflictBehavior=fail.");
-        if (item["name"]?.GetValue<string>() != path[(path.LastIndexOf('/') + 1)..])
+        if (item["name"] is { } name && name.GetValue<string>() != path[(path.LastIndexOf('/') + 1)..])
             Violation("The upload session name differs from its path.");
-        long size = item["fileSize"]!.GetValue<long>();
+        long size = item["fileSize"]?.GetValue<long>() ?? 0;
         string parent = path[..Math.Max(0, path.LastIndexOf('/'))];
         if (!_items.TryGetValue(parent, out Item? container) || container.Content is not null)
             return Error(HttpStatusCode.NotFound, "itemNotFound");

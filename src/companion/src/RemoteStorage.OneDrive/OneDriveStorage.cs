@@ -37,6 +37,15 @@ public sealed record OneDriveStorageOptions
     /// <summary>Private directory for staging non-seekable publication content. Defaults to the temp directory.</summary>
     public string? StagingDirectory { get; init; }
 
+    /// <summary>The authorized permission, reported in diagnostics only; it never changes how requests are made.</summary>
+    public OneDriveAccessMode? AccessMode { get; init; }
+
+    /// <summary>
+    /// Optional observer of sanitized request diagnostics: one entry per Microsoft Graph response, and a detailed entry
+    /// (with <see cref="OneDriveRequestDiagnostics.Operation"/> set) for each failure reported to the caller.
+    /// </summary>
+    public Action<OneDriveRequestDiagnostics>? Diagnostics { get; init; }
+
     internal Uri GraphBaseAddress { get; init; } = new("https://graph.microsoft.com/v1.0/");
 
     internal TimeProvider TimeProvider { get; init; } = TimeProvider.System;
@@ -57,10 +66,13 @@ public sealed record OneDriveAppFolder(string DriveId, string AppFolderId);
 /// guarantees an object is created at most once; an uncommitted session never exposes partial content.
 /// Transport failures surface as <see cref="StorageUnavailableException"/> wrapping a <see cref="OneDriveException"/>.
 /// </summary>
-public sealed class OneDriveStorage : ISyncStorage
+public sealed partial class OneDriveStorage : ISyncStorage
 {
     private const int MaximumErrorBytes = 16 * 1024;
     private const string ItemSelect = "id,name,size,file,folder";
+
+    /// <summary>Safe request properties (never content) attached to a request for failure diagnostics.</summary>
+    internal static readonly HttpRequestOptionsKey<string> RequestDescription = new("ArtisanLogbook.OneDrive.Request");
 
     private readonly HttpClient _http;
     private readonly IOneDriveAccessTokenSource _tokens;
@@ -549,23 +561,35 @@ public sealed class OneDriveStorage : ISyncStorage
         }
     }
 
+    /// <summary>
+    /// The upload-session request body. The ID-relative URL already names the new file; <c>name</c> repeats it as the
+    /// API reference requires, and <c>conflictBehavior=fail</c> makes the service enforce create-if-absent.
+    /// </summary>
+    internal static JsonObject UploadSessionBody(string name, long length) => new()
+    {
+        ["item"] = new JsonObject
+        {
+            ["@microsoft.graph.conflictBehavior"] = "fail",
+            ["name"] = name,
+            // OneDrive Personal checks the quota up front and answers 507 instead of failing at commit.
+            ["fileSize"] = length
+        }
+    };
+
     /// <summary>Creates an upload session that fails on an existing name; null means the object already exists.</summary>
     private async Task<Uri?> CreateUploadSessionAsync(StorageKey key, long length, CancellationToken cancellationToken)
     {
         Uri uri = ItemUri(key.Segments, "/createUploadSession");
-        string body = new JsonObject
+        string body = UploadSessionBody(key.Name, length).ToJsonString();
+        using HttpResponseMessage response = await SendAsync(() =>
         {
-            ["item"] = new JsonObject
+            HttpRequestMessage request = new(HttpMethod.Post, uri)
             {
-                ["@microsoft.graph.conflictBehavior"] = "fail",
-                ["name"] = key.Name,
-                // OneDrive Personal checks the quota up front and answers 507 instead of failing at commit.
-                ["fileSize"] = length
-            }
-        }.ToJsonString();
-        using HttpResponseMessage response = await SendAsync(() => new(HttpMethod.Post, uri)
-        {
-            Content = new StringContent(body, Encoding.UTF8, "application/json")
+                Content = new StringContent(body, Encoding.UTF8, "application/json")
+            };
+            // The body holds only the protocol file name, its length and the conflict behaviour, never content.
+            request.Options.Set(RequestDescription, body);
+            return request;
         }, authenticate: true, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.NotFound)
         {
@@ -622,6 +646,7 @@ public sealed class OneDriveStorage : ISyncStorage
                     // The upload URL is preauthenticated; Graph rejects (and must never receive) a bearer token there.
                     response = await _http.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken)
                         .ConfigureAwait(false);
+                    response.RequestMessage ??= request;
                 }
                 catch (Exception exception) when (IsTransport(exception, cancellationToken))
                 {
@@ -853,6 +878,8 @@ public sealed class OneDriveStorage : ISyncStorage
         HttpCompletionOption completion, CancellationToken cancellationToken)
     {
         bool refreshed = false;
+        // One correlation ID per logical request, as Microsoft recommends, echoed by Graph for support investigations.
+        string clientRequestId = Guid.NewGuid().ToString("D");
         for (int attempt = 1; ; attempt++)
         {
             using HttpRequestMessage request = create();
@@ -860,6 +887,8 @@ public sealed class OneDriveStorage : ISyncStorage
             {
                 string token = await _tokens.GetAccessTokenAsync(refreshed, cancellationToken).ConfigureAwait(false);
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                request.Headers.TryAddWithoutValidation("client-request-id", clientRequestId);
+                request.Headers.TryAddWithoutValidation("return-client-request-id", "true");
             }
             HttpResponseMessage response;
             try
@@ -868,11 +897,15 @@ public sealed class OneDriveStorage : ISyncStorage
             }
             catch (Exception exception) when (IsTransport(exception, cancellationToken))
             {
+                Report(request, null);
                 if (attempt >= _options.MaxAttempts)
                     throw new OneDriveException(OneDriveFailure.Network, "Microsoft Graph could not be reached.", exception);
                 await _options.Delay(Backoff(attempt), cancellationToken).ConfigureAwait(false);
                 continue;
             }
+            // Method, URL and the diagnostic description remain readable after the request is disposed.
+            response.RequestMessage ??= request;
+            Report(request, response);
             if (authenticate && response.StatusCode == HttpStatusCode.Unauthorized && !refreshed)
             {
                 response.Dispose();
@@ -919,16 +952,33 @@ public sealed class OneDriveStorage : ISyncStorage
         return TimeSpan.FromSeconds(seconds * (0.75 + Random.Shared.NextDouble() * 0.5));
     }
 
-    private static async Task EnsureSuccessAsync(HttpResponseMessage response, string operation, CancellationToken cancellationToken)
+    private async Task EnsureSuccessAsync(HttpResponseMessage response, string operation, CancellationToken cancellationToken)
     {
         if (!response.IsSuccessStatusCode)
             throw await FailureAsync(response, operation, cancellationToken).ConfigureAwait(false);
     }
 
-    private static async Task<OneDriveException> FailureAsync(HttpResponseMessage response, string operation,
+    /// <summary>Header-level diagnostics for each exchange; preauthenticated URLs are reduced to their host.</summary>
+    private void Report(HttpRequestMessage request, HttpResponseMessage? response)
+    {
+        if (_options.Diagnostics is null || request.RequestUri is null)
+            return;
+        request.Options.TryGetValue(RequestDescription, out string? description);
+        _options.Diagnostics(OneDriveRequestDiagnostics.FromHeaders(request, _options.GraphBaseAddress, response,
+            _options.AccessMode, request: description));
+    }
+
+    private async Task<OneDriveException> FailureAsync(HttpResponseMessage response, string operation,
         CancellationToken cancellationToken)
     {
-        (string? outer, string? inner) = await ErrorCodesAsync(response, cancellationToken).ConfigureAwait(false);
+        byte[] body = await ReadErrorAsync(response, cancellationToken).ConfigureAwait(false);
+        HttpRequestMessage? request = response.RequestMessage;
+        string? description = null;
+        request?.Options.TryGetValue(RequestDescription, out description);
+        OneDriveRequestDiagnostics diagnostics = OneDriveRequestDiagnostics.FromHeaders(request, _options.GraphBaseAddress,
+            response, _options.AccessMode, operation, description).WithError(body);
+        _options.Diagnostics?.Invoke(diagnostics);
+        string? outer = diagnostics.ErrorCode, inner = diagnostics.InnerErrorCode;
         string? code = inner ?? outer;
         int status = (int)response.StatusCode;
         string detail = string.Join(", ", new[] { $"HTTP {status}", outer, inner }.Where(part => part is not null).Distinct());
@@ -955,31 +1005,25 @@ public sealed class OneDriveStorage : ISyncStorage
             OneDriveFailure.Server => $"Microsoft Graph failed to {operation} ({detail}); retry later.",
             _ => $"Microsoft Graph could not {operation} ({detail})."
         };
-        return new(failure, message) { ErrorCode = code };
+        if (diagnostics.RequestId is { } requestId)
+            message += $" Microsoft request-id: {requestId}.";
+        if (failure is OneDriveFailure.Protocol or OneDriveFailure.PermissionDenied)
+            message += " Run 'artisanlogbook sync --onedrive --diagnostics' for sanitized request details.";
+        return new(failure, message) { ErrorCode = code, Diagnostics = diagnostics };
     }
 
-    /// <summary>Reads only the bounded Graph error codes; bodies are never logged or surfaced.</summary>
-    private static async Task<(string? Outer, string? Inner)> ErrorCodesAsync(HttpResponseMessage response,
-        CancellationToken cancellationToken)
+    /// <summary>Reads the bounded error body; it is parsed only for sanitized diagnostics, never logged verbatim.</summary>
+    private static async Task<byte[]> ReadErrorAsync(HttpResponseMessage response, CancellationToken cancellationToken)
     {
         try
         {
-            byte[] body = await ReadBoundedAsync(response, MaximumErrorBytes, cancellationToken).ConfigureAwait(false);
-            if (body.Length == 0)
-                return default;
-            JsonObject? error = JsonNode.Parse(body)?["error"] as JsonObject;
-            return (SafeCode(error?["code"]), SafeCode((error?["innerError"] as JsonObject)?["code"]));
+            return await ReadBoundedAsync(response, MaximumErrorBytes, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception exception) when (exception is JsonException or InvalidOperationException or IOException
-            or HttpRequestException or FormatException or OneDriveException)
+        catch (Exception exception) when (exception is InvalidOperationException or IOException
+            or HttpRequestException or OneDriveException)
         {
-            return default;
+            return [];
         }
-
-        static string? SafeCode(JsonNode? node) =>
-            node is JsonValue value && value.TryGetValue(out string? code) && code.Length <= 64
-                && code.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '.' or '-')
-                ? code : null;
     }
 
     private static async Task<JsonObject> ReadJsonAsync(HttpResponseMessage response, CancellationToken cancellationToken)

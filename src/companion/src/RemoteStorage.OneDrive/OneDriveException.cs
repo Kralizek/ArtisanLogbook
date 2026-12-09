@@ -49,6 +49,9 @@ public sealed class OneDriveException(OneDriveFailure failure, string message, E
     /// <summary>The Graph or identity error code when one was returned, for diagnostics.</summary>
     public string? ErrorCode { get; init; }
 
+    /// <summary>The sanitized failed request, when the failure came from a Microsoft Graph response.</summary>
+    public OneDriveRequestDiagnostics? Diagnostics { get; init; }
+
     internal static OneDriveException SignInRequired(string reason, Exception? inner = null, string? errorCode = null) =>
         new(OneDriveFailure.AuthenticationRequired,
             $"OneDrive sign-in is required ({reason}). Run 'artisanlogbook sync onedrive login' to sign in again.", inner)

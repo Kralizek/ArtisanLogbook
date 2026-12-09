@@ -34,6 +34,9 @@ public class SyncBranchSettings : DatabaseSettings
     [Description("Create a new namespace marker in a previously used directory whose marker is missing.")]
     public bool Reinitialize { get; init; }
 
+    [CommandOption("--diagnostics")]
+    [Description("With --onedrive: print sanitized Microsoft Graph request diagnostics (no tokens, upload URLs or content).")]
+    public bool Diagnostics { get; init; }
 }
 
 public sealed class SyncSettings : SyncBranchSettings
@@ -46,6 +49,8 @@ public sealed class SyncSettings : SyncBranchSettings
             return ValidationResult.Error("Specify the shared synchronization directory with --directory <PATH>, or use --onedrive.");
         if (TargetBatchMebibytes is < 1 or > MaximumTargetBatchMebibytes)
             return ValidationResult.Error($"--target-batch-mib must be between 1 and {MaximumTargetBatchMebibytes}.");
+        if (Diagnostics && !OneDrive)
+            return ValidationResult.Error("--diagnostics applies only to --onedrive.");
         return base.Validate();
     }
 }
@@ -69,17 +74,21 @@ public sealed class SyncCommand(ApplicationPaths paths, IAnsiConsole console, On
             ReinitializeStorage = settings.Reinitialize
         };
         SyncSummary summary;
+        OneDriveDiagnosticsTrace? trace = settings.Diagnostics ? new() : null;
+        OneDriveAccessMode mode = OneDriveAccessMode.AppFolder;
         try
         {
             if (settings.OneDrive)
             {
                 OneDriveConnection connection = oneDrive.Connections(paths).Load()
                     ?? throw new IOException("This installation is not connected to OneDrive. Run 'sync onedrive login' first.");
+                mode = connection.AccessMode;
                 // Silent acquisition only: synchronization never starts an interactive sign-in.
                 OneDriveAuthentication authentication = await oneDrive
                     .AuthenticateAsync(paths, connection.ClientId, cancellation.Token).ConfigureAwait(false);
                 using HttpClient http = oneDrive.HttpClient();
-                OneDriveStorage storage = oneDrive.Storage(http, authentication.ForAccount(connection.AccountId, connection.AccessMode), paths, connection);
+                OneDriveStorage storage = oneDrive.Storage(http, authentication.ForAccount(connection.AccountId, connection.AccessMode), paths, connection,
+                    trace is null ? null : trace.Add);
                 using Store store = new(database);
                 summary = await new SynchronizationService(store, storage, connection.LocationIdentity, state, options)
                     .SynchronizeAsync(cancellation.Token).ConfigureAwait(false);
@@ -102,6 +111,10 @@ public sealed class SyncCommand(ApplicationPaths paths, IAnsiConsole console, On
             console.WriteLine($"Synchronization rejected: {exception.Message}");
             console.WriteLine("The remote location is not a supported synchronization location. No history was changed.");
             return ExitCodes.Rejected;
+        }
+        finally
+        {
+            trace?.Print(console, mode);
         }
 
         Print(summary);
@@ -155,7 +168,7 @@ public sealed class SyncCommand(ApplicationPaths paths, IAnsiConsole console, On
 public sealed class SyncStatusSettings : SyncBranchSettings
 {
     public override ValidationResult Validate() =>
-        Directory is not null || Database is not null || TargetBatchMebibytes is not null || Reinitialize || OneDrive
+        Directory is not null || Database is not null || TargetBatchMebibytes is not null || Reinitialize || OneDrive || Diagnostics
             ? ValidationResult.Error("sync status reads local synchronization state only and accepts no options.")
             : ValidationResult.Success();
 }

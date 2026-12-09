@@ -539,6 +539,8 @@ artisanlogbook sync onedrive login --full-drive
 artisanlogbook sync onedrive login --client-id <APPLICATION-ID>
 artisanlogbook sync onedrive status
 artisanlogbook sync --onedrive
+artisanlogbook sync --onedrive --diagnostics
+artisanlogbook sync onedrive diagnose
 artisanlogbook sync onedrive logout
 ```
 
@@ -561,6 +563,25 @@ artisanlogbook sync onedrive logout
 - `status` prints the application, account, drive, app folder, authorization
   mode and location identity, then checks silent sign-in and app-folder access (exit code 3 on
   failure).
+- `sync --onedrive --diagnostics` additionally prints the last 40 Microsoft
+  Graph requests after the run, sanitized: method, path without query string,
+  status, Graph error and inner error codes, a bounded redacted error message,
+  `request-id`, `client-request-id`, date, authorization mode and, for
+  upload-session requests, the request body (protocol file name, length and
+  conflict behaviour only). Tokens, `Authorization` headers, query strings,
+  preauthenticated upload and download URLs and history content are never
+  printed. `--diagnostics` is valid only with `--onedrive`. Without it, a
+  failure still reports the HTTP status, error codes and `request-id`.
+- `diagnose` probes upload-session compatibility with the stored connection
+  and mode (silent sign-in only). It creates a new
+  `diagnostics-<timestamp>-<random>` folder in the app folder, compares
+  `createUploadSession` request variants there (each created session is
+  cancelled at once, so nothing is written), publishes one small probe object
+  through the production path, and deletes the folder by its ID unless
+  `--keep` is given. It never touches the `sync` folder, local checkpoints or
+  the history database, and never changes the authorization mode. Exit code 0
+  means the production request and path worked; see
+  [live acceptance diagnostics](onedrive.md#live-acceptance-diagnostics).
 - `logout` removes locally cached credentials and the connection. Remote
   history and local synchronization checkpoints are kept. It does not revoke
   the consent granted on Microsoft's side; see

@@ -306,6 +306,73 @@ public sealed class OneDriveCommandTests
         Assert.That(output, Does.Contain("different application"));
     }
 
+    [Test]
+    public async Task FailedRequestsAreDiagnosableWithoutRevealingSecrets()
+    {
+        ApplicationPaths a = Installation("a");
+        Seed(a, Craft("a-1"));
+        Assert.That((await Run(a, "sync", "onedrive", "login", "--client-id", ClientId)).Exit, Is.EqualTo(ExitCodes.Success));
+        _graph.Intercept = request =>
+        {
+            if (request.Method != HttpMethod.Post || !request.RequestUri!.AbsolutePath.EndsWith("/createUploadSession", StringComparison.Ordinal))
+                return null;
+            HttpResponseMessage response = FakeGraph.Error(System.Net.HttpStatusCode.BadRequest, "invalidRequest");
+            response.Headers.TryAddWithoutValidation("request-id", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+            return response;
+        };
+
+        (int exit, string output) = await Run(a, "sync", "--onedrive");
+        Assert.That(exit, Is.EqualTo(ExitCodes.Failed), output);
+        Assert.That(output, Does.Contain("could not create an upload session (HTTP 400, invalidRequest)")
+            .And.Contain("request-id: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").And.Contain("sync --onedrive --diagnostics"));
+        Assert.That(output, Does.Not.Contain("OneDrive request diagnostics"), "Normal output stays concise.");
+
+        (exit, output) = await Run(a, "sync", "--onedrive", "--diagnostics");
+        Assert.That(exit, Is.EqualTo(ExitCodes.Failed), output);
+        Assert.That(output, Does.Contain("OneDrive request diagnostics (AppFolder authorization;"));
+        string failed = output.Split('\n').Single(line => line.TrimStart().StartsWith("FAILED ", StringComparison.Ordinal));
+        Assert.That(failed, Does.Contain($"POST /v1.0/drives/drive-1/items/{_graph.IdOf("sync")}:/artisan-logbook-sync.json:/createUploadSession -> HTTP 400")
+            .And.Contain("error invalidRequest").And.Contain("operation create an upload session").And.Contain("authorization AppFolder")
+            .And.Contain("\"fileSize\":").And.Contain("request-id aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").And.Contain("client-request-id "));
+        Assert.That(output, Does.Not.Contain("Bearer").And.Not.Contain(FakeGraph.SecretMarker));
+        foreach (string token in _identity.IssuedTokens)
+            Assert.That(output, Does.Not.Contain(token));
+    }
+
+    [Test]
+    public async Task DiagnoseProbesUploadSessionsInAnIsolatedFolder()
+    {
+        ApplicationPaths a = Installation("a");
+        Seed(a, Craft("a-1"));
+        Assert.That((await Run(a, "sync", "onedrive", "login", "--client-id", ClientId)).Exit, Is.EqualTo(ExitCodes.Success));
+        Assert.That((await Run(a, "sync", "--onedrive")).Exit, Is.EqualTo(ExitCodes.Success));
+        IReadOnlyList<string> remote = _graph.Paths();
+        IReadOnlyDictionary<string, string> sync = _graph.Snapshot("sync");
+        string status = SyncStatus(a);
+        _graph.AllowDiagnosticAliases = true;
+
+        (int exit, string output) = await Run(a, "sync", "onedrive", "diagnose");
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+        Assert.That(output, Does.Contain("Authorization mode: AppFolder").And.Contain("[PASSED] production:")
+            .And.Contain("[PASSED] end-to-end:").And.Contain("[PASSED] cleanup:").And.Contain("isolated app-folder folder 'diagnostics-"));
+        Assert.That(output, Does.Not.Contain(FakeGraph.SecretMarker).And.Not.Contain("Bearer"));
+        Assert.That(_graph.Paths(), Is.EqualTo(remote));
+        Assert.That(_graph.Snapshot("sync"), Is.EqualTo(sync));
+        Assert.That(SyncStatus(a), Is.EqualTo(status), "Local checkpoints are untouched.");
+
+        // A rejected production request fails the command and points to the deliberate FullDrive comparison.
+        _graph.Intercept = request => request.Method == HttpMethod.Post
+            && request.RequestUri!.AbsolutePath.EndsWith("/createUploadSession", StringComparison.Ordinal)
+            ? FakeGraph.Error(System.Net.HttpStatusCode.BadRequest, "invalidRequest") : null;
+        (exit, output) = await Run(a, "sync", "onedrive", "diagnose");
+        Assert.That(exit, Is.EqualTo(ExitCodes.Failed), output);
+        Assert.That(output, Does.Contain("[FAILED] production:").And.Contain("HTTP 400").And.Contain("FullDrive"));
+        Assert.That(LoadConnection(a).AccessMode, Is.EqualTo(OneDriveAccessMode.AppFolder), "The mode is never changed automatically.");
+        Assert.That(_graph.Paths(), Is.EqualTo(remote));
+    }
+
+    private string SyncStatus(ApplicationPaths paths) => Run(paths, "sync", "status").GetAwaiter().GetResult().Output;
+
     private OneDriveConnection LoadConnection(ApplicationPaths paths) =>
         new OneDriveConnectionStore(paths.OneDriveDirectory).Load() ?? throw new AssertionException("Not connected.");
 
@@ -321,7 +388,11 @@ public sealed class OneDriveCommandTests
             ["sync", "onedrive", "login", "--client-id", "00000000-0000-0000-0000-000000000000"],
             ["sync", "onedrive", "status", "--directory", _directory],
             ["sync", "onedrive", "logout", "--onedrive"],
-            ["sync", "status", "--onedrive"]
+            ["sync", "status", "--onedrive"],
+            ["sync", "--directory", _directory, "--diagnostics"],
+            ["sync", "status", "--diagnostics"],
+            ["sync", "onedrive", "status", "--diagnostics"],
+            ["sync", "onedrive", "diagnose", "--onedrive"]
         ];
         foreach (string[] invocation in invocations)
         {
@@ -376,7 +447,7 @@ public sealed class OneDriveCommandTests
     private async Task<(int Exit, string Output)> Run(ApplicationPaths paths, params string[] args)
     {
         TestConsole console = new();
-        console.Profile.Width = 400;
+        console.Profile.Width = 1000;
         int exit = await CompanionCommandApp.Create(console, paths, installationHints: [], oneDrive: Environment(paths)).RunAsync(args);
         return (exit, console.Output);
     }

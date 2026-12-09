@@ -25,21 +25,59 @@ public sealed class OneDriveEnvironment
         OneDriveAuthentication.CreateAsync(clientId, TokenCache(paths.OneDriveDirectory), AuthenticationOptions, cancellationToken);
 
     internal OneDriveStorage Storage(HttpClient http, IOneDriveAccessTokenSource tokens, ApplicationPaths paths,
-        OneDriveConnection? connection) =>
+        OneDriveConnection? connection, Action<OneDriveRequestDiagnostics>? diagnostics = null, string? collection = null) =>
         new(http, tokens, ConfigureStorage(new OneDriveStorageOptions
         {
             ExpectedDriveId = connection?.DriveId,
             ExpectedAppFolderId = connection?.AppFolderId,
-            Collection = connection?.Collection ?? OneDriveConnection.DefaultCollection,
-            StagingDirectory = Path.Combine(paths.OneDriveDirectory, "staging")
+            Collection = collection ?? connection?.Collection ?? OneDriveConnection.DefaultCollection,
+            StagingDirectory = Path.Combine(paths.OneDriveDirectory, "staging"),
+            AccessMode = connection?.AccessMode,
+            Diagnostics = diagnostics
         }));
+}
+
+/// <summary>Keeps the most recent sanitized request diagnostics for printing; a failure detail replaces its header entry.</summary>
+internal sealed class OneDriveDiagnosticsTrace(int capacity = 40)
+{
+    private readonly List<OneDriveRequestDiagnostics> _entries = [];
+
+    public int Total { get; private set; }
+
+    public void Add(OneDriveRequestDiagnostics entry)
+    {
+        lock (_entries)
+        {
+            if (entry.Operation is not null && _entries.Count > 0 && _entries[^1] is { Operation: null } last
+                && last.Method == entry.Method && last.Endpoint == entry.Endpoint && last.Status == entry.Status)
+                _entries[^1] = entry;
+            else
+            {
+                Total++;
+                _entries.Add(entry);
+                if (_entries.Count > capacity)
+                    _entries.RemoveAt(0);
+            }
+        }
+    }
+
+    public void Print(IAnsiConsole console, OneDriveAccessMode mode)
+    {
+        OneDriveRequestDiagnostics[] entries;
+        lock (_entries)
+            entries = [.. _entries];
+        console.WriteLine($"OneDrive request diagnostics ({mode} authorization; last {entries.Length} of {Total} requests; " +
+            "sanitized: no tokens, query strings, upload URLs or content):");
+        foreach (OneDriveRequestDiagnostics entry in entries)
+            console.WriteLine($"  {(entry.IsFailure ? "FAILED " : "")}{entry}");
+    }
 }
 
 /// <summary>OneDrive account commands accept only their own options, never the sync options of the parent branch.</summary>
 public class OneDriveBranchSettings : SyncBranchSettings
 {
     public override ValidationResult Validate() =>
-        Directory is not null || Database is not null || TargetBatchMebibytes is not null || Reinitialize || OneDrive
+        Directory is not null || Database is not null || TargetBatchMebibytes is not null || Reinitialize || OneDrive || Diagnostics
             ? ValidationResult.Error("sync onedrive commands manage the OneDrive connection and accept no synchronization options.")
             : ValidationResult.Success();
 }
@@ -207,5 +245,76 @@ public sealed class OneDriveStatusCommand(ApplicationPaths paths, IAnsiConsole c
         }
         console.WriteLine("Connection check succeeded: signed in silently and reached the app folder.");
         return ExitCodes.Success;
+    }
+}
+
+public sealed class OneDriveDiagnoseSettings : OneDriveBranchSettings
+{
+    [CommandOption("--keep")]
+    [Description("Keep the isolated diagnostics folder (and its probe object) in the app folder instead of deleting it.")]
+    public bool Keep { get; init; }
+}
+
+/// <summary>
+/// Compares upload-session request variants in a new isolated folder of the app folder. It uses the existing connection
+/// and its authorization mode as they are, never signs in interactively, and never touches the synchronization
+/// collection, local checkpoints or history.
+/// </summary>
+public sealed class OneDriveDiagnoseCommand(ApplicationPaths paths, IAnsiConsole console, OneDriveEnvironment environment)
+    : AsyncCommand<OneDriveDiagnoseSettings>
+{
+    public override async Task<int> ExecuteAsync(CommandContext context, OneDriveDiagnoseSettings settings)
+    {
+        OneDriveConnection? connection = environment.Connections(paths).Load();
+        if (connection is null)
+        {
+            console.WriteLine("This installation is not connected to OneDrive. Run 'sync onedrive login'.");
+            return ExitCodes.Rejected;
+        }
+        string folder = OneDriveStorage.NewDiagnosticsCollection(DateTimeOffset.UtcNow);
+        console.WriteLine($"Authorization mode: {connection.AccessMode} " +
+            $"({string.Join(", ", OneDriveAuthentication.ScopesFor(connection.AccessMode))}).");
+        console.WriteLine($"Probing upload sessions in the isolated app-folder folder '{folder}'. The synchronization " +
+            $"folder '{connection.Collection}', local checkpoints and history are not touched.");
+
+        using HistoryTransferCancellation cancellation = new();
+        OneDriveUploadDiagnosticsReport report;
+        try
+        {
+            OneDriveAuthentication authentication = await environment
+                .AuthenticateAsync(paths, connection.ClientId, cancellation.Token).ConfigureAwait(false);
+            using HttpClient http = environment.HttpClient();
+            report = await environment.Storage(http, authentication.ForAccount(connection.AccountId, connection.AccessMode),
+                    paths, connection, collection: folder)
+                .RunUploadDiagnosticsAsync(settings.Keep, cancellation.Token).ConfigureAwait(false);
+        }
+        catch (OneDriveException exception)
+        {
+            console.WriteLine($"Diagnostics could not start ({exception.Failure}): {exception.Message}");
+            return ExitCodes.Failed;
+        }
+
+        foreach (OneDriveDiagnosticsStep step in report.Steps)
+        {
+            console.WriteLine($"[{step.Outcome.ToString().ToUpperInvariant()}] {step.Name}: {step.Description}.");
+            console.WriteLine($"    {step.Detail}");
+            if (step.Request is not null)
+                console.WriteLine($"    {step.Request}");
+        }
+        if (settings.Keep)
+            console.WriteLine($"The folder '{report.Folder}' was kept in the app folder; delete it when no longer needed.");
+        else if (!report.FolderRemoved && report.Steps.Any(step => step.Name == "create-folder" && step.Outcome == OneDriveDiagnosticsOutcome.Passed))
+            console.WriteLine($"The folder '{report.Folder}' could not be deleted; remove it from the app folder manually.");
+
+        bool sessionsFailed = report.Steps.Where(step => step.Name is not ("app-folder" or "drive-id" or "create-folder" or "cleanup"))
+            .All(step => step.Outcome != OneDriveDiagnosticsOutcome.Passed);
+        if (sessionsFailed && connection.AccessMode == OneDriveAccessMode.AppFolder)
+            console.WriteLine("No upload session could be created with AppFolder authorization. To compare deliberately with " +
+                "FullDrive (Files.ReadWrite, access to ALL your files), see 'Live acceptance diagnostics' in docs/companion/onedrive.md; " +
+                "the mode is never changed automatically.");
+        console.WriteLine("Share this output when reporting the problem: it contains no tokens, upload URLs or history content.");
+        // Comparison variants may legitimately fail; the production request and path decide the result.
+        return report.Steps.Count(step => step.Name is "production" or "end-to-end" && step.Outcome == OneDriveDiagnosticsOutcome.Passed) == 2
+            ? ExitCodes.Success : ExitCodes.Failed;
     }
 }

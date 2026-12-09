@@ -496,10 +496,19 @@ is not available.
   as gaps or incomplete batches; corrupted ones are rejected without
   advancing checkpoints; a deleted collection requires explicit
   reinitialization.
-- Never logged: tokens, `Authorization` headers, preauthenticated upload or
-  download URLs, request and response bodies, and evidence payloads. Error
-  messages include only status codes and bounded Graph error codes. The device
-  code is shown only in the interactive login prompt.
+- Never logged: tokens, `Authorization` headers, query strings,
+  preauthenticated upload or download URLs, response bodies and history
+  payloads. Error messages include the status code, bounded Graph error codes
+  and the Microsoft `request-id`. The opt-in
+  [diagnostics](#live-acceptance-diagnostics) additionally show Graph paths
+  (which contain item IDs), a bounded error message with URLs and token-like
+  values redacted, `client-request-id`, and the upload-session request body,
+  which holds only the protocol file name, its length and the conflict
+  behaviour. The device code is shown only in the interactive login prompt.
+- Every Graph request carries a random `client-request-id` (one per logical
+  request, reused for its retries) and asks Graph to echo it, so a failure
+  can be correlated by Microsoft support. Preauthenticated upload and
+  download URLs receive neither it nor the bearer token.
 - Signed or encrypted payloads would require a new protocol version and an
   explicit future decision.
 
@@ -507,8 +516,9 @@ is not available.
 
 These steps prove that Microsoft Graph honours the permission, addressing,
 conflict and upload-session semantics for personal accounts. The owner
-performs them with a real account. **Live acceptance has not been performed
-and must not be marked as passed without recorded evidence.**
+performs them with a real account. **Live acceptance has not passed and must
+not be marked as passed without recorded evidence.** See the
+[first live results](#first-live-results-stage-a-in-progress).
 
 Use:
 
@@ -635,8 +645,125 @@ installation.
    application at <https://account.live.com/consent/Manage>, sign in again
    and confirm that consent is requested anew.
 
-**Result: not yet performed.** The official registration exists, but the
-implementing agent has no authorized account; the owner performs these checks.
+### First live results (Stage A, in progress)
+
+The owner ran Stage A with the official registration, a personal Microsoft
+account and `sync onedrive login --browser` at build `4e37b8f`.
+
+**Verified:**
+
+- Browser sign-in requested only `Files.ReadWrite.AppFolder` and succeeded
+  ("Signed in successfully (AppFolder mode)"). Restricted consent and app
+  folder discovery through `special/approot` work with the official
+  registration.
+- The first `sync --onedrive` failed with: "Microsoft Graph could not create an
+  upload session (HTTP 400, invalidRequest)". Nothing was published or
+  imported; 7008 changes remained pending at published revision 0.
+- The failure happens during namespace initialization, before any history
+  batch is prepared. C08 resolves the namespace first: it reads the marker
+  (absent), then publishes `artisan-logbook-sync.json` through
+  `PublishIfAbsentAsync`. The provider confirms the app folder, creates and
+  pins the `sync` collection by ID, and then calls
+  `POST /drives/{drive-id}/items/{sync-id}:/artisan-logbook-sync.json:/createUploadSession`
+  with `{"item":{"@microsoft.graph.conflictBehavior":"fail","name":"artisan-logbook-sync.json","fileSize":N}}`.
+  That first upload-session request returned `400`. The storage failure leaves
+  the namespace unbound, so no checkpoint changed and no batch was prepared.
+- Folder creation by parent ID (`POST …/items/{app-folder-id}/children`)
+  succeeded in the same run. Plain item-ID addressing, with `!` in personal
+  IDs sent percent-encoded as `%21`, therefore works under AppFolder.
+
+**Not established (hypotheses under investigation):**
+
+1. OneDrive Personal rejects the documented optional `fileSize` (or `name`)
+   item property. The API reference documents both for personal accounts.
+2. The parent-ID-plus-relative-path form differs from the `special/approot`
+   path form, or from `/me/drive/items/{id}`, for this operation and
+   authorization. Upload-session creation under `approot` is the form
+   [the app folder guide](https://learn.microsoft.com/graph/onedrive-sharepoint-appfolder)
+   shows.
+3. The ID-plus-path form mishandles the percent-encoded `!` (`%21`) in the
+   parent ID, or the `parentReference.driveId` form (casing or a dropped
+   leading zero, as reported in
+   [abraunegg/onedrive#3072](https://github.com/abraunegg/onedrive/issues/3072)).
+4. `createUploadSession` is not supported under `Files.ReadWrite.AppFolder` on
+   personal accounts. The permission table lists only `Files.ReadWrite`. The
+   status is `400`, not the `403` of the earlier AppFolder reports, so this is
+   not assumed.
+
+Two unanswered Microsoft Q&A threads report the same `400 invalidRequest`
+from `createUploadSession` on personal accounts with the same ID-relative
+form:
+[one with `Files.ReadWrite`](https://learn.microsoft.com/answers/questions/6067311),
+both with and without `fileSize`, and
+[one with `Files.ReadWrite.AppFolder`](https://learn.microsoft.com/answers/questions/6085118).
+Neither identifies a cause, so the production request is unchanged until
+[`diagnose`](#live-acceptance-diagnostics) isolates one.
+
+**Stage A has not passed.** Nothing beyond sign-in and app-folder discovery is
+verified live.
+
+### Live acceptance diagnostics
+
+`sync onedrive diagnose` compares upload-session requests against the live
+service without touching synchronization:
+
+- It uses the stored connection and mode with silent sign-in. It never signs
+  in interactively and never changes the mode.
+- It reads `/me/drive` (read-only) to compare the drive ID form with the app
+  folder's `parentReference.driveId`. A refusal under AppFolder is reported
+  as skipped.
+- It creates a new, uniquely named `diagnostics-<timestamp>-<random>` folder
+  in the app folder (by parent ID, `conflictBehavior=fail`). It refuses to run
+  in any other collection or in a folder that already exists.
+- It sends one `createUploadSession` per variant for `probe.txt` in that
+  folder, and cancels each created session immediately, so nothing is written:
+
+  | Variant | Request |
+  | --- | --- |
+  | `production` | Exactly the production URL form and body |
+  | `no-file-size` | Without `fileSize` |
+  | `conflict-only` | Only `conflictBehavior=fail` in `item` |
+  | `empty-body` | `{}` (the documented default conflict behaviour is `fail`) |
+  | `no-body` | No request body |
+  | `unescaped-ids` | Drive and parent IDs not percent-encoded (skipped when identical) |
+  | `me-drive-items` | `/me/drive/items/{parent-id}:/probe.txt:/createUploadSession` (comparison only) |
+  | `approot-path` | `/me/drive/special/approot:/{folder}/probe.txt:/createUploadSession` (comparison only) |
+
+- It runs the production `PublishIfAbsentAsync` path for `probe.json` twice
+  (expecting `Created`, then `AlreadyExists`) and reads it back.
+- It deletes the diagnostics folder by its ID (to the OneDrive recycle bin)
+  unless `--keep` is given.
+
+Every step prints its outcome and the sanitized exchange: status, error codes,
+message, `request-id` and `client-request-id`. The comparison variants only
+locate a cause. The production addressing (ID-pinned collection, no mutable
+alias) and create-if-absent semantics are changed only after a variant is
+confirmed live, and never to an overwrite-capable `PUT`. Exit code 0 means
+the production request and path worked.
+
+Procedure for the owner, on the isolated installation that reproduced the
+failure:
+
+```sh
+artisanlogbook sync onedrive status
+artisanlogbook sync onedrive diagnose
+artisanlogbook sync --onedrive --diagnostics
+```
+
+Share the full output; it contains no secrets. If every variant fails under
+AppFolder, a controlled comparison with FullDrive is the owner's explicit
+decision, with the same requests:
+
+```sh
+artisanlogbook sync onedrive login --browser --full-drive
+artisanlogbook sync onedrive diagnose
+artisanlogbook sync onedrive login --browser
+```
+
+The last command returns to AppFolder. Revoke the broader consent at
+<https://account.live.com/consent/Manage> afterwards.
+
+**Result: in progress.** See [first live results](#first-live-results-stage-a-in-progress).
 
 ## Remaining work
 
@@ -647,6 +774,8 @@ implementing agent has no authorized account; the owner performs these checks.
     actionable state, and back off on `Throttled` and `Network`.
   - Coordinate exclusive DuckDB access with `serve`.
 - **C11 and C12:** status and sign-in UI.
-- Run [live acceptance](#live-acceptance) and decide, from Stage A's result,
+- Resolve the `createUploadSession` `400` from the
+  [first live results](#first-live-results-stage-a-in-progress) with
+  `diagnose`, then finish [live acceptance](#live-acceptance) and decide, from Stage A's result,
   whether AppFolder mode works for new consents with the official
   registration.

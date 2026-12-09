@@ -79,6 +79,11 @@ public static class CompanionCommandApp
                     onedrive.AddCommand<OneDriveStatusCommand>("status")
                         .WithDescription("Show the OneDrive connection and check silent sign-in and app folder access.")
                         .WithExample(["sync", "onedrive", "status"]);
+                    onedrive.AddCommand<OneDriveDiagnoseCommand>("diagnose")
+                        .WithDescription("Probe upload-session compatibility in an isolated diagnostics folder of the app " +
+                            "folder; never touches synchronized history or checkpoints.")
+                        .WithExample(["sync", "onedrive", "diagnose"])
+                        .WithExample(["sync", "onedrive", "diagnose", "--keep"]);
                 });
             });
             config.AddCommand<StatusCommand>("status")
