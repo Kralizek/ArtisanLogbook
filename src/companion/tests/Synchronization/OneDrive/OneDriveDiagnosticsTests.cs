@@ -75,7 +75,7 @@ public sealed class OneDriveDiagnosticsTests
             Assert.That(Guid.TryParse(diagnostics.ClientRequestId, out _), Is.True);
             Assert.That(diagnostics.AccessMode, Is.EqualTo(OneDriveAccessMode.AppFolder));
             Assert.That(diagnostics.Request, Is.EqualTo(
-                "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"fail\",\"name\":\"artisan-logbook-sync.json\",\"fileSize\":3}}"));
+                "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"fail\",\"name\":\"artisan-logbook-sync.json\"}}"));
             Assert.That(diagnostics.ErrorMessage, Does.StartWith("Invalid request at <url> for <redacted>"));
             Assert.That(inner.Message, Does.Contain("HTTP 400, invalidRequest, invalidParameter")
                 .And.Contain($"request-id: {RequestId}").And.Contain("--diagnostics"));
@@ -144,7 +144,7 @@ public sealed class OneDriveDiagnosticsTests
         {
             ("app-folder", OneDriveDiagnosticsOutcome.Passed), ("drive-id", OneDriveDiagnosticsOutcome.Passed),
             ("create-folder", OneDriveDiagnosticsOutcome.Passed), ("production", OneDriveDiagnosticsOutcome.Passed),
-            ("no-file-size", OneDriveDiagnosticsOutcome.Passed), ("conflict-only", OneDriveDiagnosticsOutcome.Passed),
+            ("legacy-file-size", OneDriveDiagnosticsOutcome.ExpectedFailure), ("conflict-only", OneDriveDiagnosticsOutcome.Passed),
             ("empty-body", OneDriveDiagnosticsOutcome.Passed), ("no-body", OneDriveDiagnosticsOutcome.Passed),
             ("unescaped-ids", OneDriveDiagnosticsOutcome.Passed), ("me-drive-items", OneDriveDiagnosticsOutcome.Passed),
             ("approot-path", OneDriveDiagnosticsOutcome.Passed), ("end-to-end", OneDriveDiagnosticsOutcome.Passed),
@@ -161,10 +161,10 @@ public sealed class OneDriveDiagnosticsTests
     }
 
     [Test]
-    public async Task TheProbeIsolatesARejectedRequestPropertyAndKeepsTheFolderOnRequest()
+    public async Task TheHistoricalFileSizeProbeIsAnExpectedRejectionAndTheFolderIsKeptOnRequest()
     {
         _graph.AllowDiagnosticAliases = true;
-        // Simulates the hypothesis that OneDrive Personal rejects the optional fileSize property.
+        // The live rejection of fileSize, with support identifiers.
         _graph.Intercept = request => IsUploadSession(request) && Body(request).Contains("fileSize", StringComparison.Ordinal)
             ? InvalidRequest(request) : null;
         string folder = OneDriveStorage.NewDiagnosticsCollection(DateTimeOffset.UtcNow);
@@ -173,14 +173,31 @@ public sealed class OneDriveDiagnosticsTests
             .RunUploadDiagnosticsAsync(keep: true, CancellationToken.None);
 
         Dictionary<string, OneDriveDiagnosticsStep> steps = report.Steps.ToDictionary(step => step.Name);
-        Assert.That(steps["production"].Outcome, Is.EqualTo(OneDriveDiagnosticsOutcome.Failed));
-        Assert.That(steps["production"].Request!.RequestId, Is.EqualTo(RequestId));
-        Assert.That(steps["production"].Request!.InnerErrorCode, Is.EqualTo("invalidParameter"));
-        Assert.That(steps["no-file-size"].Outcome, Is.EqualTo(OneDriveDiagnosticsOutcome.Passed));
+        Assert.That(steps["production"].Outcome, Is.EqualTo(OneDriveDiagnosticsOutcome.Passed));
+        Assert.That(steps["legacy-file-size"].Outcome, Is.EqualTo(OneDriveDiagnosticsOutcome.ExpectedFailure));
+        Assert.That(steps["legacy-file-size"].Request!.RequestId, Is.EqualTo(RequestId));
+        Assert.That(steps["legacy-file-size"].Request!.InnerErrorCode, Is.EqualTo("invalidParameter"));
         Assert.That(steps["unescaped-ids"].Outcome, Is.EqualTo(OneDriveDiagnosticsOutcome.Skipped), "drive-1 has nothing to escape.");
-        Assert.That(steps["end-to-end"].Outcome, Is.EqualTo(OneDriveDiagnosticsOutcome.Failed));
+        Assert.That(steps["end-to-end"].Outcome, Is.EqualTo(OneDriveDiagnosticsOutcome.Passed), steps["end-to-end"].Detail);
+        Assert.That(steps["end-to-end"].Detail, Does.Contain("AlreadyExists").And.Contain("identical"));
         Assert.That(steps.ContainsKey("cleanup"), Is.False);
-        Assert.That(_graph.Paths(), Is.EqualTo(new[] { folder }), "The kept folder holds no probe object.");
+        Assert.That(_graph.Paths(), Is.EquivalentTo(new[] { folder, $"{folder}/probe.json" }),
+            "The kept folder holds only the end-to-end probe object.");
         Assert.That(_graph.OpenSessions, Is.Zero);
+    }
+
+    [Test]
+    public async Task ARejectedProductionRequestIsAFailureNotAnExpectedOne()
+    {
+        _graph.AllowDiagnosticAliases = true;
+        _graph.Intercept = request => IsUploadSession(request) ? InvalidRequest(request) : null;
+
+        OneDriveUploadDiagnosticsReport report = await _graph.Storage(options: new() { Collection = OneDriveStorage.NewDiagnosticsCollection(DateTimeOffset.UtcNow) })
+            .RunUploadDiagnosticsAsync(keep: false, CancellationToken.None);
+
+        Dictionary<string, OneDriveDiagnosticsStep> steps = report.Steps.ToDictionary(step => step.Name);
+        Assert.That(steps["production"].Outcome, Is.EqualTo(OneDriveDiagnosticsOutcome.Failed));
+        Assert.That(steps["end-to-end"].Outcome, Is.EqualTo(OneDriveDiagnosticsOutcome.Failed));
+        Assert.That(report.FolderRemoved, Is.True);
     }
 }

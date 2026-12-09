@@ -221,7 +221,7 @@ public sealed partial class OneDriveStorage : ISyncStorage
                     .ConfigureAwait(false);
                 for (int session = 0; session <= _options.MaxSessionRestarts; session++)
                 {
-                    Uri? uploadUrl = await CreateUploadSessionAsync(key, length, cancellationToken).ConfigureAwait(false);
+                    Uri? uploadUrl = await CreateUploadSessionAsync(key, cancellationToken).ConfigureAwait(false);
                     if (uploadUrl is null)
                         return PublishOutcome.AlreadyExists;
                     UploadResult result = await UploadAsync(uploadUrl, key, source, start, length, cancellationToken)
@@ -563,31 +563,31 @@ public sealed partial class OneDriveStorage : ISyncStorage
 
     /// <summary>
     /// The upload-session request body. The ID-relative URL already names the new file; <c>name</c> repeats it as the
-    /// API reference requires, and <c>conflictBehavior=fail</c> makes the service enforce create-if-absent.
+    /// API reference requires, and <c>conflictBehavior=fail</c> makes the service enforce create-if-absent. The
+    /// documented optional <c>fileSize</c> is deliberately absent: live OneDrive Personal answers 400
+    /// <c>invalidRequest</c> when it is present, so quota exhaustion is detected during the upload instead.
     /// </summary>
-    internal static JsonObject UploadSessionBody(string name, long length) => new()
+    internal static JsonObject UploadSessionBody(string name) => new()
     {
         ["item"] = new JsonObject
         {
             ["@microsoft.graph.conflictBehavior"] = "fail",
-            ["name"] = name,
-            // OneDrive Personal checks the quota up front and answers 507 instead of failing at commit.
-            ["fileSize"] = length
+            ["name"] = name
         }
     };
 
     /// <summary>Creates an upload session that fails on an existing name; null means the object already exists.</summary>
-    private async Task<Uri?> CreateUploadSessionAsync(StorageKey key, long length, CancellationToken cancellationToken)
+    private async Task<Uri?> CreateUploadSessionAsync(StorageKey key, CancellationToken cancellationToken)
     {
         Uri uri = ItemUri(key.Segments, "/createUploadSession");
-        string body = UploadSessionBody(key.Name, length).ToJsonString();
+        string body = UploadSessionBody(key.Name).ToJsonString();
         using HttpResponseMessage response = await SendAsync(() =>
         {
             HttpRequestMessage request = new(HttpMethod.Post, uri)
             {
                 Content = new StringContent(body, Encoding.UTF8, "application/json")
             };
-            // The body holds only the protocol file name, its length and the conflict behaviour, never content.
+            // The body holds only the protocol file name and the conflict behaviour, never content.
             request.Options.Set(RequestDescription, body);
             return request;
         }, authenticate: true, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
@@ -695,7 +695,16 @@ public sealed partial class OneDriveStorage : ISyncStorage
                         case HttpStatusCode.Conflict:
                             // Another publisher committed the same name first; this session's bytes are discarded.
                             return UploadResult.Conflict;
-                        case HttpStatusCode.NotFound or HttpStatusCode.Gone or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden:
+                        case HttpStatusCode.Forbidden:
+                            {
+                                // Without an up-front size, a full drive is reported while fragments are uploaded.
+                                OneDriveException failure = await FailureAsync(response, "upload a fragment", cancellationToken)
+                                    .ConfigureAwait(false);
+                                if (failure.Failure == OneDriveFailure.QuotaExceeded)
+                                    throw failure;
+                                return UploadResult.SessionLost;
+                            }
+                        case HttpStatusCode.NotFound or HttpStatusCode.Gone or HttpStatusCode.Unauthorized:
                             return UploadResult.SessionLost;
                         case HttpStatusCode.RequestedRangeNotSatisfiable:
                             {
@@ -709,8 +718,7 @@ public sealed partial class OneDriveStorage : ISyncStorage
                                 continue;
                             }
                         case HttpStatusCode.InsufficientStorage:
-                            throw new OneDriveException(OneDriveFailure.QuotaExceeded,
-                                "The OneDrive storage quota is exhausted; free space and retry.");
+                            throw await FailureAsync(response, "upload a fragment", cancellationToken).ConfigureAwait(false);
                         default:
                             if (IsRetryable(response.StatusCode))
                             {

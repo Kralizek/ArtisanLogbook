@@ -8,7 +8,9 @@ public enum OneDriveDiagnosticsOutcome
 {
     Passed,
     Failed,
-    Skipped
+    Skipped,
+    /// <summary>A historical compatibility probe was rejected as the live service is known to do; not a failure.</summary>
+    ExpectedFailure
 }
 
 /// <summary>One probe step: what was tried, its outcome and the sanitized exchange that decided it.</summary>
@@ -79,7 +81,7 @@ public sealed partial class OneDriveStorage
         bool removed = false;
         try
         {
-            foreach ((string name, string description, string path, string? body) in Variants(root, folder!))
+            foreach ((string name, string description, string path, string? body, bool historical) in Variants(root, folder!))
             {
                 if (name == "unescaped-ids" && path == Variants(root, folder!).First().Path)
                 {
@@ -87,8 +89,15 @@ public sealed partial class OneDriveStorage
                         "The IDs contain no characters that are escaped, so this equals the production request."));
                     continue;
                 }
-                steps.Add(await UploadSessionVariantAsync(name, description, new Uri(_options.GraphBaseAddress, path), body,
-                    cancellationToken).ConfigureAwait(false));
+                OneDriveDiagnosticsStep step = await UploadSessionVariantAsync(name, description,
+                    new Uri(_options.GraphBaseAddress, path), body, cancellationToken).ConfigureAwait(false);
+                if (historical && step.Outcome == OneDriveDiagnosticsOutcome.Failed && step.Request?.Status == 400)
+                    step = step with
+                    {
+                        Outcome = OneDriveDiagnosticsOutcome.ExpectedFailure,
+                        Detail = "Rejected as OneDrive Personal is known to reject fileSize; synchronization no longer sends it. " + step.Detail
+                    };
+                steps.Add(step);
             }
             steps.Add(await EndToEndAsync(cancellationToken).ConfigureAwait(false));
         }
@@ -104,29 +113,44 @@ public sealed partial class OneDriveStorage
         return new(_options.Collection, _options.AccessMode, steps, removed);
     }
 
-    private IEnumerable<(string Name, string Description, string Path, string? Body)> Variants(OneDriveAppFolder root, string folder)
+    /// <summary>
+    /// Upload-session requests to compare. <c>production</c> is exactly what synchronization sends;
+    /// <c>legacy-file-size</c> is the historical request that live OneDrive Personal rejected, kept as an explicitly
+    /// labelled compatibility probe. The remaining variants only help locate a future incompatibility.
+    /// </summary>
+    private IEnumerable<(string Name, string Description, string Path, string? Body, bool Historical)> Variants(
+        OneDriveAppFolder root, string folder)
     {
         string drive = Uri.EscapeDataString(root.DriveId), id = Uri.EscapeDataString(folder);
-        string production = UploadSessionBody(ProbeFileName, ProbeLength).ToJsonString();
-        yield return ("production", "Production request: parent ID + file name, body {conflictBehavior, name, fileSize}",
-            $"drives/{drive}/items/{id}:/{ProbeFileName}:/createUploadSession", production);
-        yield return ("no-file-size", "As production without the optional fileSize",
-            $"drives/{drive}/items/{id}:/{ProbeFileName}:/createUploadSession",
-            new JsonObject { ["item"] = new JsonObject { ["@microsoft.graph.conflictBehavior"] = "fail", ["name"] = ProbeFileName } }.ToJsonString());
+        string session = $"drives/{drive}/items/{id}:/{ProbeFileName}:/createUploadSession";
+        string production = UploadSessionBody(ProbeFileName).ToJsonString();
+        yield return ("production", "Production request: parent ID + file name, body {conflictBehavior, name}",
+            session, production, false);
+        yield return ("legacy-file-size", "Historical compatibility probe (not used by synchronization): production plus fileSize",
+            session, LegacyUploadSessionBody(ProbeFileName, ProbeLength), true);
         yield return ("conflict-only", "As production with only conflictBehavior=fail in the item",
-            $"drives/{drive}/items/{id}:/{ProbeFileName}:/createUploadSession",
-            new JsonObject { ["item"] = new JsonObject { ["@microsoft.graph.conflictBehavior"] = "fail" } }.ToJsonString());
+            session, new JsonObject { ["item"] = new JsonObject { ["@microsoft.graph.conflictBehavior"] = "fail" } }.ToJsonString(), false);
         yield return ("empty-body", "As production with an empty JSON body (documented default conflictBehavior is fail)",
-            $"drives/{drive}/items/{id}:/{ProbeFileName}:/createUploadSession", "{}");
-        yield return ("no-body", "As production without any request body",
-            $"drives/{drive}/items/{id}:/{ProbeFileName}:/createUploadSession", null);
+            session, "{}", false);
+        yield return ("no-body", "As production without any request body", session, null, false);
         yield return ("unescaped-ids", "As production with drive and item IDs not percent-escaped",
-            $"drives/{root.DriveId}/items/{folder}:/{ProbeFileName}:/createUploadSession", production);
+            $"drives/{root.DriveId}/items/{folder}:/{ProbeFileName}:/createUploadSession", production, false);
         yield return ("me-drive-items", "Production body through /me/drive/items/{parent-id} (comparison only)",
-            $"me/drive/items/{id}:/{ProbeFileName}:/createUploadSession", production);
+            $"me/drive/items/{id}:/{ProbeFileName}:/createUploadSession", production, false);
         yield return ("approot-path", "Production body through the /me/drive/special/approot path alias (comparison only)",
-            $"me/drive/special/approot:/{Uri.EscapeDataString(_options.Collection)}/{ProbeFileName}:/createUploadSession", production);
+            $"me/drive/special/approot:/{Uri.EscapeDataString(_options.Collection)}/{ProbeFileName}:/createUploadSession", production, false);
     }
+
+    /// <summary>The body sent before live acceptance showed that OneDrive Personal rejects <c>fileSize</c>.</summary>
+    private static string LegacyUploadSessionBody(string name, long length) => new JsonObject
+    {
+        ["item"] = new JsonObject
+        {
+            ["@microsoft.graph.conflictBehavior"] = "fail",
+            ["name"] = name,
+            ["fileSize"] = length
+        }
+    }.ToJsonString();
 
     /// <summary>One createUploadSession request; a created session is cancelled at once, so nothing is written.</summary>
     private async Task<OneDriveDiagnosticsStep> UploadSessionVariantAsync(string name, string description, Uri uri, string? body,
@@ -164,16 +188,21 @@ public sealed partial class OneDriveStorage
         }
     }
 
-    /// <summary>The production publish path in the diagnostic collection: create, then create-if-absent again, then read.</summary>
+    /// <summary>
+    /// The production publish path in the diagnostic collection: create, publish again (create-if-absent must report the
+    /// existing object without replacing it), then read the object back and compare the bytes.
+    /// </summary>
     private async Task<OneDriveDiagnosticsStep> EndToEndAsync(CancellationToken cancellationToken)
     {
-        const string description = "Production PublishIfAbsentAsync of probe.json twice (Created, then AlreadyExists), then read back";
+        const string description = "Production PublishIfAbsentAsync of probe.json, then again with different bytes " +
+            "(Created, then AlreadyExists without replacement), then read back";
         byte[] content = Encoding.UTF8.GetBytes($"{{\"probe\":\"artisan-logbook upload diagnostics\",\"at\":\"{_options.TimeProvider.GetUtcNow():O}\"}}");
+        byte[] rival = Encoding.UTF8.GetBytes("{\"probe\":\"must not replace the first object\"}");
         StorageKey key = StorageKey.Of("probe.json");
         try
         {
             PublishOutcome first = await PublishIfAbsentAsync(key, new MemoryStream(content), cancellationToken).ConfigureAwait(false);
-            PublishOutcome second = await PublishIfAbsentAsync(key, new MemoryStream(content), cancellationToken).ConfigureAwait(false);
+            PublishOutcome second = await PublishIfAbsentAsync(key, new MemoryStream(rival), cancellationToken).ConfigureAwait(false);
             byte[]? read = null;
             await using (Stream? stream = await OpenReadAsync(key, cancellationToken).ConfigureAwait(false))
             {
@@ -187,7 +216,9 @@ public sealed partial class OneDriveStorage
             bool passed = first == PublishOutcome.Created && second == PublishOutcome.AlreadyExists
                 && read is not null && read.AsSpan().SequenceEqual(content);
             return new("end-to-end", description, passed ? OneDriveDiagnosticsOutcome.Passed : OneDriveDiagnosticsOutcome.Failed,
-                $"first {first}, second {second}, read back {(read is null ? "nothing" : read.AsSpan().SequenceEqual(content) ? "identical bytes" : "different bytes")}");
+                $"first {first}, second {second}, read back {(read is null ? "nothing"
+                    : read.AsSpan().SequenceEqual(content) ? "the first object's bytes (identical)"
+                    : read.AsSpan().SequenceEqual(rival) ? "the second publisher's bytes — overwritten" : "different bytes")}");
         }
         catch (StorageUnavailableException exception)
         {

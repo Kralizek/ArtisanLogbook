@@ -567,7 +567,7 @@ artisanlogbook sync onedrive logout
   Graph requests after the run, sanitized: method, path without query string,
   status, Graph error and inner error codes, a bounded redacted error message,
   `request-id`, `client-request-id`, date, authorization mode and, for
-  upload-session requests, the request body (protocol file name, length and
+  upload-session requests, the request body (protocol file name and
   conflict behaviour only). Tokens, `Authorization` headers, query strings,
   preauthenticated upload and download URLs and history content are never
   printed. `--diagnostics` is valid only with `--onedrive`. Without it, a
@@ -577,9 +577,12 @@ artisanlogbook sync onedrive logout
   `diagnostics-<timestamp>-<random>` folder in the app folder, compares
   `createUploadSession` request variants there (each created session is
   cancelled at once, so nothing is written), publishes one small probe object
-  through the production path, and deletes the folder by its ID unless
+  through the production path, publishes different bytes under the same name
+  to confirm it is not replaced, reads it back, and deletes the folder by its ID unless
   `--keep` is given. It never touches the `sync` folder, local checkpoints or
-  the history database, and never changes the authorization mode. Exit code 0
+  the history database, and never changes the authorization mode. The
+  historical `legacy-file-size` request, which OneDrive Personal rejects, is
+  kept as a labelled probe and reported as `[EXPECTED FAILURE]`. Exit code 0
   means the production request and path worked; see
   [live acceptance diagnostics](onedrive.md#live-acceptance-diagnostics).
 - `logout` removes locally cached credentials and the connection. Remote

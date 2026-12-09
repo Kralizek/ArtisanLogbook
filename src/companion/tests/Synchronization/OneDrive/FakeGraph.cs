@@ -366,16 +366,16 @@ internal sealed class FakeGraph : HttpMessageHandler
             Violation("An upload session was created without conflictBehavior=fail.");
         if (item["name"] is { } name && name.GetValue<string>() != path[(path.LastIndexOf('/') + 1)..])
             Violation("The upload session name differs from its path.");
-        long size = item["fileSize"]?.GetValue<long>() ?? 0;
+        // Live OneDrive Personal rejects the documented optional fileSize property.
+        if (item.ContainsKey("fileSize"))
+            return Error(HttpStatusCode.BadRequest, "invalidRequest");
         string parent = path[..Math.Max(0, path.LastIndexOf('/'))];
         if (!_items.TryGetValue(parent, out Item? container) || container.Content is not null)
             return Error(HttpStatusCode.NotFound, "itemNotFound");
         if (_items.ContainsKey(path))
             return Error(HttpStatusCode.Conflict, "nameAlreadyExists");
-        if (size > QuotaRemaining)
-            return Error(HttpStatusCode.InsufficientStorage, "quotaLimitReached");
         string id = $"s{++_ids}";
-        _sessions[id] = new(path, new byte[size]);
+        _sessions[id] = new(path);
         return Json(HttpStatusCode.OK, new JsonObject
         {
             ["uploadUrl"] = $"https://{UploadHost}/session/{id}?{SecretMarker}",
@@ -401,23 +401,29 @@ internal sealed class FakeGraph : HttpMessageHandler
                 return Error(HttpStatusCode.MethodNotAllowed, "invalidRequest");
 
             ContentRangeHeaderValue? range = request.Content?.Headers.ContentRange;
-            long total = session.Content.LongLength;
-            if (range is not { From: { } from, To: { } to, Length: { } length } || length != total || to - from + 1 != body.Length)
+            // The session learns the object size from the first fragment's Content-Range total.
+            if (range is not { From: { } from, To: { } to, Length: { } total } || to - from + 1 != body.Length
+                || to >= total || (session.Content is not null && session.Content.LongLength != total))
                 return Error(HttpStatusCode.BadRequest, "invalidRange");
             if (body.Length > 60 * 1024 * 1024 || (to + 1 < total && body.Length % (320 * 1024) != 0))
                 Violation($"Fragment of {body.Length} bytes is not a 320 KiB multiple below 60 MiB.");
             if (from != session.Next)
                 return Error(HttpStatusCode.RequestedRangeNotSatisfiable, "invalidRange");
+            if (total > QuotaRemaining)
+                return Error(HttpStatusCode.InsufficientStorage, "quotaLimitReached");
+            session.Content ??= new byte[total];
             body.CopyTo(session.Content, from);
             session.Next = to + 1;
             if (session.Next < total)
                 return Json(HttpStatusCode.Accepted, Status(session));
 
             BeforeCommit?.Invoke(session.Path);
+            if (total > QuotaRemaining)
+                return Error(HttpStatusCode.InsufficientStorage, "quotaLimitReached");
             // Committing an existing name fails; the session survives so the client could choose a new name.
             if (_items.ContainsKey(session.Path))
                 return Error(HttpStatusCode.Conflict, "nameAlreadyExists");
-            Item file = new(NewId(), session.Content);
+            Item file = new(NewId(), session.Content!);
             _items[session.Path] = file;
             _sessions.Remove(id);
             QuotaRemaining -= total;
@@ -503,10 +509,10 @@ internal sealed class FakeGraph : HttpMessageHandler
 
     private sealed record Item(string Id, byte[]? Content);
 
-    private sealed class Session(string path, byte[] content)
+    private sealed class Session(string path)
     {
         public string Path { get; } = path;
-        public byte[] Content { get; } = content;
+        public byte[]? Content { get; set; }
         public long Next { get; set; }
     }
 

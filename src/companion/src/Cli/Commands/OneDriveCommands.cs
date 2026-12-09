@@ -296,7 +296,9 @@ public sealed class OneDriveDiagnoseCommand(ApplicationPaths paths, IAnsiConsole
 
         foreach (OneDriveDiagnosticsStep step in report.Steps)
         {
-            console.WriteLine($"[{step.Outcome.ToString().ToUpperInvariant()}] {step.Name}: {step.Description}.");
+            string outcome = step.Outcome == OneDriveDiagnosticsOutcome.ExpectedFailure
+                ? "EXPECTED FAILURE" : step.Outcome.ToString().ToUpperInvariant();
+            console.WriteLine($"[{outcome}] {step.Name}: {step.Description}.");
             console.WriteLine($"    {step.Detail}");
             if (step.Request is not null)
                 console.WriteLine($"    {step.Request}");
@@ -306,15 +308,24 @@ public sealed class OneDriveDiagnoseCommand(ApplicationPaths paths, IAnsiConsole
         else if (!report.FolderRemoved && report.Steps.Any(step => step.Name == "create-folder" && step.Outcome == OneDriveDiagnosticsOutcome.Passed))
             console.WriteLine($"The folder '{report.Folder}' could not be deleted; remove it from the app folder manually.");
 
-        bool sessionsFailed = report.Steps.Where(step => step.Name is not ("app-folder" or "drive-id" or "create-folder" or "cleanup"))
+        bool Passed(string name) => report.Steps.Any(step => step.Name == name && step.Outcome == OneDriveDiagnosticsOutcome.Passed);
+        bool productionPassed = Passed("production") && Passed("end-to-end");
+        if (productionPassed)
+            console.WriteLine("The production upload-session request and the create-if-absent publication path work.");
+        else if (report.Steps.Any(step => step.Name is "production" or "end-to-end"))
+            console.WriteLine("The production upload-session request or publication path FAILED; see the steps above.");
+        if (report.Steps.Any(step => step.Name == "legacy-file-size" && step.Outcome == OneDriveDiagnosticsOutcome.Passed))
+            console.WriteLine("Note: the service now accepts the historical fileSize request; this does not affect synchronization.");
+
+        bool sessionsFailed = report.Steps.Where(step => step.Name is not ("app-folder" or "drive-id" or "create-folder"
+                or "cleanup" or "legacy-file-size" or "end-to-end"))
             .All(step => step.Outcome != OneDriveDiagnosticsOutcome.Passed);
         if (sessionsFailed && connection.AccessMode == OneDriveAccessMode.AppFolder)
             console.WriteLine("No upload session could be created with AppFolder authorization. To compare deliberately with " +
                 "FullDrive (Files.ReadWrite, access to ALL your files), see 'Live acceptance diagnostics' in docs/companion/onedrive.md; " +
                 "the mode is never changed automatically.");
         console.WriteLine("Share this output when reporting the problem: it contains no tokens, upload URLs or history content.");
-        // Comparison variants may legitimately fail; the production request and path decide the result.
-        return report.Steps.Count(step => step.Name is "production" or "end-to-end" && step.Outcome == OneDriveDiagnosticsOutcome.Passed) == 2
-            ? ExitCodes.Success : ExitCodes.Failed;
+        // Comparison and historical variants may legitimately fail; the production request and path decide the result.
+        return productionPassed ? ExitCodes.Success : ExitCodes.Failed;
     }
 }

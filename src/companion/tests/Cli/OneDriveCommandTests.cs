@@ -333,7 +333,7 @@ public sealed class OneDriveCommandTests
         string failed = output.Split('\n').Single(line => line.TrimStart().StartsWith("FAILED ", StringComparison.Ordinal));
         Assert.That(failed, Does.Contain($"POST /v1.0/drives/drive-1/items/{_graph.IdOf("sync")}:/artisan-logbook-sync.json:/createUploadSession -> HTTP 400")
             .And.Contain("error invalidRequest").And.Contain("operation create an upload session").And.Contain("authorization AppFolder")
-            .And.Contain("\"fileSize\":").And.Contain("request-id aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").And.Contain("client-request-id "));
+            .And.Contain("\"name\":\"artisan-logbook-sync.json\"").And.Not.Contain("fileSize").And.Contain("request-id aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").And.Contain("client-request-id "));
         Assert.That(output, Does.Not.Contain("Bearer").And.Not.Contain(FakeGraph.SecretMarker));
         foreach (string token in _identity.IssuedTokens)
             Assert.That(output, Does.Not.Contain(token));
@@ -354,7 +354,8 @@ public sealed class OneDriveCommandTests
         (int exit, string output) = await Run(a, "sync", "onedrive", "diagnose");
         Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
         Assert.That(output, Does.Contain("Authorization mode: AppFolder").And.Contain("[PASSED] production:")
-            .And.Contain("[PASSED] end-to-end:").And.Contain("[PASSED] cleanup:").And.Contain("isolated app-folder folder 'diagnostics-"));
+            .And.Contain("[PASSED] end-to-end:").And.Contain("[PASSED] cleanup:").And.Contain("isolated app-folder folder 'diagnostics-")
+            .And.Contain("[EXPECTED FAILURE] legacy-file-size:").And.Contain("publication path work"));
         Assert.That(output, Does.Not.Contain(FakeGraph.SecretMarker).And.Not.Contain("Bearer"));
         Assert.That(_graph.Paths(), Is.EqualTo(remote));
         Assert.That(_graph.Snapshot("sync"), Is.EqualTo(sync));
@@ -366,7 +367,8 @@ public sealed class OneDriveCommandTests
             ? FakeGraph.Error(System.Net.HttpStatusCode.BadRequest, "invalidRequest") : null;
         (exit, output) = await Run(a, "sync", "onedrive", "diagnose");
         Assert.That(exit, Is.EqualTo(ExitCodes.Failed), output);
-        Assert.That(output, Does.Contain("[FAILED] production:").And.Contain("HTTP 400").And.Contain("FullDrive"));
+        Assert.That(output, Does.Contain("[FAILED] production:").And.Contain("HTTP 400").And.Contain("FullDrive")
+            .And.Contain("publication path FAILED"));
         Assert.That(LoadConnection(a).AccessMode, Is.EqualTo(OneDriveAccessMode.AppFolder), "The mode is never changed automatically.");
         Assert.That(_graph.Paths(), Is.EqualTo(remote));
     }

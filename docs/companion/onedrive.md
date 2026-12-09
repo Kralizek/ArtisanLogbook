@@ -85,9 +85,13 @@ Microsoft's documentation and public reports conflict on whether
     the same `403`s with `Files.ReadWrite.AppFolder`, which disappear when only
     the scope changes to `Files.ReadWrite`.
 
-Whether AppFolder mode works for a newly registered application is therefore
-unknown until [Stage A](#stage-a--restricted-permission) of live acceptance
-runs.
+Live acceptance has since shown that, with the official registration and a
+newly consented personal account, `Files.ReadWrite.AppFolder` is enough for
+sign-in, app-folder discovery, folder creation by ID and `createUploadSession`
+on the production ID-based endpoint (see the
+[first live results](#first-live-results-stage-a-in-progress)). Fragment
+upload, immutable publication and two-device synchronization still need live
+verification in [Stage A](#stage-a--restricted-permission).
 
 ### Troubleshooting permission errors
 
@@ -350,7 +354,7 @@ collection is `RootUnavailable`, never an absent object.
 | Create a child folder | `POST /drives/<d>/items/<coll>/children` or `POST /drives/<d>/items/<coll>:/<path>:/children`, with `conflictBehavior: fail` |
 | List | `GET /drives/<d>/items/<coll>[:/<path>:]/children?$select=id,name,size,file,folder&$top=200`, following every `@odata.nextLink` |
 | Read | `GET /drives/<d>/items/<coll>:/<key>:/content` → `302` to a preauthenticated download URL, fetched **without** the bearer token |
-| Publish | `POST /drives/<d>/items/<coll>:/<key>:/createUploadSession` with `item: { @microsoft.graph.conflictBehavior: fail, name, fileSize }`, then `PUT` fragments to the preauthenticated `uploadUrl` **without** the bearer token |
+| Publish | `POST /drives/<d>/items/<coll>:/<key>:/createUploadSession` with `item: { @microsoft.graph.conflictBehavior: fail, name }` (no `fileSize`; see [first live results](#first-live-results-stage-a-in-progress)), then `PUT` fragments to the preauthenticated `uploadUrl` **without** the bearer token |
 | Inspect or cancel a session | `GET` or `DELETE` on the `uploadUrl` |
 | Check an object | `GET /drives/<d>/items/<coll>:/<key>?$select=id,name,size,file,folder` |
 
@@ -417,9 +421,13 @@ after its payload exists.
 - An expired or invalid session (`404` or `410` on the upload URL) restarts
   from the exact C08-prepared bytes, up to two times per object. No
   publication checkpoint is kept outside C08's existing outbox.
-- `fileSize` lets OneDrive Personal check the quota before any bytes are sent.
-  `507 Insufficient Storage` and `quotaLimitReached` are reported as
-  `QuotaExceeded`.
+- The upload-session request carries no `fileSize`: live OneDrive Personal
+  rejects it with `400 invalidRequest`. The size is declared by each
+  fragment's `Content-Range` total instead, and a full drive is reported while
+  fragments are uploaded or at commit: `507 Insufficient Storage`, or
+  `quotaLimitReached` as the outer or inner code (including on a `403`), is
+  reported as `QuotaExceeded`, never as a lost session. The open session is
+  cancelled and nothing is committed.
 - Seekable sources (C08's staged files) are read in bounded buffers.
   Non-seekable sources are copied first to a private staging file deleted on
   close. Memory use is one fragment buffer, independent of archive size.
@@ -503,8 +511,7 @@ is not available.
   [diagnostics](#live-acceptance-diagnostics) additionally show Graph paths
   (which contain item IDs), a bounded error message with URLs and token-like
   values redacted, `client-request-id`, and the upload-session request body,
-  which holds only the protocol file name, its length and the conflict
-  behaviour. The device code is shown only in the interactive login prompt.
+  which holds only the protocol file name and the conflict behaviour. The device code is shown only in the interactive login prompt.
 - Every Graph request carries a random `client-request-id` (one per logical
   request, reused for its retries) and asks Graph to echo it, so a failure
   can be correlated by Microsoft support. Preauthenticated upload and
@@ -672,20 +679,56 @@ account and `sync onedrive login --browser` at build `4e37b8f`.
   succeeded in the same run. Plain item-ID addressing, with `!` in personal
   IDs sent percent-encoded as `%21`, therefore works under AppFolder.
 
-**Not established (hypotheses under investigation):**
+**Confirmed cause (`sync onedrive diagnose`, official registration,
+AppFolder authorization, personal account):**
 
-1. OneDrive Personal rejects the documented optional `fileSize` (or `name`)
+| Step | Result |
+| --- | --- |
+| App-folder discovery (`special/approot`) | `200` |
+| Drive identity verification | `200` |
+| Diagnostics folder creation by pinned parent ID | Succeeded |
+| Production request with `conflictBehavior`, `name` and `fileSize` | `400 invalidRequest` |
+| Same endpoint and body without `fileSize` | `200` |
+| Only `conflictBehavior: fail` | `200` |
+| Empty JSON body | `200` |
+| No request body | `200` |
+| Alternative addressing (`/me/drive/items/{id}`, `approot` path) with the original body containing `fileSize` | `400` |
+| Diagnostics folder cleanup | `204` |
+
+The controlled comparison shows that the `fileSize` property alone causes the
+rejection. Restricted `Files.ReadWrite.AppFolder` authorization and the
+production ID-based endpoint support upload-session creation; addressing,
+ID escaping and permission scope are ruled out. The production request now
+omits `fileSize`:
+
+```json
+{ "item": { "@microsoft.graph.conflictBehavior": "fail", "name": "<file name>" } }
+```
+
+Addressing, AppFolder authorization, `conflictBehavior=fail`, `Content-Range`
+construction and length validation, session recovery and immutable
+publication are unchanged. Quota exhaustion is now detected during the upload
+(see [uploads and service limits](#uploads-and-service-limits)).
+
+**Still not verified live:** fragment upload, immutable create-if-absent
+publication, byte-identical readback, a complete `sync --onedrive` and
+two-device synchronization. The diagnostic `end-to-end` step and the
+remaining Stage A steps cover them.
+
+**Original hypotheses (resolved):**
+
+1. *Confirmed.* OneDrive Personal rejects the documented optional `fileSize` (or `name`)
    item property. The API reference documents both for personal accounts.
-2. The parent-ID-plus-relative-path form differs from the `special/approot`
+2. *Ruled out.* The parent-ID-plus-relative-path form differs from the `special/approot`
    path form, or from `/me/drive/items/{id}`, for this operation and
    authorization. Upload-session creation under `approot` is the form
    [the app folder guide](https://learn.microsoft.com/graph/onedrive-sharepoint-appfolder)
    shows.
-3. The ID-plus-path form mishandles the percent-encoded `!` (`%21`) in the
+3. *Ruled out.* The ID-plus-path form mishandles the percent-encoded `!` (`%21`) in the
    parent ID, or the `parentReference.driveId` form (casing or a dropped
    leading zero, as reported in
    [abraunegg/onedrive#3072](https://github.com/abraunegg/onedrive/issues/3072)).
-4. `createUploadSession` is not supported under `Files.ReadWrite.AppFolder` on
+4. *Ruled out.* `createUploadSession` is not supported under `Files.ReadWrite.AppFolder` on
    personal accounts. The permission table lists only `Files.ReadWrite`. The
    status is `400`, not the `403` of the earlier AppFolder reports, so this is
    not assumed.
@@ -696,11 +739,12 @@ form:
 [one with `Files.ReadWrite`](https://learn.microsoft.com/answers/questions/6067311),
 both with and without `fileSize`, and
 [one with `Files.ReadWrite.AppFolder`](https://learn.microsoft.com/answers/questions/6085118).
-Neither identifies a cause, so the production request is unchanged until
-[`diagnose`](#live-acceptance-diagnostics) isolates one.
+Neither identifies a cause; the live comparison above does, at least for
+this account.
 
-**Stage A has not passed.** Nothing beyond sign-in and app-folder discovery is
-verified live.
+**Stage A has not passed.** Sign-in, app-folder discovery, folder creation by
+ID and upload-session creation without `fileSize` are verified live; the rest
+of Stage A is pending.
 
 ### Live acceptance diagnostics
 
@@ -716,12 +760,15 @@ service without touching synchronization:
   in the app folder (by parent ID, `conflictBehavior=fail`). It refuses to run
   in any other collection or in a folder that already exists.
 - It sends one `createUploadSession` per variant for `probe.txt` in that
-  folder, and cancels each created session immediately, so nothing is written:
+  folder, and cancels each created session immediately, so nothing is written.
+  Only `production` matches what synchronization sends; `legacy-file-size` is
+  the historical request kept as a labelled compatibility probe, and its
+  `400` is printed as `[EXPECTED FAILURE]` without affecting the exit code:
 
   | Variant | Request |
   | --- | --- |
-  | `production` | Exactly the production URL form and body |
-  | `no-file-size` | Without `fileSize` |
+  | `production` | Exactly the production URL form and body (`conflictBehavior`, `name`) |
+  | `legacy-file-size` | Historical compatibility probe: production plus `fileSize` (not used by synchronization) |
   | `conflict-only` | Only `conflictBehavior=fail` in `item` |
   | `empty-body` | `{}` (the documented default conflict behaviour is `fail`) |
   | `no-body` | No request body |
@@ -729,17 +776,24 @@ service without touching synchronization:
   | `me-drive-items` | `/me/drive/items/{parent-id}:/probe.txt:/createUploadSession` (comparison only) |
   | `approot-path` | `/me/drive/special/approot:/{folder}/probe.txt:/createUploadSession` (comparison only) |
 
-- It runs the production `PublishIfAbsentAsync` path for `probe.json` twice
-  (expecting `Created`, then `AlreadyExists`) and reads it back.
+  The comparison variants use the production body.
+
+- `end-to-end` runs the production `PublishIfAbsentAsync` path for
+  `probe.json`: it expects `Created`, then publishes different bytes under the
+  same name and expects `AlreadyExists`, then reads the object back and
+  requires the first publication's bytes exactly. This verifies fragment
+  upload, create-if-absent without replacement and byte-identical readback.
 - It deletes the diagnostics folder by its ID (to the OneDrive recycle bin)
   unless `--keep` is given.
 
 Every step prints its outcome and the sanitized exchange: status, error codes,
 message, `request-id` and `client-request-id`. The comparison variants only
-locate a cause. The production addressing (ID-pinned collection, no mutable
+locate a cause. A failure of `production` or `end-to-end` is a real failure
+of the synchronization path; an expected failure of `legacy-file-size` is
+not. The production addressing (ID-pinned collection, no mutable
 alias) and create-if-absent semantics are changed only after a variant is
 confirmed live, and never to an overwrite-capable `PUT`. Exit code 0 means
-the production request and path worked.
+the production request and the end-to-end publication path worked.
 
 Procedure for the owner, on the isolated installation that reproduced the
 failure:
@@ -750,7 +804,8 @@ artisanlogbook sync onedrive diagnose
 artisanlogbook sync --onedrive --diagnostics
 ```
 
-Share the full output; it contains no secrets. If every variant fails under
+Share the full output; it contains no secrets. If every production-body
+variant fails under
 AppFolder, a controlled comparison with FullDrive is the owner's explicit
 decision, with the same requests:
 
@@ -763,7 +818,9 @@ artisanlogbook sync onedrive login --browser
 The last command returns to AppFolder. Revoke the broader consent at
 <https://account.live.com/consent/Manage> afterwards.
 
-**Result: in progress.** See [first live results](#first-live-results-stage-a-in-progress).
+**Result:** the first run isolated `fileSize` as the cause (see
+[first live results](#first-live-results-stage-a-in-progress)). Run it again
+with the fixed build to verify `production` and `end-to-end` live.
 
 ## Remaining work
 
@@ -774,8 +831,7 @@ The last command returns to AppFolder. Revoke the broader consent at
     actionable state, and back off on `Throttled` and `Network`.
   - Coordinate exclusive DuckDB access with `serve`.
 - **C11 and C12:** status and sign-in UI.
-- Resolve the `createUploadSession` `400` from the
-  [first live results](#first-live-results-stage-a-in-progress) with
-  `diagnose`, then finish [live acceptance](#live-acceptance) and decide, from Stage A's result,
-  whether AppFolder mode works for new consents with the official
-  registration.
+- Verify the `fileSize` fix live (`diagnose`, then `sync --onedrive`), then
+  finish [live acceptance](#live-acceptance), including fragment upload,
+  immutable publication and two-device synchronization, and record Stage A's
+  result for AppFolder mode with the official registration.

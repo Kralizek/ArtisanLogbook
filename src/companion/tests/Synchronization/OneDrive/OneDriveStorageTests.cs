@@ -565,12 +565,34 @@ public sealed class OneDriveStorageTests
     // ---- 22 to 25. Failures ---------------------------------------------------------------------------------------
 
     [Test]
-    public void QuotaExhaustionIsReportedBeforeAnyBytesAreSent()
+    public void QuotaExhaustionIsReportedWhenTheFirstFragmentIsRejected()
     {
         _graph.QuotaRemaining = 10;
         Assert.That(FailureOf(Assert.ThrowsAsync<StorageUnavailableException>(() => _graph.Storage()
             .PublishIfAbsentAsync(Key(), new MemoryStream(new byte[11]), CancellationToken.None))!), Is.EqualTo(OneDriveFailure.QuotaExceeded));
-        Assert.That(_graph.Requests.Any(request => request.Uri.Host == FakeGraph.UploadHost), Is.False);
+        Assert.That(_graph.Exists("sync/streams/abc/000000000001.alhistory"), Is.False);
+        Assert.That(_graph.OpenSessions, Is.Zero, "The rejected session is cancelled.");
+    }
+
+    [Test]
+    public void QuotaExhaustionAtCommitLeavesNoObject()
+    {
+        _graph.BeforeCommit = _ => _graph.QuotaRemaining = 0;
+        Assert.That(FailureOf(Assert.ThrowsAsync<StorageUnavailableException>(() => _graph.Storage(options: new() { ChunkSize = Chunk })
+            .PublishIfAbsentAsync(Key(), new MemoryStream(Bytes(3 * Chunk)), CancellationToken.None))!), Is.EqualTo(OneDriveFailure.QuotaExceeded));
+        Assert.That(_graph.Exists("sync/streams/abc/000000000001.alhistory"), Is.False);
+        Assert.That(_graph.OpenSessions, Is.Zero);
+    }
+
+    [Test]
+    public void AForbiddenQuotaFragmentIsNotMistakenForALostSession()
+    {
+        _graph.Intercept = request => request.Method == HttpMethod.Put
+            ? FakeGraph.Error(HttpStatusCode.Forbidden, "quotaLimitReached") : null;
+        Assert.That(FailureOf(Assert.ThrowsAsync<StorageUnavailableException>(() => _graph.Storage()
+            .PublishIfAbsentAsync(Key(), new MemoryStream(new byte[11]), CancellationToken.None))!), Is.EqualTo(OneDriveFailure.QuotaExceeded));
+        Assert.That(_graph.Requests.Count(request => request.Uri.AbsolutePath.EndsWith("/createUploadSession", StringComparison.Ordinal)),
+            Is.EqualTo(1), "Quota exhaustion must not restart the upload session.");
     }
 
     [Test]
