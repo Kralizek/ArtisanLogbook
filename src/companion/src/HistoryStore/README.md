@@ -350,6 +350,24 @@ ReadAll 4,066 ms; 500 open/count/dispose 266 ms; 500 reused counts 237 ms;
 single shared-environment sample, not a new statistical comparison; the original
 results above are preserved.
 
+Chunked craft writes (#108) were measured with the `[Explicit]`
+`MeasureBulkIngestion` harness: Windows 10.0.26100, .NET 10.0.15, 22 logical CPUs,
+Release, temporary local file. Observations have two reagents and one output each;
+peak is sampled managed heap growth:
+
+| Workload | Per-observation writes | Chunked writes |
+|---|---:|---:|
+| `WriteBatch` 3,000 new | 81.55 s, +12 MiB | 1.56 s, +13 MiB |
+| `WriteBatch` 3,000 replay | 21.84 s, +14 MiB | 0.32 s, +14 MiB |
+| `WriteStagedHistory` 3,000 overlapping (2,000 new, 500 enriched) | 92.57 s, +12 MiB | 2.37 s, +13 MiB |
+| 200 single `Write` calls | 6.66 s, +7 MiB | 4.79 s, +10 MiB |
+| `WriteBatch` 10,000 new | 239.88 s, +20 MiB | 5.35 s, +24 MiB |
+| `WriteStagedHistory` 10,000 replay | 69.21 s, +12 MiB | 0.79 s, +12 MiB |
+| `WriteStagedHistory` 10,000 new | 246.61 s, +12 MiB | 5.06 s, +13 MiB |
+
+Single writes remain dominated by per-transaction commit cost. These are single
+samples, not guarantees.
+
 ## Physical schema (version 3)
 
 The initial schema persists every current `CraftDimensions` collection, canonical observations, and slot-level recipe requirements:
@@ -377,6 +395,15 @@ All dimension keys are scoped to `GameContext`. Dimension-to-context constraints
 `WriteDimensions` and `ReadDimensions` accept/return the canonical C01 sidecar independently of craft observations, so metadata can arrive before or after a craft. Writes use C02 reconciliation: unknown values do not erase known metadata, names enrich deterministically, identical re-imports are idempotent, and contradictory known recipe/profession/slot facts return a typed conflict without persisting any part of the conflicting write. Craft observations also create minimal context-scoped identity rows for their known character, recipe, profession, expansion, and observed item IDs; richer dimension writes later enrich them.
 
 `WriteBatch` validates one complete `CraftHistory`, reconciles its dimensions and every craft, then commits the whole batch in one transaction. Validation failures and C02 conflicts return typed results without committing any writes; database failures and cancellation roll back through transaction disposal. Writes on one store instance remain serialized without blocking independent reads, and the store does not add import checkpoints or source records.
+
+`Write`, `WriteBatch` and `WriteStagedHistory` share one craft writer. Within the
+caller's transaction it processes observations in chunks of at most 512, also
+bounded by 4 Mi characters of configuration/schematic evidence payload. Each chunk
+reads its existing crafts with one query, reconciles in input order in memory
+(a repeated identity sees the earlier result, as sequential writes would), then
+persists placeholders, a contiguous block of journal revisions, crafts and child
+rows with multi-row statements. Results, journal order, craft-key order and
+rollback behavior match writing each observation alone.
 
 Successful batch results expose `Observations`, the per-observation
 `CraftWriteResult` facts keyed by each returned observation's canonical identity.
