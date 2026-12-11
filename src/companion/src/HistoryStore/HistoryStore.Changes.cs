@@ -142,10 +142,6 @@ public sealed partial class HistoryStore
             "SELECT CurrentRevision FROM HistoryRevision WHERE Id = 1", transaction: transaction);
     }
 
-    private static void RecordCraftChange(CraftObservation craft, DbTransaction transaction) =>
-        RecordChange(HistoryEntityType.Craft, craft.Game, craft.Identity.Origin, craft.Identity.Observation,
-            null, null, transaction);
-
     private static void RecordChange(HistoryEntityType kind, GameContext game, string key, string? observation,
         int? slotType, int? slotIndex, DbTransaction transaction)
     {

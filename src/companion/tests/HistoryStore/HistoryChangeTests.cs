@@ -544,6 +544,97 @@ public sealed class HistoryChangeTests
         Assert.That(reopened.GetDatabaseId(), Is.EqualTo(id));
     }
 
+    // Staged imports may repeat an identity; later occurrences must see earlier ones, across chunk boundaries.
+    [TestCase(2)]
+    [TestCase(512)]
+    public void RepeatedObservationsWithinABatchMatchSequentialWrites(int chunkSize)
+    {
+        CraftObservation existing = Craft("existing");
+        CraftObservation partial = Craft("a");
+        CraftObservation enriched = partial with { ConcentrationSpent = 2, Reagents = [new(10, 4, 0.125m)], Outputs = [new(11, 2, 1)] };
+        CraftObservation evidence = enriched with { ConfigurationEvidence = [new("source", 1, "configuration")] };
+        CraftObservation[] batch =
+        [
+            partial, Craft("b") with { Game = Forever }, partial, enriched, existing with { HasIngenuityProc = false },
+            Craft("c") with { RecipeId = 8, ProfessionId = 9, ProfessionExpansionKey = "expansion" },
+            evidence, enriched, Craft("b") with { Game = Forever, Outputs = [new(12, null, null)] }, partial
+        ];
+
+        string sequentialPath = Path.Combine(_directory, "sequential.duckdb");
+        List<CraftWriteResult> sequential = [];
+        IReadOnlyList<HistoryChange> expectedJournal;
+        CraftHistory expectedHistory;
+        using (Store reference = new(sequentialPath))
+        {
+            Assert.That(reference.Write(existing).IsSuccessful, Is.True);
+            sequential.AddRange(batch.Select(reference.Write));
+            expectedJournal = reference.ReadChangesSince(0, Store.MaximumChangePageSize).Changes;
+            expectedHistory = reference.ReadHistory();
+        }
+        Assert.That(sequential.Select(x => x.Status), Is.EqualTo(new[]
+        {
+            CraftWriteStatus.Inserted, CraftWriteStatus.Inserted, CraftWriteStatus.AlreadyPresent, CraftWriteStatus.Enriched,
+            CraftWriteStatus.Enriched, CraftWriteStatus.Inserted, CraftWriteStatus.Enriched, CraftWriteStatus.AlreadyPresent,
+            CraftWriteStatus.Enriched, CraftWriteStatus.AlreadyPresent
+        }));
+
+        using (Store staged = new(_path) { WriteChunkSize = chunkSize })
+        {
+            Assert.That(staged.Write(existing).IsSuccessful, Is.True);
+            StagedHistoryWriteResult result = staged.WriteStagedHistory([], batch);
+            Assert.That((result.InsertedCrafts, result.AlreadyPresentCrafts, result.EnrichedCrafts), Is.EqualTo((3L, 3L, 4L)));
+            Assert.That(staged.ReadChangesSince(0, Store.MaximumChangePageSize).Changes, Is.EqualTo(expectedJournal));
+            Assert.That(staged.ReadHistory(), Is.EqualTo(expectedHistory).Using<CraftHistory>(SameHistory));
+        }
+    }
+
+    [TestCase(2)]
+    [TestCase(512)]
+    public void ContradictionLaterInABatchRejectsEarlierInsertsEnrichmentsAndPlaceholders(int chunkSize)
+    {
+        using Store store = new(_path) { WriteChunkSize = chunkSize };
+        Assert.That(store.Write(Craft("existing")).IsSuccessful, Is.True);
+        Assert.That(store.Write(Craft("known") with { ConcentrationSpent = 1 }).IsSuccessful, Is.True);
+        long revision = store.GetCurrentRevision();
+        CraftHistory before = store.ReadHistory();
+
+        CraftObservation[] distinct =
+        [
+            Craft("a") with { Reagents = [new(20, 1, null)] }, Craft("existing") with { ConcentrationSpent = 1 },
+            Craft("b") with { RecipeId = 99 }, Craft("c"), Craft("known") with { ConcentrationSpent = 4 }, Craft("d")
+        ];
+        CraftHistoryBatchWriteResult result = store.WriteBatch(new(distinct, CraftDimensions.Empty));
+        Assert.That(result.IsSuccessful, Is.False);
+        Assert.That(result.CraftConflicts.Select(x => x.Identity), Is.EqualTo(new[] { Craft("known").Identity }));
+        Assert.That((result.InsertedCrafts, result.EnrichedCrafts), Is.EqualTo((0, 0)));
+        Assert.That(result.Observations, Is.Empty);
+
+        CraftObservation partial = Craft("a") with { Reagents = [new(20, 1, null)] };
+        CraftObservation[] batch =
+        [
+            partial, Craft("existing") with { ConcentrationSpent = 1 }, Craft("b") with { RecipeId = 99 },
+            partial with { ConcentrationSpent = 4 }, Craft("c"), partial with { ConcentrationSpent = 5 }, Craft("d")
+        ];
+        StagedHistoryWriteResult staged = store.WriteStagedHistory([], batch);
+        Assert.That(staged.IsSuccessful, Is.False);
+        Assert.That(staged.CraftConflicts.Select(x => x.Identity), Is.EqualTo(new[] { partial.Identity }));
+
+        Assert.That(store.GetCurrentRevision(), Is.EqualTo(revision));
+        Assert.That(store.ReadHistory(), Is.EqualTo(before).Using<CraftHistory>(SameHistory));
+        Assert.That(store.Write(Craft("e")).IsSuccessful, Is.True);
+        Assert.That(store.ReadChangesSince(revision).Changes.Select(x => x.Revision), Is.EqualTo(new[] { revision + 1 }),
+            "Rolled-back revisions are reused without gaps.");
+    }
+
+    private static bool SameHistory(CraftHistory left, CraftHistory right) =>
+        left.Crafts.SequenceEqual(right.Crafts) &&
+        left.Dimensions.Characters.SequenceEqual(right.Dimensions.Characters) &&
+        left.Dimensions.Recipes.SequenceEqual(right.Dimensions.Recipes) &&
+        left.Dimensions.Professions.SequenceEqual(right.Dimensions.Professions) &&
+        left.Dimensions.Items.SequenceEqual(right.Dimensions.Items) &&
+        left.Dimensions.Expansions.SequenceEqual(right.Dimensions.Expansions) &&
+        left.Dimensions.RecipeReagentSlots.SequenceEqual(right.Dimensions.RecipeReagentSlots);
+
     private static CraftObservation Craft(string id) =>
         new(new("origin", id), Retail, DateTimeOffset.Parse("2026-11-29T12:00:00Z"), 7, new("character"));
 
