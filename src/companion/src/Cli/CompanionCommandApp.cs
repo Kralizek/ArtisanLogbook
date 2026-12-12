@@ -62,15 +62,20 @@ public static class CompanionCommandApp
             {
                 sync.SetDescription("Synchronize history with other installations through a storage provider. Each " +
                     "provider's 'run' action performs one manual cycle: import other installations' batches, then publish " +
-                    "local changes.");
+                    "local changes. A provider's 'enable' action makes 'serve' synchronize automatically.");
                 sync.AddExample("sync", "onedrive", "login");
                 sync.AddExample("sync", "onedrive", "run");
+                sync.AddExample("sync", "onedrive", "enable");
                 sync.AddExample("sync", "directory", "run", "shared");
                 sync.AddExample("sync", "status");
                 sync.AddCommand<SyncStatusCommand>("status")
-                    .WithDescription("Show local synchronization identity, checkpoints and issues for all providers, " +
-                        "without contacting remote storage.")
+                    .WithDescription("Show automatic synchronization preferences and local synchronization identity, " +
+                        "checkpoints and issues for all providers, without contacting remote storage.")
                     .WithExample(["sync", "status"]);
+                sync.AddCommand<SyncDisableCommand>("disable")
+                    .WithDescription("Stop automatic synchronization in 'serve' (takes effect when serve restarts). " +
+                        "Credentials, checkpoints and the configured destination are kept.")
+                    .WithExample(["sync", "disable"]);
                 sync.AddBranch("onedrive", onedrive =>
                 {
                     onedrive.SetDescription("Synchronize through the app folder of a personal OneDrive (Microsoft Graph). " +
@@ -80,6 +85,7 @@ public static class CompanionCommandApp
                     onedrive.AddExample("sync", "onedrive", "run", "--diagnostics");
                     onedrive.AddExample("sync", "onedrive", "status");
                     onedrive.AddExample("sync", "onedrive", "diagnose");
+                    onedrive.AddExample("sync", "onedrive", "enable");
                     onedrive.AddCommand<OneDriveSyncCommand>("run")
                         .WithDescription("Run one synchronization cycle through the connected OneDrive. --diagnostics adds " +
                             "sanitized request diagnostics to this cycle; use 'diagnose' to probe without synchronizing.")
@@ -102,6 +108,11 @@ public static class CompanionCommandApp
                             "(unlike 'run --diagnostics', which reports on a real synchronization).")
                         .WithExample(["sync", "onedrive", "diagnose"])
                         .WithExample(["sync", "onedrive", "diagnose", "--keep"]);
+                    onedrive.AddCommand<OneDriveEnableCommand>("enable")
+                        .WithDescription("Make 'serve' synchronize automatically through the connected OneDrive, silently " +
+                            "and without interactive sign-in (takes effect when serve restarts).")
+                        .WithExample(["sync", "onedrive", "enable"])
+                        .WithExample(["sync", "onedrive", "enable", "--interval", "600"]);
                     onedrive.AddCommand<OneDriveLogoutCommand>("logout")
                         .WithDescription("Remove cached credentials and the connection; remote history and local " +
                             "checkpoints are kept.")
@@ -119,6 +130,11 @@ public static class CompanionCommandApp
                         .WithDescription("Show local synchronization state recorded for the shared directory PATH, without " +
                             "reading the directory.")
                         .WithExample(["sync", "directory", "status", "shared"]);
+                    directory.AddCommand<DirectoryEnableCommand>("enable")
+                        .WithDescription("Make 'serve' synchronize automatically through the existing shared directory PATH " +
+                            "(takes effect when serve restarts).")
+                        .WithExample(["sync", "directory", "enable", "shared"])
+                        .WithExample(["sync", "directory", "enable", "shared", "--interval", "600"]);
                 });
             });
             config.AddCommand<StatusCommand>("status")
@@ -131,15 +147,18 @@ public static class CompanionCommandApp
                 .WithExample(["erase", "--yes"])
                 .WithExample(["erase", "--database", "history.duckdb", "--yes"]);
             config.AddCommand<ServeCommand>("serve")
-                .WithDescription("Run the Companion host and local HTTP API until stopped (no automatic imports yet).")
+                .WithDescription("Run the Companion host until stopped: monitor and import SavedVariables, serve the " +
+                    "local HTTP API and web interface, and synchronize automatically when enabled.")
                 .WithExample(["serve"])
+                .WithExample(["serve", "--sync", "false"])
                 .WithExample(["serve", "--database", "history.duckdb"])
                 .WithExample(["serve", "--port", "48721"]);
             config.SetExceptionHandler((exception, _) =>
             {
                 console.MarkupLine($"[red]Error:[/] {Markup.Escape(exception.Message)}");
                 if (exception is DbException)
-                    console.WriteLine("If the database is locked, close other Companion/DuckDB processes using it and retry. " +
+                    console.WriteLine("If the database is locked, stop 'artisanlogbook serve' or close other Companion/DuckDB " +
+                        "processes using it and retry. " +
                         "Do not delete the database or its WAL file.");
                 if (exception is not CommandRuntimeException)
                     return ExitCodes.Failed;

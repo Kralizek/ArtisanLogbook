@@ -119,6 +119,7 @@ public sealed class CompanionSettingsStore(ApplicationPaths paths)
             throw new ArgumentException("monitoring.reconciliationIntervalSeconds must be between 1 and 86400.");
         if (settings.Http.PreferredPort is < 1 or > 65535)
             throw new ArgumentException("http.preferredPort must be between 1 and 65535.");
+        SynchronizationSettings? synchronization = settings.Synchronization is null ? null : Validate(settings.Synchronization);
         List<string> roots = [];
         foreach (string root in settings.InstallationRoots)
         {
@@ -129,7 +130,33 @@ public sealed class CompanionSettingsStore(ApplicationPaths paths)
                 throw new ArgumentException("Duplicate installation roots are not allowed.");
             roots.Add(normalized);
         }
-        return settings with { InstallationRoots = roots };
+        return settings with { InstallationRoots = roots, Synchronization = synchronization };
+    }
+
+    private static SynchronizationSettings Validate(SynchronizationSettings settings)
+    {
+        if (settings.IntervalSeconds is < SynchronizationSettings.MinimumIntervalSeconds or > SynchronizationSettings.MaximumIntervalSeconds)
+            throw new ArgumentException(
+                $"synchronization.intervalSeconds must be between {SynchronizationSettings.MinimumIntervalSeconds} and " +
+                $"{SynchronizationSettings.MaximumIntervalSeconds}.");
+        if (settings.TargetBatchMebibytes is < 1 or > SynchronizationSettings.MaximumTargetBatchMebibytes)
+            throw new ArgumentException(
+                $"synchronization.targetBatchMebibytes must be between 1 and {SynchronizationSettings.MaximumTargetBatchMebibytes}.");
+        if (settings.Provider is { } provider && !Enum.IsDefined(provider))
+            throw new ArgumentException("synchronization.provider must be \"onedrive\" or \"directory\".");
+        if (settings.Enabled && settings.Provider is null)
+            throw new ArgumentException(
+                "Automatic synchronization is enabled without a destination. Run 'artisanlogbook sync onedrive enable' or " +
+                "'artisanlogbook sync directory enable <PATH>'.");
+        if (settings.Provider == SynchronizationProvider.Directory)
+        {
+            if (string.IsNullOrWhiteSpace(settings.Directory) || !Path.IsPathFullyQualified(settings.Directory))
+                throw new ArgumentException("synchronization.directory must be an absolute path for the directory provider.");
+            return settings with { Directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(settings.Directory)) };
+        }
+        if (settings.Directory is not null)
+            throw new ArgumentException("synchronization.directory is only valid for the directory provider.");
+        return settings;
     }
 
     internal static bool HasDuplicateProperties(JsonElement element) => element.ValueKind switch

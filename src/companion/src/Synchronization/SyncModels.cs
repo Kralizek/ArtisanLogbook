@@ -29,6 +29,35 @@ public enum SyncOutcome
     StorageUnavailable
 }
 
+/// <summary>Provider-neutral classification of why a cycle ended with <see cref="SyncOutcome.StorageUnavailable"/>.</summary>
+public enum SyncFailureKind
+{
+    /// <summary>Unclassified unavailability; retrying later is safe.</summary>
+    Unavailable,
+    Network,
+    Throttled,
+    Server,
+    AuthenticationRequired,
+    PermissionDenied,
+    QuotaExceeded,
+    RootUnavailable,
+
+    /// <summary>Stored or staged content is inconsistent; it is never repaired automatically.</summary>
+    Integrity,
+
+    /// <summary>The location's configuration or credentials changed during the cycle.</summary>
+    ConfigurationChanged,
+
+    /// <summary>
+    /// A previously used location has no namespace marker. Only an explicit reinitialization recovers it; it may also
+    /// be an unmounted share or an incomplete cloud download.
+    /// </summary>
+    NamespaceUnavailable
+}
+
+/// <summary>Structured cause of a storage failure; <see cref="RetryAfter"/> is the minimum delay the location required.</summary>
+public sealed record SyncFailure(SyncFailureKind Kind, TimeSpan? RetryAfter = null);
+
 /// <summary>Diagnostics for one remote stream that cannot currently advance. Never contains history payloads.</summary>
 public sealed record SyncIssue(Guid RemoteStream, long Sequence, string Kind, string Message, int Attempts);
 
@@ -71,6 +100,9 @@ public sealed record SyncSummary
     public IReadOnlyList<SyncIssue> Issues { get; init; } = [];
     public IReadOnlyList<string> Warnings { get; init; } = [];
     public string? Error { get; init; }
+
+    /// <summary>Structured cause when <see cref="Outcome"/> is <see cref="SyncOutcome.StorageUnavailable"/>.</summary>
+    public SyncFailure? Failure { get; init; }
 }
 
 public sealed record SyncStorageBinding(string Location, Guid Namespace);

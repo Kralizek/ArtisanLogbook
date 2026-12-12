@@ -191,10 +191,13 @@ artisanlogbook sync onedrive run --diagnostics        # synchronize and print sa
 artisanlogbook sync onedrive diagnose                 # isolated probes only; does not synchronize
 artisanlogbook sync status                            # local checkpoints only, no network
 artisanlogbook sync onedrive logout                   # remove local credentials; keep remote history
+artisanlogbook sync onedrive enable                   # synchronize automatically while serve runs
+artisanlogbook sync disable                           # stop automatic synchronization
 ```
 
-- Sign-in is always explicit. `login` does not synchronize, and nothing
-  enables synchronization automatically.
+- Sign-in is always explicit. `login` does not synchronize, and does not
+  enable [automatic synchronization](synchronization.md#automatic-synchronization-c10);
+  run `sync onedrive enable` for that.
 - `login` prints the permission it requests. `--full-drive` first prints a
   warning about the broader access. Both modes support `--browser`.
 - `sync onedrive run` and `onedrive status` only ever acquire tokens silently,
@@ -214,7 +217,32 @@ artisanlogbook sync onedrive logout                   # remove local credentials
   application on Microsoft's side (see
   [Revoking access](#revoking-access)). It does not delete remote batches or
   local checkpoints.
-- As for directory synchronization, stop `serve` before running `sync onedrive run`.
+- As for directory synchronization, stop `serve` before running `sync onedrive run`,
+  or enable automatic synchronization instead.
+
+### Automatic synchronization while serving
+
+With `sync onedrive enable`, `serve` runs a cycle shortly after startup, every
+interval, and after local imports that changed history. The rules are in
+[automatic synchronization](synchronization.md#automatic-synchronization-c10).
+For OneDrive specifically:
+
+- Tokens are acquired silently only, for the persisted account, application
+  and authorization mode. The background worker never opens a browser, shows a
+  device code, switches accounts or escalates to FullDrive.
+- When silent acquisition fails, `serve` logs
+  `Synchronization paused (authentication-required)` and keeps importing and
+  serving. To recover, run `artisanlogbook sync onedrive login` (with the same
+  `--client-id`, and `--full-drive` if that mode was in use) in another
+  terminal. The running host picks up the new connection within about 30
+  seconds; no restart is needed.
+- `login` and `logout` are rejected while a cycle is running, with a message
+  asking you to retry in a moment. Between cycles they are accepted, and the
+  next cycle uses the new connection. After `logout` the state becomes
+  `configuration-required`.
+- `Throttled` waits at least as long as Graph's `Retry-After`. `Network` and
+  `Server` failures back off from 30 seconds to 30 minutes. `PermissionDenied`,
+  `QuotaExceeded` and `RootUnavailable` pause synchronization and retry hourly.
 
 Exit codes and the synchronization summary are the same as for
 [`sync directory run`](cli.md#synchronization).
@@ -471,6 +499,10 @@ Failures surface to C08 as `StorageUnavailableException`. Its inner
   nothing was committed, and leaves C08's pending batch for the next run.
 - Local recording and analytics never depend on OneDrive. While it is
   unreachable, `sync` reports "incomplete" and the changes stay pending.
+- `StorageUnavailableException` also carries a provider-independent
+  `StorageFailureKind` and the required delay, which C08 reports as
+  `SyncSummary.Failure`. Automatic synchronization uses them to choose between
+  backoff and pausing; it never parses messages.
 
 ## Token storage
 
@@ -654,6 +686,46 @@ installation.
    application at <https://account.live.com/consent/Manage>, sign in again
    and confirm that consent is requested anew.
 
+### Background synchronization (C10)
+
+Use an isolated installation with its own `ARTISAN_LOGBOOK_DATA_DIRECTORY`,
+connected with `sync onedrive login` to the test account. Do not reuse the
+real data directory, history, credentials or remote collection. Start
+`serve` with `--monitoring false`, or point it at a copied SavedVariables
+installation root, and run it with `--verbose` when diagnosing.
+
+1. **Off by default:** after `login`, run `sync status` (expected:
+   "Automatic synchronization: off") and `serve` (expected: the startup log
+   says "Automatic synchronization: off"; no Graph requests are made).
+2. **Enable:** stop `serve`, run `sync onedrive enable --interval 120`, and
+   start `serve`. Expected: "on (OneDrive, every 120 seconds)" and a first
+   cycle about 10 seconds after startup. `sync status` (run after stopping
+   `serve`) shows advanced checkpoints.
+3. **Local import trigger:** import or record new crafts on the isolated
+   installation while serving. Expected: a "Synchronized: published ..."
+   line about 10–30 seconds later, and no further publication on the next
+   periodic cycles.
+4. **Remote discovery:** on a second isolated installation, publish new
+   crafts with `sync onedrive run`. Expected: the serving installation logs
+   "imported ..." within one interval, without local changes.
+5. **Queries during synchronization:** browse the web UI and run analytical
+   queries while a cycle runs. Expected: responsive results.
+6. **Offline:** disable networking while serving. Expected: one
+   "Synchronization unavailable (network); retrying in 30 seconds" warning;
+   imports continue. Re-enable it. Expected: "Automatic synchronization
+   resumed." and the pending changes publish.
+7. **Credential lifecycle:** while serving, run `sync onedrive logout`.
+   Expected: either rejected because a cycle is running (retry), or accepted
+   and followed by `configuration-required`. Run `sync onedrive login` again.
+   Expected: synchronization resumes within about 30 seconds, without a
+   restart or a browser opened by `serve`.
+8. **Shutdown during upload:** with a large pending batch, press Ctrl+C during
+   a cycle. Expected: prompt shutdown. On restart, the same prepared batch is
+   published (the same file name and size) and nothing is duplicated.
+9. **Disable:** stop `serve`, run `sync disable`, and start it again.
+   Expected: "off", no Graph requests, and the connection and checkpoints
+   kept.
+
 ### First live results (Stage A, in progress)
 
 The owner ran Stage A with the official registration, a personal Microsoft
@@ -829,13 +901,9 @@ with the fixed build to verify `production` and `end-to-end` live.
 
 ## Remaining work
 
-- **C10 automatic synchronization:**
-  - Host `SynchronizationService` with `OneDriveStorage` in the runtime
-    behind admission.
-  - Use only silent token acquisition, surface `AuthenticationRequired` as an
-    actionable state, and back off on `Throttled` and `Network`.
-  - Coordinate exclusive DuckDB access with `serve`.
-- **C11 and C12:** status and sign-in UI.
+- **C10 automatic synchronization:** implemented (#113); live acceptance
+  below ("Background synchronization").
+- **C11 and C12:** status, settings and sign-in UI.
 - Verify the `fileSize` fix live (`diagnose`, then `sync onedrive run`), then
   finish [live acceptance](#live-acceptance), including fragment upload,
   immutable publication and two-device synchronization, and record Stage A's

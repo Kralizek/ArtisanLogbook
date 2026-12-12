@@ -953,18 +953,20 @@ public sealed partial class OneDriveStorage : ISyncStorage
         TimeSpan delay = RetryDelay(response, attempt);
         if (delay > _options.MaxRetryDelay)
             throw new OneDriveException(OneDriveFailure.Throttled,
-                $"Microsoft Graph asked to retry after {delay.TotalSeconds:0} s; synchronization will retry later.");
+                $"Microsoft Graph asked to retry after {delay.TotalSeconds:0} s; synchronization will retry later.")
+            { RetryAfter = delay };
         await _options.Delay(delay, cancellationToken).ConfigureAwait(false);
     }
 
-    private TimeSpan RetryDelay(HttpResponseMessage response, int attempt)
+    private TimeSpan RetryDelay(HttpResponseMessage response, int attempt) => RequestedDelay(response) ?? Backoff(attempt);
+
+    /// <summary>The delay the response's Retry-After header requires, if any.</summary>
+    private TimeSpan? RequestedDelay(HttpResponseMessage response)
     {
         RetryConditionHeaderValue? retryAfter = response.Headers.RetryAfter;
         TimeSpan? requested = retryAfter?.Delta
             ?? (retryAfter?.Date is { } date ? date - _options.TimeProvider.GetUtcNow() : null);
-        if (requested is { } value)
-            return value < TimeSpan.Zero ? TimeSpan.Zero : value;
-        return Backoff(attempt);
+        return requested is { } value && value < TimeSpan.Zero ? TimeSpan.Zero : requested;
     }
 
     private TimeSpan Backoff(int attempt)
@@ -1030,7 +1032,12 @@ public sealed partial class OneDriveStorage : ISyncStorage
             message += $" Microsoft request-id: {requestId}.";
         if (failure is OneDriveFailure.Protocol or OneDriveFailure.PermissionDenied)
             message += " Run 'artisanlogbook sync onedrive run --diagnostics' for sanitized request details.";
-        return new(failure, message) { ErrorCode = code, Diagnostics = diagnostics };
+        return new(failure, message)
+        {
+            ErrorCode = code,
+            Diagnostics = diagnostics,
+            RetryAfter = failure == OneDriveFailure.Throttled ? RequestedDelay(response) : null
+        };
     }
 
     /// <summary>Reads the bounded error body; it is parsed only for sanitized diagnostics, never logged verbatim.</summary>
@@ -1088,15 +1095,36 @@ public sealed partial class OneDriveStorage : ISyncStorage
         }
         catch (OneDriveException exception)
         {
-            throw new StorageUnavailableException(exception.Message, exception);
+            throw new StorageUnavailableException(exception.Message, exception)
+            {
+                Kind = KindOf(exception.Failure),
+                RetryAfter = exception.RetryAfter
+            };
         }
         catch (Exception exception) when (exception is HttpRequestException
             or (IOException and not StorageUnavailableException))
         {
             throw new StorageUnavailableException($"OneDrive transfer failed ({exception.GetType().Name}).",
-                new OneDriveException(OneDriveFailure.Network, "The OneDrive transfer was interrupted.", exception));
+                new OneDriveException(OneDriveFailure.Network, "The OneDrive transfer was interrupted.", exception))
+            {
+                Kind = StorageFailureKind.Network
+            };
         }
     }
+
+    /// <summary>Maps a OneDrive failure to the provider-neutral classification synchronization acts on.</summary>
+    public static StorageFailureKind KindOf(OneDriveFailure failure) => failure switch
+    {
+        OneDriveFailure.AuthenticationRequired or OneDriveFailure.AuthenticationFailed
+            or OneDriveFailure.SecureStorageUnavailable => StorageFailureKind.AuthenticationRequired,
+        OneDriveFailure.PermissionDenied => StorageFailureKind.PermissionDenied,
+        OneDriveFailure.RootUnavailable => StorageFailureKind.RootUnavailable,
+        OneDriveFailure.Throttled => StorageFailureKind.Throttled,
+        OneDriveFailure.Network => StorageFailureKind.Network,
+        OneDriveFailure.Server or OneDriveFailure.UploadSessionInvalid => StorageFailureKind.Server,
+        OneDriveFailure.QuotaExceeded => StorageFailureKind.QuotaExceeded,
+        _ => StorageFailureKind.Unavailable
+    };
 
     /// <summary>Content stream that owns, and disposes, its HTTP response.</summary>
     private sealed class ResponseStream(HttpResponseMessage response, Stream inner) : Stream

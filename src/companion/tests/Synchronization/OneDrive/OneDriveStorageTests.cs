@@ -184,11 +184,15 @@ public sealed class OneDriveStorageTests
         Assert.That(await _graph.Storage().ListAsync(StorageKey.Of("streams", "abc"), CancellationToken.None), Is.Empty);
 
         _graph.RootStatus = HttpStatusCode.NotFound;
-        Assert.That(FailureOf(Assert.ThrowsAsync<StorageUnavailableException>(
-            () => _graph.Storage().ListAsync(null, CancellationToken.None))!), Is.EqualTo(OneDriveFailure.RootUnavailable));
+        StorageUnavailableException missing = Assert.ThrowsAsync<StorageUnavailableException>(
+            () => _graph.Storage().ListAsync(null, CancellationToken.None))!;
+        Assert.That(FailureOf(missing), Is.EqualTo(OneDriveFailure.RootUnavailable));
+        Assert.That(missing.Kind, Is.EqualTo(StorageFailureKind.RootUnavailable));
         _graph.RootStatus = HttpStatusCode.Forbidden;
-        Assert.That(FailureOf(Assert.ThrowsAsync<StorageUnavailableException>(
-            () => _graph.Storage().ListAsync(null, CancellationToken.None))!), Is.EqualTo(OneDriveFailure.PermissionDenied));
+        StorageUnavailableException denied = Assert.ThrowsAsync<StorageUnavailableException>(
+            () => _graph.Storage().ListAsync(null, CancellationToken.None))!;
+        Assert.That(FailureOf(denied), Is.EqualTo(OneDriveFailure.PermissionDenied));
+        Assert.That(denied.Kind, Is.EqualTo(StorageFailureKind.PermissionDenied));
     }
 
     // ---- Pinned app-folder identity ---------------------------------------------------------------------------
@@ -660,8 +664,11 @@ public sealed class OneDriveStorageTests
     public void ThrottlingBeyondTheRetryBudgetIsReportedWithoutWaiting()
     {
         _graph.Intercept = _ => FakeGraph.Error(HttpStatusCode.TooManyRequests, "activityLimitReached", TimeSpan.FromMinutes(10));
-        Assert.That(FailureOf(Assert.ThrowsAsync<StorageUnavailableException>(
-            () => _graph.Storage().ListAsync(null, CancellationToken.None))!), Is.EqualTo(OneDriveFailure.Throttled));
+        StorageUnavailableException throttled = Assert.ThrowsAsync<StorageUnavailableException>(
+            () => _graph.Storage().ListAsync(null, CancellationToken.None))!;
+        Assert.That(FailureOf(throttled), Is.EqualTo(OneDriveFailure.Throttled));
+        Assert.That(throttled.Kind, Is.EqualTo(StorageFailureKind.Throttled));
+        Assert.That(throttled.RetryAfter, Is.EqualTo(TimeSpan.FromMinutes(10)), "The required delay reaches the scheduler.");
         Assert.That(_graph.Delays, Is.Empty);
 
         _graph.Intercept = _ => FakeGraph.Error(HttpStatusCode.BadGateway, "generalException");

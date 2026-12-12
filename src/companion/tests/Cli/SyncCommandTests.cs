@@ -95,7 +95,15 @@ public sealed class SyncCommandTests
             ["sync", "--target-batch-mib", "8"],
             ["sync", "status", "extra"],
             ["sync", "status", "--database", "history.duckdb"],
-            ["sync", "status", "--target-batch-mib", "8"]
+            ["sync", "status", "--target-batch-mib", "8"],
+            ["sync", "directory", "enable"],
+            ["sync", "directory", "enable", _shared, "--interval", "59"],
+            ["sync", "directory", "enable", _shared, "--interval", "86401"],
+            ["sync", "directory", "enable", _shared, "--target-batch-mib", "0"],
+            ["sync", "onedrive", "enable", _shared],
+            ["sync", "disable", "--interval", "300"],
+            ["serve", "--sync-interval", "59"],
+            ["serve", "--sync", "maybe"]
         ];
         foreach (string[] invocation in invocations)
         {
@@ -113,6 +121,53 @@ public sealed class SyncCommandTests
         (int exit2, string status) = await Run(a, "sync", "status");
         Assert.That(exit2, Is.EqualTo(ExitCodes.Success), status);
         Assert.That(status, Does.Contain("has not synchronized yet"));
+    }
+
+    [Test]
+    public async Task AutomaticSynchronizationIsExplicitlyEnabledDisabledAndShown()
+    {
+        ApplicationPaths a = Installation("a");
+        (int exit, string output) = await Run(a, "sync", "status");
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+        Assert.That(output, Does.Contain("Automatic synchronization: off").And.Contain("sync directory enable <PATH>"));
+
+        (exit, output) = await Run(a, "sync", "directory", "enable", Path.Combine(_directory, "missing"));
+        Assert.That(exit, Is.Not.EqualTo(ExitCodes.Success), output);
+        Assert.That(output, Does.Contain("does not exist"));
+        (exit, output) = await Run(a, "sync", "directory", "enable", a.DataDirectory);
+        Assert.That(exit, Is.Not.EqualTo(ExitCodes.Success), output);
+
+        (exit, output) = await Run(a, "sync", "directory", "enable", _shared, "--interval", "600");
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+        Assert.That(output, Does.Contain("every 600 seconds").And.Contain("Restart 'artisanlogbook serve'"));
+        SynchronizationSettings saved = new CompanionSettingsStore(a).Load().Settings!.Synchronization!;
+        Assert.That(saved, Is.EqualTo(new SynchronizationSettings
+        {
+            Enabled = true,
+            Provider = SynchronizationProvider.Directory,
+            Directory = _shared,
+            IntervalSeconds = 600
+        }));
+        Assert.That(Directory.Exists(a.SynchronizationDirectory), Is.False, "Enabling never synchronizes.");
+        Assert.That(Directory.EnumerateFileSystemEntries(_shared), Is.Empty);
+        (exit, output) = await Run(a, "sync", "status");
+        Assert.That(output, Does.Contain($"Automatic synchronization: on (directory {_shared}, every 600 seconds, target batch 8 MiB)"));
+
+        (exit, output) = await Run(a, "sync", "onedrive", "enable", "--target-batch-mib", "16");
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+        Assert.That(output, Does.Contain("not connected to OneDrive yet").And.Contain("sync onedrive login"));
+        saved = new CompanionSettingsStore(a).Load().Settings!.Synchronization!;
+        Assert.That((saved.Provider, saved.Directory, saved.IntervalSeconds, saved.TargetBatchMebibytes),
+            Is.EqualTo((SynchronizationProvider.OneDrive, (string?)null, 600, 16)), "One destination; other preferences are kept.");
+
+        (exit, output) = await Run(a, "sync", "disable");
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+        Assert.That(new CompanionSettingsStore(a).Load().Settings!.Synchronization!.Enabled, Is.False);
+        Assert.That((await Run(a, "sync", "status")).Output, Does.Contain("Automatic synchronization: off (last destination: OneDrive)"));
+        Assert.That((await Run(a, "sync", "disable")).Output, Does.Contain("already disabled"));
+
+        (exit, output) = await Run(a, "serve", "--help");
+        Assert.That(output, Does.Contain("--sync <BOOL>").And.Contain("--sync-interval <SECONDS>"));
     }
 
     [Test]
