@@ -53,7 +53,7 @@ public sealed class OneDriveCommandTests
 
         (int exit, string output) = await Run(a, "sync", "onedrive", "login", "--client-id", ClientId);
         Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
-        Assert.That(output, Does.Contain("Signed in as player@example.test").And.Contain("not enabled automatically"));
+        Assert.That(output, Does.Contain("Signed in as player@example.test").And.Contain("does not enable automatic synchronization"));
         Assert.That(output, Does.Contain("enter the code"), "The device-code instructions are shown to the user.");
         Assert.That(File.Exists(Path.Combine(a.OneDriveDirectory, "connection.json")), Is.True);
         Assert.That(_graph.Paths(), Is.Empty, "Signing in does not start synchronization.");

@@ -245,12 +245,15 @@ public sealed class SynchronizationTests
         SyncSummary offline = await a.SyncAsync(_shared);
         Assert.That(offline.Outcome, Is.EqualTo(SyncOutcome.StorageUnavailable));
         Assert.That(offline.Error, Is.Not.Null);
+        Assert.That(offline.Failure, Is.EqualTo(new SyncFailure(SyncFailureKind.RootUnavailable)));
         Assert.That(offline.UnpublishedChanges, Is.GreaterThan(0));
         Assert.That(Directory.Exists(_shared.Path), Is.False, "An unavailable location is never recreated.");
 
         // An empty directory in place of a previously used one is treated as not mounted, not as a new namespace.
         Directory.CreateDirectory(_shared.Path);
-        Assert.That((await a.SyncAsync(_shared)).Outcome, Is.EqualTo(SyncOutcome.StorageUnavailable));
+        SyncSummary unmarked = await a.SyncAsync(_shared);
+        Assert.That(unmarked.Outcome, Is.EqualTo(SyncOutcome.StorageUnavailable));
+        Assert.That(unmarked.Failure!.Kind, Is.EqualTo(SyncFailureKind.NamespaceUnavailable), "Never reinitialized automatically.");
         Directory.Delete(_shared.Path);
 
         Directory.Move(away, _shared.Path);
@@ -273,6 +276,7 @@ public sealed class SynchronizationTests
         SyncSummary failed = await a.SyncAsync(_shared);
         Assert.That(failed.Outcome, Is.EqualTo(SyncOutcome.StorageUnavailable));
         Assert.That(failed.Error, Does.Contain("Simulated outage"));
+        Assert.That(failed.Failure!.Kind, Is.EqualTo(SyncFailureKind.Unavailable));
         Assert.That(a.Status.Publications.Single().LastError, Does.Contain("Simulated outage"));
 
         _shared.Decorate = null;

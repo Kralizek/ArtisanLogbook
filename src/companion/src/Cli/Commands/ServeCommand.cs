@@ -27,6 +27,15 @@ public sealed class ServeSettings : DatabaseSettings
     [Description("Preferred loopback API port (1-65535; default 48721); an OS-assigned port is used if it is taken.")]
     public int? Port { get; init; }
 
+    [CommandOption("--sync <BOOL>")]
+    [Description("Override the automatic synchronization preference for this invocation (default false). Enabling " +
+        "requires a destination configured with 'sync onedrive enable' or 'sync directory enable <PATH>'.")]
+    public bool? Synchronization { get; init; }
+
+    [CommandOption("--sync-interval <SECONDS>")]
+    [Description("Override the automatic synchronization interval for this invocation (60-86400 seconds; default 300).")]
+    public int? SynchronizationIntervalSeconds { get; init; }
+
     [CommandOption("--require-port")]
     [Description("Fail instead of choosing another port when the preferred port is occupied (for local orchestration).")]
     public bool RequirePort { get; init; }
@@ -41,16 +50,22 @@ public sealed class ServeSettings : DatabaseSettings
             return ValidationResult.Error("--reconciliation-interval must be between 1 and 86400.");
         if (Port is < 1 or > 65535)
             return ValidationResult.Error("--port must be between 1 and 65535.");
+        if (SynchronizationIntervalSeconds is < SynchronizationSettings.MinimumIntervalSeconds or > SynchronizationSettings.MaximumIntervalSeconds)
+            return ValidationResult.Error($"--sync-interval must be between {SynchronizationSettings.MinimumIntervalSeconds} " +
+                $"and {SynchronizationSettings.MaximumIntervalSeconds}.");
         return base.Validate();
     }
 }
 
-public sealed class ServeCommand(ApplicationPaths paths, CompanionSettingsStore settingsStore, IAnsiConsole console) : AsyncCommand<ServeSettings>
+public sealed class ServeCommand(
+    ApplicationPaths paths, CompanionSettingsStore settingsStore, IAnsiConsole console, OneDriveEnvironment oneDrive)
+    : AsyncCommand<ServeSettings>
 {
     public override async Task<int> ExecuteAsync(CommandContext context, ServeSettings settings)
     {
         CompanionRuntimeConfiguration configuration = CompanionRuntimeConfiguration.Resolve(
-            paths, settingsStore, settings.Database, settings.Monitoring, settings.ReconciliationIntervalSeconds, settings.Port);
+            paths, settingsStore, settings.Database, settings.Monitoring, settings.ReconciliationIntervalSeconds, settings.Port,
+            settings.Synchronization, settings.SynchronizationIntervalSeconds);
         WebApplicationBuilder builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions
         {
             Args = [],
@@ -68,6 +83,7 @@ public sealed class ServeCommand(ApplicationPaths paths, CompanionSettingsStore 
                 options.IncludeScopes = true;
             }
         });
+        builder.Services.AddSingleton(oneDrive);
         builder.Services.AddArtisanLogbookCompanion(paths, configuration);
         await using WebApplication app = builder.Build();
         console.WriteLine("ARTISAN LOGBOOK  /  COMPANION");

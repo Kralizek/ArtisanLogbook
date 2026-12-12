@@ -49,6 +49,9 @@ public sealed class OneDriveException(OneDriveFailure failure, string message, E
     /// <summary>The Graph or identity error code when one was returned, for diagnostics.</summary>
     public string? ErrorCode { get; init; }
 
+    /// <summary>The delay Microsoft Graph required before another request (Retry-After), when it stated one.</summary>
+    public TimeSpan? RetryAfter { get; init; }
+
     /// <summary>The sanitized failed request, when the failure came from a Microsoft Graph response.</summary>
     public OneDriveRequestDiagnostics? Diagnostics { get; init; }
 

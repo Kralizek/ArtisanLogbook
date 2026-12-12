@@ -109,6 +109,8 @@ al serve --database history.duckdb --port 48722
 al serve --monitoring false --reconciliation-interval 120
 al serve --monitoring true
 al serve --verbose
+al serve --sync false
+al serve --sync-interval 120
 ```
 
 `serve` alone constructs and owns the .NET Generic Host (`WebApplication`).
@@ -120,7 +122,9 @@ well as .NET 10; the SDK and self-contained Windows deployment supply it.
 Configuration precedence is **invocation CLI overrides > persisted settings >
 built-in defaults**. `--database` continues selecting the database independently
 of settings. `--monitoring <BOOL>`, `--reconciliation-interval <SECONDS>`, and
-`--port <PORT>` override only the current invocation and never persist. Invalid
+`--port <PORT>` override only the current invocation and never persist, as do
+`--sync <BOOL>` and `--sync-interval <SECONDS>` (60–86400) for
+[automatic synchronization](#automatic-synchronization). Invalid
 CLI options return 1. Invalid, unreadable, or unsupported persisted settings
 return 3 even if overrides would otherwise mask their invalid values. With no
 settings file, serve uses defaults and no installation roots without creating
@@ -518,6 +522,7 @@ artisanlogbook sync status
 | `sync onedrive run` | Synchronize with the connected OneDrive app folder |
 | `sync onedrive login`, `status`, `diagnose`, `logout` | Manage and check the OneDrive connection ([below](#onedrive)) |
 | `sync directory run <PATH>` | Synchronize with a shared directory |
+| `sync onedrive enable`, `sync directory enable <PATH>`, `sync disable` | Configure [automatic synchronization](#automatic-synchronization) in `serve` |
 | `sync directory status <PATH>` | Local synchronization state for that directory |
 | `sync status` | Local synchronization state for every location |
 
@@ -576,7 +581,7 @@ artisanlogbook sync onedrive logout
 
 - `login` signs in interactively with a device code (or, with `--browser`, the
   system browser with PKCE), resolves the app folder and stores the nonsecret
-  connection. It never enables synchronization automatically. Changing the
+  connection. It never enables automatic synchronization; use `sync onedrive enable`. Changing the
   application or account requires `logout` first. It fails when secure
   credential storage is unavailable rather than storing tokens in plain text.
 - `login` requests only the app-folder permission (`Files.ReadWrite.AppFolder`)
@@ -642,7 +647,37 @@ history database nor the remote location). It prints:
 - recorded issues.
 
 Synchronization state lives under the data directory in `synchronization/`. Do
-not copy it to another installation. Synchronization never runs automatically.
+not copy it to another installation. `sync status` also shows whether
+automatic synchronization is on and its destination.
+
+### Automatic synchronization
+
+`serve` synchronizes in the background only after it has been explicitly
+enabled for one destination. Signing in to OneDrive alone never enables it.
+
+```sh
+artisanlogbook sync onedrive enable [--interval <SECONDS>] [--target-batch-mib <MIB>]
+artisanlogbook sync directory enable <PATH> [--interval <SECONDS>] [--target-batch-mib <MIB>]
+artisanlogbook sync disable
+```
+
+- `--interval` is 60–86400 seconds (default 300). `--target-batch-mib` is
+  1–1024 (default 8).
+- `enable` and `disable` only save preferences in the settings file; they do
+  not contact the destination. Enabling another provider replaces the previous
+  destination. `sync onedrive enable` warns when not connected yet.
+  `sync directory enable` requires an existing directory outside the data
+  directory, like `sync directory run`.
+- `disable` keeps credentials, checkpoints and remote history.
+- Restart `serve` to apply a change. `serve --sync false` skips
+  synchronization for one run, and `--sync-interval` overrides the interval.
+- While `serve` owns the database, a manual `sync ... run` fails with the
+  database lock message; rely on the automatic cycle instead.
+- `sync onedrive login` and `logout` are rejected while a cycle is running;
+  retry a moment later.
+
+Scheduling, retry, failure states and recovery are described in
+[automatic synchronization](synchronization.md#automatic-synchronization-c10).
 
 ## Status
 
@@ -695,8 +730,9 @@ first if you may need it.
 ## Operational boundaries
 
 Only `serve` starts the local application host and can monitor source files.
-Synchronization runs only through `sync`. No command synchronizes automatically or recovers aggregate-only history that
-has already lost per-craft detail. Only one process should write to a DuckDB file at a time.
+Synchronization runs through `sync ... run`, or inside `serve` once explicitly
+enabled. No command recovers aggregate-only history that has already lost
+per-craft detail. Only one process should write to a DuckDB file at a time.
 Do not delete a database's write-ahead log to resolve a lock; use `erase` only
 to discard history intentionally.
 

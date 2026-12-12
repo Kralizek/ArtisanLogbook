@@ -9,8 +9,10 @@ transport and replica. It is not a second history model: there is no shared
 
 C05 storage providers are a local or mounted directory and the
 [personal OneDrive app folder](onedrive.md), accessed through Microsoft Graph.
-Synchronization runs only when invoked with
-[`artisanlogbook sync`](cli.md#synchronization); `serve` never starts it.
+Synchronization runs when invoked with
+[`artisanlogbook sync`](cli.md#synchronization), or
+[automatically inside `serve`](#automatic-synchronization-c10) once it has
+been explicitly enabled. It is disabled by default.
 
 ```text
 PC A: C03 journal -> C08 publisher --\                /--> C08 consumer -> C07/C02 -> PC B C03
@@ -338,10 +340,163 @@ Memory is bounded by one page and one staged archive. Discovery lists the stream
 folders and then each stream's folder, so listing cost grows with the number of
 historical batches. There is no compaction yet.
 
+## Automatic synchronization (C10)
+
+`artisanlogbook serve` can run the same C08 cycle in the background, against
+one configured destination. The C10 hosted worker owns only scheduling,
+configuration, lifecycle, admission and operational status. Each cycle is one
+`SynchronizationService.SynchronizeAsync()` call. Publication, consumption,
+checkpoints, the prepared outbox and conflict handling are unchanged C08
+behavior. The worker never reinitializes a namespace, rotates identities
+outside the existing recovery rules, discards prepared publications or repairs
+remote history.
+
+### Configuration
+
+Automatic synchronization is off until it is explicitly enabled. Signing in to
+OneDrive does not enable it.
+
+```sh
+artisanlogbook sync onedrive enable                    # OneDrive, using the existing connection
+artisanlogbook sync directory enable <PATH>            # a trusted shared directory
+artisanlogbook sync onedrive enable --interval 900 --target-batch-mib 16
+artisanlogbook sync disable                            # keeps credentials, checkpoints and remote history
+artisanlogbook sync status                             # shows "Automatic synchronization: on/off"
+artisanlogbook serve --sync false                      # this run only: do not synchronize
+artisanlogbook serve --sync-interval 120               # this run only: another interval
+```
+
+| Preference | Default | Range |
+| --- | --- | --- |
+| Enabled | off | |
+| Destination | none | `onedrive`, or `directory` with an absolute path |
+| Interval | 300 seconds | 60–86400 seconds |
+| Target batch size | 8 MiB (the C08 default) | 1–1024 MiB |
+
+- Preferences are stored in the `synchronization` section of the existing
+  [settings file](cli.md#settings), with the same validation, revision check
+  and atomic replacement. Credentials are never stored there: OneDrive uses its
+  existing connection file and platform credential store.
+- Only one destination is active. Enabling another provider replaces the
+  previous destination and keeps the interval and batch size.
+- Precedence is `serve` options > saved preferences > defaults. `--sync true`
+  only applies a saved destination; without one, `serve` refuses to start and
+  names the `enable` commands.
+- Preferences are read when `serve` starts. Restart `serve` after `enable`,
+  `disable` or a preference change. A OneDrive sign-in while serving is picked
+  up without a restart (see below).
+- Settings files written before C10 load with synchronization off and are not
+  rewritten. The `synchronization` section is only written once it has been
+  configured. Older Companion versions reject a settings file that contains
+  it, so run `sync disable` and remove the section before downgrading.
+- 300 seconds keeps remote discovery reasonably current without listing the
+  destination more than 12 times an hour. Each cycle lists every stream, so
+  shorter intervals cost more requests.
+
+### Scheduling
+
+| Trigger | When |
+| --- | --- |
+| Startup | 10 seconds after the host has started and history is available |
+| Periodic | One interval after the previous attempt, even if nothing changed locally |
+| Local import | 10 seconds after a C07 SavedVariables import that changed canonical history, but never earlier than 30 seconds after the previous cycle |
+
+- At most one cycle runs at a time. Triggers that arrive during a cycle or a
+  wait are coalesced into a single pending cycle; there is no queue.
+- An import trigger can bring the next cycle forward but never postpones it,
+  so frequent imports cannot starve periodic remote discovery.
+- Batches imported from other installations go through C08's own import path
+  and do not raise the local-import trigger, so there is no feedback loop.
+  Facts they add are republished once by the next periodic cycle, as in manual
+  synchronization.
+- A cycle publishes local changes up to the revision watermark it observed.
+  Later changes are handled by the next cycle.
+
+### Failures and retry
+
+Failures are classified from the structured `SyncSummary.Failure` (a
+`SyncFailureKind` and an optional required delay) that C05 providers report
+through `StorageUnavailableException`. Human-readable messages are not parsed.
+
+| Condition | Status | Behavior |
+| --- | --- | --- |
+| Disabled | `Disabled` | No remote activity |
+| No destination, no OneDrive connection, unreadable connection | `ConfigurationRequired` | Waits; checks the configuration every 30 seconds |
+| Silent token acquisition fails (expired, revoked, interaction required) | `AuthenticationRequired` | No browser, device code, account switch or escalation. Resumes after `artisanlogbook sync onedrive login` |
+| Network, server errors, temporarily unavailable location, busy state lock | `Backoff` | Exponential backoff from 30 seconds to 30 minutes |
+| Throttling | `Backoff` | The same backoff, but never shorter than the provider's `Retry-After` |
+| Permission denied, quota exceeded, location missing or replaced | `InterventionRequired` | Retries once an hour, or sooner after a configuration change |
+| Namespace marker missing at a known location | `InterventionRequired` | Never reinitialized automatically; run `sync ... run --reinitialize` manually only after checking the location (see the [CLI](cli.md#synchronization)) |
+| Conflicts, rejected or incomplete batches | `CompletedWithIssues` | C08 semantics: the stream is blocked, the rest continues |
+| Shutdown | `Stopping` | Remote requests are cancelled; durable progress is kept |
+
+- Import triggers never bypass a backoff deadline or an intervention hold.
+- A completed cycle resets the backoff.
+- Prepared publications survive failures and are retried unchanged.
+- Local monitoring, imports and analytics continue throughout. A failure never
+  stops the host.
+
+### Coordination
+
+- The worker resolves the host-owned C03 `HistoryStore` singleton. There is no
+  second writable connection and no new ownership mechanism.
+- Each cycle holds a `CompanionWorkAdmission` lease for its whole duration, so
+  shutdown waits for it, and it takes the existing C08 interprocess state lock.
+- C03 serializes writes per operation. C08 writes in short transactions and
+  never holds one across a network request, so C07 imports and REST/GraphQL
+  queries interleave with a running cycle. No application-wide database gate
+  is held during uploads or retry waits.
+- Manual `sync ... run` still opens the database exclusively. While `serve`
+  owns it, a manual run fails with the existing lock diagnostic.
+
+### Credential lifecycle while serving
+
+- The connection is reloaded for each cycle. If it changes during a cycle, the
+  storage aborts before its next request and the cycle is retried against the
+  new connection, so stale credentials are never used after a change.
+- `sync onedrive login` and `logout` take the C08 state lock. While a cycle is
+  running they are rejected with a retry instruction. Between cycles they are
+  allowed. Changing accounts still requires `logout` first.
+- After an authentication or configuration problem, a new connection resumes
+  synchronization within about 30 seconds without restarting `serve`.
+
+### Status and logging
+
+The runtime keeps an internal `SynchronizationRuntimeStatus` with:
+
+- the state, provider, effective enabled state and interval;
+- the times of the last attempt, the last success and the next eligible attempt;
+- the latest summary, pending publications and unpublished changes;
+- a structured problem code.
+
+C11 and C12 will expose it. It does not duplicate C08 checkpoints.
+
+At normal verbosity, `serve` logs:
+
+- the effective preference at startup;
+- cycles that exchanged data;
+- problems, once per change of state;
+- resumption after a problem.
+
+No-op cycles and repeated failures of the same kind are logged only with
+`--verbose`. Logs never contain tokens, authorization headers, upload URLs,
+craft payloads, account identifiers or local paths.
+
+### Shutdown and restart
+
+The worker starts after the host has started. On shutdown it stops accepting
+triggers, cancels waits and remote requests cooperatively, and releases its
+admission lease. It completes before Runtime disposes the `HistoryStore`, and
+it never disposes the store itself. After an interruption the next cycle
+resumes from C08's checkpoints and prepared outbox; no new durable state
+exists.
+
 ## Limitations
 
-- Manual invocation only: no scheduler, no background worker and no web UI.
-- `sync` needs exclusive DuckDB access, so stop `serve` first.
+- One automatic destination per installation; preferences apply at startup.
+- No web UI for status or settings yet (C11/C12).
+- Manual `sync ... run` needs exclusive DuckDB access, so stop `serve` first or
+  rely on automatic synchronization.
 - A restore of the database without the matching synchronization state
   republishes that database's full history in a new stream (see above).
 - Remote-learned facts are republished once per learner, which increases

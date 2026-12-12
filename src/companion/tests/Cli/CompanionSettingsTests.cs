@@ -360,4 +360,86 @@ public sealed class CompanionSettingsTests
         }
         Assert.That(File.ReadAllBytes(_store.FilePath), Is.EqualTo(before));
     }
+
+    [Test]
+    public void OlderSettingsLoadWithAutomaticSynchronizationDisabledAndAreNotRewritten()
+    {
+        Directory.CreateDirectory(_paths.DataDirectory);
+        File.WriteAllText(_store.FilePath, """{"version":1,"installationRoots":[]}""");
+        byte[] before = File.ReadAllBytes(_store.FilePath);
+        CompanionRuntimeConfiguration configuration = CompanionRuntimeConfiguration.Resolve(_paths, _store);
+        Assert.That(configuration.EffectiveSettings.Synchronization?.Enabled ?? false, Is.False);
+        Assert.That(File.ReadAllBytes(_store.FilePath), Is.EqualTo(before), "Loading never migrates or rewrites settings.");
+        _store.Save(_store.Load().Settings! with { Http = new() { PreferredPort = 50000 } }, expected: _store.Load());
+        Assert.That(File.ReadAllText(_store.FilePath), Does.Not.Contain("synchronization"),
+            "An unconfigured section is omitted so older Companions keep reading the file.");
+    }
+
+    [Test]
+    public void SynchronizationPreferencesRoundTripAndInvalidOnesAreRejected()
+    {
+        string shared = Path.Combine(_directory, "shared");
+        _store.Save(CompanionSettings.ForRoots() with
+        {
+            Synchronization = new()
+            {
+                Enabled = true,
+                Provider = SynchronizationProvider.Directory,
+                Directory = shared + Path.DirectorySeparatorChar,
+                IntervalSeconds = 600,
+                TargetBatchMebibytes = 4
+            }
+        });
+        string json = File.ReadAllText(_store.FilePath);
+        Assert.That(json, Does.Contain("\"provider\": \"directory\"").And.Contain("\"intervalSeconds\": 600"));
+        Assert.That(json, Does.Not.Contain("token").IgnoreCase.And.Not.Contain("account").IgnoreCase);
+        SynchronizationSettings loaded = _store.Load().Settings!.Synchronization!;
+        Assert.That(loaded, Is.EqualTo(new SynchronizationSettings
+        {
+            Enabled = true,
+            Provider = SynchronizationProvider.Directory,
+            Directory = shared,
+            IntervalSeconds = 600,
+            TargetBatchMebibytes = 4
+        }));
+
+        string[] invalid =
+        [
+            """{"version":1,"installationRoots":[],"synchronization":{"enabled":true}}""",
+            """{"version":1,"installationRoots":[],"synchronization":{"provider":"onedrive","intervalSeconds":59}}""",
+            """{"version":1,"installationRoots":[],"synchronization":{"provider":"onedrive","targetBatchMebibytes":0}}""",
+            """{"version":1,"installationRoots":[],"synchronization":{"provider":"directory","directory":"relative"}}""",
+            """{"version":1,"installationRoots":[],"synchronization":{"provider":"ftp"}}""",
+            """{"version":1,"installationRoots":[],"synchronization":{"provider":"onedrive","accessToken":"x"}}"""
+        ];
+        foreach (string content in invalid)
+        {
+            File.WriteAllText(_store.FilePath, content);
+            SettingsLoadResult result = _store.Load();
+            Assert.That(result.Status, Is.EqualTo(SettingsStatus.Invalid), content);
+            Assert.That(result.Diagnostic, Is.Not.Empty, content);
+        }
+        File.WriteAllText(_store.FilePath, invalid[0]);
+        Assert.That(_store.Load().Diagnostic, Does.Contain("sync onedrive enable"));
+    }
+
+    [Test]
+    public void InvocationOverridesTakePrecedenceOverSynchronizationPreferences()
+    {
+        _store.Save(CompanionSettings.ForRoots() with
+        {
+            Synchronization = new() { Enabled = true, Provider = SynchronizationProvider.OneDrive, IntervalSeconds = 900 }
+        });
+        SynchronizationSettings saved = CompanionRuntimeConfiguration.Resolve(_paths, _store).EffectiveSettings.Synchronization!;
+        Assert.That((saved.Enabled, saved.IntervalSeconds), Is.EqualTo((true, 900)));
+        SynchronizationSettings overridden = CompanionRuntimeConfiguration.Resolve(_paths, _store,
+            synchronization: false, synchronizationIntervalSeconds: 120).EffectiveSettings.Synchronization!;
+        Assert.That((overridden.Enabled, overridden.IntervalSeconds), Is.EqualTo((false, 120)));
+        Assert.That(_store.Load().Settings!.Synchronization!.IntervalSeconds, Is.EqualTo(900), "Overrides are never persisted.");
+
+        _store.Save(CompanionSettings.ForRoots());
+        Assert.That(CompanionRuntimeConfiguration.Resolve(_paths, _store).EffectiveSettings.Synchronization, Is.Null);
+        Assert.That(() => CompanionRuntimeConfiguration.Resolve(_paths, _store, synchronization: true),
+            Throws.TypeOf<CompanionSettingsException>().With.Message.Contains("sync onedrive enable"));
+    }
 }

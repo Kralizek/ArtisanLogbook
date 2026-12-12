@@ -121,7 +121,10 @@ public sealed class LocalDirectoryStorage : ISyncStorage
     {
         DirectoryInfo root = new(Root);
         if (!root.Exists)
-            throw new StorageUnavailableException("The synchronization directory does not exist or is unavailable.");
+            throw new StorageUnavailableException("The synchronization directory does not exist or is unavailable.")
+            {
+                Kind = StorageFailureKind.RootUnavailable
+            };
         return Root;
     }
 
@@ -193,5 +196,8 @@ public sealed class LocalDirectoryStorage : ISyncStorage
     }
 
     private static StorageUnavailableException Unavailable(Exception exception) =>
-        new($"The synchronization directory could not be accessed: {exception.GetType().Name}.", exception);
+        new($"The synchronization directory could not be accessed: {exception.GetType().Name}.", exception)
+        {
+            Kind = exception is UnauthorizedAccessException ? StorageFailureKind.PermissionDenied : StorageFailureKind.Unavailable
+        };
 }

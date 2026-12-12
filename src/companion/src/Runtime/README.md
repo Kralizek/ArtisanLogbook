@@ -286,7 +286,40 @@ cancellation and release leases; an uncooperative worker's own StopAsync can
 still delay reaching the database-shutdown phase, and forced termination
 still relies on DuckDB transactional safety.
 Always run/stop the host before disposal; DI disposal alone is not worker
-shutdown. C06 adds no ingestion queue or per-flavor worker.
+shutdown. C06 adds no ingestion queue or per-flavor worker. The C10 synchronization worker
+follows these rules (see below).
+
+### Automatic synchronization worker
+
+`SynchronizationWorker` is registered last, so it stops first. It is the C10
+host for C08: scheduling, configuration, admission and status only.
+Publication, consumption, checkpoints and conflicts stay in
+`SynchronizationService`, and transports stay in C05. Destinations are built
+by `SynchronizationDestinations`, which the CLI's manual `sync` commands also
+use for path and OneDrive validation. Runtime has no dependency on Spectre.Console.
+
+- It waits for ApplicationStarted. Each cycle takes a
+  `CompanionWorkAdmission.Admit()` lease, resolves the singleton
+  `HistoryStore` (never a second writer, and it never disposes it), takes the
+  C08 interprocess state lock, and calls `SynchronizeAsync` once. The lease is
+  released in `finally`.
+- No application-wide database gate is held. C08 uses C03's short
+  serialized operations and holds no transaction across remote requests, so
+  C06/C07 imports and analytical queries interleave with a cycle.
+- `CompanionRuntimeImports` raises `HistoryChangeSignal` after a C07 import
+  that changed history, once its lease has been released. Imports made by C08
+  do not raise it, which prevents feedback loops.
+- `SynchronizationSchedule` coalesces triggers into one pending cycle, keeps the
+  periodic deadline, and applies backoff and holds that triggers cannot
+  bypass. Waits use the injectable `SynchronizationClock`.
+- `SynchronizationRuntimeStatus` is internal state for later C11/C12 mapping.
+  It is not an HTTP contract.
+- StopAsync stops triggers, cancels waits and remote requests through the
+  shutdown token, and awaits the loop within the host shutdown budget, before
+  Runtime's StoppedAsync disposes C03.
+
+Preferences are startup-only; see
+[automatic synchronization](../../../../docs/companion/synchronization.md#automatic-synchronization-c10).
 
 ### Host and DI disposal ownership
 

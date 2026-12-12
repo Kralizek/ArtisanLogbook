@@ -18,6 +18,8 @@
     <PackageReference Include="HotChocolate.AspNetCore" />
     <PackageReference Include="System.Reactive" />
     <ProjectReference Include="../ImportService/ImportService.csproj" />
+    <ProjectReference Include="../RemoteStorage.OneDrive/RemoteStorage.OneDrive.csproj" />
+    <ProjectReference Include="../Synchronization/Synchronization.csproj" />
     <ProjectReference Include="../WebAssets/WebAssets.csproj" />
     <OpenApi Include="Api/Contracts/openapi.yaml" Namespace="CompanionApi" PublishAs="/openapi/v1.yaml"
              DisplayName="Artisan Logbook Companion API" DisplayVersion="1.0.0"
