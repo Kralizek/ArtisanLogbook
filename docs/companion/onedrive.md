@@ -358,7 +358,7 @@ collection is `RootUnavailable`, never an absent object.
 | Read | `GET /drives/<d>/items/<coll>:/<key>:/content` → `302` to a preauthenticated download URL, fetched **without** the bearer token |
 | Publish | `POST /drives/<d>/items/<coll>:/<key>:/createUploadSession` with `item: { @microsoft.graph.conflictBehavior: fail, name }` (no `fileSize`; see [first live results](#first-live-results-stage-a-in-progress)), then `PUT` fragments to the preauthenticated `uploadUrl` **without** the bearer token |
 | Inspect or cancel a session | `GET` or `DELETE` on the `uploadUrl` |
-| Check an object | `GET /drives/<d>/items/<coll>:/<key>?$select=id,name,size,file,folder` |
+| Check an object after a conflict | List its parent folder and match the child name and file/folder facet |
 
 `<coll>` is the pinned collection item ID. Before the collection exists (a
 fresh app folder, first run only), the same requests address
@@ -785,17 +785,20 @@ service without touching synchronization:
   same name and expects `AlreadyExists`, then reads the object back and
   requires the first publication's bytes exactly. This verifies fragment
   upload, create-if-absent without replacement and byte-identical readback.
+- `nested-end-to-end` publishes under `streams/diagnostic-stream`, then uses a
+  fresh provider to publish another object into the existing nested folders and
+  verifies that a conflicting publication cannot replace it.
 - It deletes the diagnostics folder by its ID (to the OneDrive recycle bin)
   unless `--keep` is given.
 
 Every step prints its outcome and the sanitized exchange: status, error codes,
 message, `request-id` and `client-request-id`. The comparison variants only
 locate a cause. A failure of `production` or `end-to-end` is a real failure
-of the synchronization path; an expected failure of `legacy-file-size` is
+of the synchronization path, as is a failure of `nested-end-to-end`; an expected failure of `legacy-file-size` is
 not. The production addressing (ID-pinned collection, no mutable
 alias) and create-if-absent semantics are changed only after a variant is
 confirmed live, and never to an overwrite-capable `PUT`. Exit code 0 means
-the production request and the end-to-end publication path worked.
+the production request and both end-to-end publication paths worked.
 
 Procedure for the owner, on the isolated installation that reproduced the
 failure:

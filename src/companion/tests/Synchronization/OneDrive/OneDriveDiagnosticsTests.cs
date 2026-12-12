@@ -148,6 +148,7 @@ public sealed class OneDriveDiagnosticsTests
             ("empty-body", OneDriveDiagnosticsOutcome.Passed), ("no-body", OneDriveDiagnosticsOutcome.Passed),
             ("unescaped-ids", OneDriveDiagnosticsOutcome.Passed), ("me-drive-items", OneDriveDiagnosticsOutcome.Passed),
             ("approot-path", OneDriveDiagnosticsOutcome.Passed), ("end-to-end", OneDriveDiagnosticsOutcome.Passed),
+            ("nested-end-to-end", OneDriveDiagnosticsOutcome.Passed),
             ("cleanup", OneDriveDiagnosticsOutcome.Passed)
         }), () => string.Join('\n', report.Steps));
         Assert.That(report.FolderRemoved, Is.True);
@@ -157,7 +158,7 @@ public sealed class OneDriveDiagnosticsTests
         Assert.That(_graph.Paths(), Is.EquivalentTo(sync.Keys));
         Assert.That(_graph.Snapshot("sync"), Is.EqualTo(sync));
         Assert.That(_graph.OpenSessions, Is.Zero, "Every variant session was cancelled.");
-        Assert.That(_graph.CommittedUploads, Is.EqualTo(1), "Only the end-to-end probe object was written.");
+        Assert.That(_graph.CommittedUploads, Is.EqualTo(3), "Only the end-to-end probe objects were written.");
     }
 
     [Test]
@@ -181,8 +182,9 @@ public sealed class OneDriveDiagnosticsTests
         Assert.That(steps["end-to-end"].Outcome, Is.EqualTo(OneDriveDiagnosticsOutcome.Passed), steps["end-to-end"].Detail);
         Assert.That(steps["end-to-end"].Detail, Does.Contain("AlreadyExists").And.Contain("identical"));
         Assert.That(steps.ContainsKey("cleanup"), Is.False);
-        Assert.That(_graph.Paths(), Is.EquivalentTo(new[] { folder, $"{folder}/probe.json" }),
-            "The kept folder holds only the end-to-end probe object.");
+        Assert.That(_graph.Paths(), Is.EquivalentTo(new[] { folder, $"{folder}/probe.json", $"{folder}/streams",
+            $"{folder}/streams/diagnostic-stream", $"{folder}/streams/diagnostic-stream/first.json",
+            $"{folder}/streams/diagnostic-stream/second.json" }));
         Assert.That(_graph.OpenSessions, Is.Zero);
     }
 

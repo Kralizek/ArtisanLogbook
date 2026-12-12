@@ -362,12 +362,21 @@ public sealed class OneDriveCommandTests
         (int exit, string output) = await Run(a, "sync", "onedrive", "diagnose");
         Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
         Assert.That(output, Does.Contain("Authorization mode: AppFolder").And.Contain("[PASSED] production:")
-            .And.Contain("[PASSED] end-to-end:").And.Contain("[PASSED] cleanup:").And.Contain("isolated app-folder folder 'diagnostics-")
+            .And.Contain("[PASSED] end-to-end:").And.Contain("[PASSED] nested-end-to-end:")
+            .And.Contain("[PASSED] cleanup:").And.Contain("isolated app-folder folder 'diagnostics-")
             .And.Contain("[EXPECTED FAILURE] legacy-file-size:").And.Contain("publication path work"));
         Assert.That(output, Does.Not.Contain(FakeGraph.SecretMarker).And.Not.Contain("Bearer"));
         Assert.That(_graph.Paths(), Is.EqualTo(remote));
         Assert.That(_graph.Snapshot("sync"), Is.EqualTo(sync));
         Assert.That(SyncStatus(a), Is.EqualTo(status), "Local checkpoints are untouched.");
+
+        _graph.Intercept = request => request.Method == HttpMethod.Post
+            && request.RequestUri!.AbsolutePath.EndsWith("/second.json:/createUploadSession", StringComparison.Ordinal)
+            ? FakeGraph.Error(System.Net.HttpStatusCode.BadRequest, "invalidRequest") : null;
+        (exit, output) = await Run(a, "sync", "onedrive", "diagnose");
+        Assert.That(exit, Is.EqualTo(ExitCodes.Failed), output);
+        Assert.That(output, Does.Contain("[PASSED] end-to-end:").And.Contain("[FAILED] nested-end-to-end:")
+            .And.Contain("publication path FAILED"));
 
         // A rejected production request fails the command and points to the deliberate FullDrive comparison.
         _graph.Intercept = request => request.Method == HttpMethod.Post
