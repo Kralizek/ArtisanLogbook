@@ -200,18 +200,15 @@ public sealed class HistoryStoreConcurrencyTests
             }
         };
         Assert.That(store.Write(Observation(0)).IsSuccessful, Is.True);
+        using ManualResetEventSlim shutdown = new();
+        using CancellationTokenRegistration shutdownRegistration = ObserveShutdown(store, shutdown);
         Task<CraftObservation?> read = Task.Run(() => store.Read(Observation(0).Identity));
         Task? dispose = null;
         try
         {
             Wait(entered);
             dispose = asynchronous ? store.DisposeAsync().AsTask() : Task.Run(store.Dispose);
-            Assert.That(SpinWait.SpinUntil(() =>
-            {
-                try { _ = store.SchemaVersion; return false; }
-                catch (ObjectDisposedException) { return true; }
-                catch (OperationCanceledException) { return true; }
-            }, Timeout), Is.True);
+            Wait(shutdown);
             Assert.That(dispose.IsCompleted, Is.False);
             Assert.Throws<ObjectDisposedException>(() => store.ReadAll());
             Assert.Throws<ObjectDisposedException>(() => store.Write(Observation(1)));
@@ -235,6 +232,8 @@ public sealed class HistoryStoreConcurrencyTests
         Store store = new(_path);
         using ManualResetEventSlim writing = new();
         using ManualResetEventSlim release = new();
+        using ManualResetEventSlim shutdown = new();
+        using CancellationTokenRegistration shutdownRegistration = ObserveShutdown(store, shutdown);
         Task<CraftHistoryBatchWriteResult> import = Task.Run(() => store.WriteBatch(new(
             new HistoryStorePerformanceTests.PausedImport([Observation(0), Observation(1)], () =>
             {
@@ -246,12 +245,7 @@ public sealed class HistoryStoreConcurrencyTests
         {
             Wait(writing);
             dispose = asynchronous ? store.DisposeAsync().AsTask() : Task.Run(store.Dispose);
-            Assert.That(SpinWait.SpinUntil(() =>
-            {
-                try { _ = store.SchemaVersion; return false; }
-                catch (ObjectDisposedException) { return true; }
-                catch (OperationCanceledException) { return true; }
-            }, Timeout), Is.True);
+            Wait(shutdown);
             Assert.Throws<ObjectDisposedException>(() => store.ReadAll());
             Assert.That(dispose.IsCompleted, Is.False);
         }
@@ -265,6 +259,10 @@ public sealed class HistoryStoreConcurrencyTests
         using Store reopened = new(_path);
         Assert.That(reopened.ReadAll(), Is.Empty);
     }
+
+    // Register before disposal so the test does not race a SQL probe against native cancellation.
+    private static CancellationTokenRegistration ObserveShutdown(Store store, ManualResetEventSlim shutdown) =>
+        store.ReadHistorySnapshot((_, token) => token.Register(shutdown.Set));
 
     [Test]
     public void FailedReadRollsBackReleasesAdmissionAndAllowsShutdown()
@@ -297,13 +295,14 @@ public sealed class HistoryStoreConcurrencyTests
         CraftObservation[] crafts = Enumerable.Range(0, 40).Select(Observation).ToArray();
         Assert.That(store.WriteBatch(new(crafts[..10], CraftDimensions.Empty)).IsSuccessful, Is.True);
         using Barrier start = new(6);
-        Task[] writers = Enumerable.Range(0, 2).Select(_ => Task.Run(() =>
+        // Barrier participants block, so they use dedicated threads rather than a possibly saturated pool.
+        Task[] writers = Enumerable.Range(0, 2).Select(_ => Task.Factory.StartNew(() =>
         {
             Assert.That(start.SignalAndWait(Timeout), Is.True);
             foreach (CraftObservation[] batch in crafts.Chunk(5))
                 Assert.That(store.WriteBatch(new(batch, CraftDimensions.Empty)).IsSuccessful, Is.True);
-        })).ToArray();
-        Task[] readers = Enumerable.Range(0, 4).Select(worker => Task.Run(() =>
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
+        Task[] readers = Enumerable.Range(0, 4).Select(worker => Task.Factory.StartNew(() =>
         {
             Assert.That(start.SignalAndWait(Timeout), Is.True);
             for (int i = 0; i < 15; i++)
@@ -317,7 +316,7 @@ public sealed class HistoryStoreConcurrencyTests
                 HistoryStoreStatus status = store.ReadStatus();
                 Assert.That(status.Contexts.Sum(x => x.CraftCount), Is.EqualTo(status.TotalCraftCount));
             }
-        })).ToArray();
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
         await Task.WhenAll(writers.Concat(readers)).WaitAsync(TimeSpan.FromSeconds(90));
         Assert.That(store.ReadAll(), Is.EquivalentTo(crafts));
         store.Dispose();

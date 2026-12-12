@@ -3,6 +3,7 @@ using System.Data.Common;
 using System.Diagnostics;
 
 using ArtisanLogbook.History;
+using ArtisanLogbook.HistoryStore;
 
 using DuckDB.NET.Data;
 
@@ -100,6 +101,92 @@ public sealed class HistoryStorePerformanceTests
         {
             Directory.Delete(directory, recursive: true);
         }
+    }
+
+    // Issue #108 baselines. Compare runs on the same machine and build configuration.
+    [Test, Explicit("Manual ingestion measurement; timings are not CI assertions.")]
+    public void MeasureBulkIngestion()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "ArtisanLogbook.Performance", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        int database = 0;
+        Store NewStore() => new(Path.Combine(directory, $"history-{database++}.duckdb"));
+        try
+        {
+            TestContext.Progress.WriteLine($"{System.Runtime.InteropServices.RuntimeInformation.OSDescription}, " +
+                $"{System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription}, {Environment.ProcessorCount} CPUs");
+            using (Store store = NewStore())
+            {
+                CraftObservation[] crafts = Enumerable.Range(0, 3000).Select(BulkObservation).ToArray();
+                MeasureIngestion("WriteBatch 3000 new", 3000, () => store.WriteBatch(new(crafts, CraftDimensions.Empty)).InsertedCrafts);
+                MeasureIngestion("WriteBatch 3000 replay", 3000, () => store.WriteBatch(new(crafts, CraftDimensions.Empty)).AlreadyPresentCrafts);
+                IEnumerable<CraftObservation> overlap = Enumerable.Range(2000, 3000).Select(i => i switch
+                {
+                    < 2500 => BulkObservation(i),
+                    < 3000 => BulkObservation(i) with { HasIngenuityProc = false },
+                    _ => BulkObservation(i)
+                });
+                // 500 present, 500 enriched (unknown proc becomes known), 2000 new; streamed like an import.
+                MeasureIngestion("WriteStagedHistory 3000 overlapping", 3000, () =>
+                {
+                    StagedHistoryWriteResult result = store.WriteStagedHistory([], overlap);
+                    Assert.That(result.AlreadyPresentCrafts + result.EnrichedCrafts, Is.GreaterThan(0));
+                    return (int)(result.InsertedCrafts + result.EnrichedCrafts + result.AlreadyPresentCrafts);
+                });
+                MeasureIngestion("200 single Write", 200, () => Enumerable.Range(10_000, 200)
+                    .Count(i => store.Write(BulkObservation(i)).Status == CraftWriteStatus.Inserted));
+            }
+            using (Store store = NewStore())
+            {
+                MeasureIngestion("WriteBatch 10000 new", 10_000, () => store.WriteBatch(new(
+                    Enumerable.Range(0, 10_000).Select(BulkObservation).ToArray(), CraftDimensions.Empty)).InsertedCrafts);
+                MeasureIngestion("WriteStagedHistory 10000 replay", 10_000, () => (int)store.WriteStagedHistory(
+                    [], Enumerable.Range(0, 10_000).Select(BulkObservation)).AlreadyPresentCrafts);
+            }
+            using (Store store = NewStore())
+                MeasureIngestion("WriteStagedHistory 10000 new", 10_000, () => (int)store.WriteStagedHistory(
+                    [], Enumerable.Range(0, 10_000).Select(BulkObservation)).InsertedCrafts);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static CraftObservation BulkObservation(int i) => new(
+        new("bulk", i.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+        new(i % 2 == 0 ? GameProject.Retail : GameProject.Forever), DateTimeOffset.UnixEpoch.AddSeconds(i), 100 + i % 50,
+        new($"project:1:region:3:realm:1309:guid:Player-{i % 3}"),
+        ProfessionId: 164 + i % 4,
+        ConcentrationSpent: i % 3 == 0 ? null : i % 7,
+        Reagents: [new(1000 + i % 200, 2, null), new(2000 + i % 30, 1, 0.5m)],
+        Outputs: [new(3000 + i % 50, i % 4 == 0 ? null : 2, 1)],
+        Provenance: new("benchmark", GameOperationId: i));
+
+    private static void MeasureIngestion(string name, int expected, Func<int> action)
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        long baseline = GC.GetTotalMemory(forceFullCollection: true);
+        long peak = baseline;
+        using CancellationTokenSource stop = new();
+        Task sampler = Task.Run(async () =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                long current = GC.GetTotalMemory(false);
+                if (current > Interlocked.Read(ref peak)) Interlocked.Exchange(ref peak, current);
+                try { await Task.Delay(10, stop.Token); } catch (OperationCanceledException) { }
+            }
+        });
+        Stopwatch watch = Stopwatch.StartNew();
+        int count = action();
+        watch.Stop();
+        stop.Cancel();
+        sampler.Wait();
+        Assert.That(count, Is.EqualTo(expected), name);
+        TestContext.Progress.WriteLine($"{name}: {watch.Elapsed.TotalSeconds:F2} s, " +
+            $"{watch.Elapsed.TotalMilliseconds / expected:F3} ms/craft, peak managed +{(peak - baseline) / (1024 * 1024)} MiB");
     }
 
     internal static CraftObservation Observation(int id) => new(

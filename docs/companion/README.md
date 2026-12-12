@@ -13,6 +13,7 @@ long-running local application through `serve`.
 - [CLI and configuration reference](cli.md) — initialization, database paths, importing, status, discovery and exit codes.
 - [History exchange format](history-exchange.md) — offline transfer, wire contract and compatibility limits.
 - [Incremental synchronization](synchronization.md) — C08 shared-directory protocol, identities, checkpoints, recovery and security.
+- [OneDrive synchronization](onedrive.md) — C05 Microsoft Graph provider: app registration, sign-in, token storage, limits and live acceptance.
 
 ## Technical reference
 
@@ -28,6 +29,6 @@ Implementation-facing contracts remain close to the source:
 - [SavedVariables](../../src/companion/src/SavedVariables/README.md)
 - [Import service](../../src/companion/src/ImportService/README.md)
 - [History store](../../src/companion/src/HistoryStore/README.md)
-- [Remote storage](../../src/companion/src/RemoteStorage/README.md) and [synchronization](../../src/companion/src/Synchronization/README.md)
+- [Remote storage](../../src/companion/src/RemoteStorage/README.md), [OneDrive storage](../../src/companion/src/RemoteStorage.OneDrive/README.md) and [synchronization](../../src/companion/src/Synchronization/README.md)
 
 For build and test commands, see [CONTRIBUTING](../../CONTRIBUTING.md).

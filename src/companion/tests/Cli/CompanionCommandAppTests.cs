@@ -419,7 +419,7 @@ public sealed class CompanionCommandAppTests
     {
         using TestConsole console = new();
         console.Width(240);
-        CommandApp app = CompanionCommandApp.Create(console, _paths);
+        ICommandApp app = CompanionCommandApp.Create(console, _paths);
         return (await app.RunAsync(args), console.Output);
     }
 

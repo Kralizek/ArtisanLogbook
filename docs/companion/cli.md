@@ -496,26 +496,129 @@ limits, compatibility, and legacy identity caveats.
 ## Synchronization
 
 `sync` incrementally synchronizes this installation's history with other
-installations through a shared, **trusted** directory. Each installation
+installations through a shared, **trusted** directory or the personal OneDrive
+app folder of a signed-in Microsoft account. Each installation
 publishes immutable batches of its own changes and imports the batches of
 others. See [incremental synchronization](synchronization.md) for the protocol,
 guarantees and security model.
 
+Each storage provider is a subcommand with its own actions; `run`
+synchronizes:
+
 ```sh
-artisanlogbook sync --directory /mnt/shared/artisan-sync
-artisanlogbook sync --directory ../shared --database another-history.duckdb
+artisanlogbook sync onedrive run
+artisanlogbook sync directory run /mnt/shared/artisan-sync
+artisanlogbook sync directory run ../shared --database another-history.duckdb
+artisanlogbook sync directory status /mnt/shared/artisan-sync
 artisanlogbook sync status
 ```
 
-`--directory` is required and must already exist. Use the same directory on
-every computer, for example a mounted local or network folder. Stop `serve`
-(or any other DuckDB writer) first. `--database` selects the history database
-as for other commands. `--target-batch-mib <1-1024>` sets the target archive
-size of published batches (default 8); a single larger record is still
-published. `--reinitialize` is needed only to start a new namespace in a
-previously used directory whose marker file is missing. Without it, a missing
-marker is treated as an unmounted or incomplete location and nothing is
-published.
+| Command | Purpose |
+| --- | --- |
+| `sync onedrive run` | Synchronize with the connected OneDrive app folder |
+| `sync onedrive login`, `status`, `diagnose`, `logout` | Manage and check the OneDrive connection ([below](#onedrive)) |
+| `sync directory run <PATH>` | Synchronize with a shared directory |
+| `sync directory status <PATH>` | Local synchronization state for that directory |
+| `sync status` | Local synchronization state for every location |
+
+`sync`, `sync onedrive` and `sync directory` alone print help and exit with
+code 1; they never synchronize. Options belong to the action that uses them
+and are rejected elsewhere with exit code 1.
+
+The `run` action is explicit because Spectre.Console.Cli 0.49, which the CLI
+uses, cannot bind options or arguments to the default command of a nested
+provider: `sync onedrive --diagnostics` and `sync directory <PATH>` would be
+rejected or ignored. An explicit action is unambiguous, so a directory named
+like an action (`sync directory run status`) is still a path. Later Spectre
+releases support default provider commands, so `run` can become implicit after
+an upgrade without changing its meaning.
+
+`run` options:
+
+- `--database` selects the history database as for other commands.
+- `--target-batch-mib <1-1024>` sets the target archive size of published
+  batches (default 8); a single larger record is still published.
+- `--reinitialize` is needed only to start a new namespace in a previously
+  used location whose marker file is missing. Without it, a missing marker is
+  treated as an unmounted or incomplete location and nothing is published.
+
+The directory given to `sync directory run` must already exist. Use the same
+directory on every computer, for example a mounted local or network folder.
+Relative paths resolve against the working directory. Stop `serve` (or any
+other DuckDB writer) first.
+
+Deprecated: `sync --directory <PATH>` (also `--directory=<PATH>`) still runs
+`sync directory run <PATH>` with the same options and the same location and
+checkpoints, after printing a deprecation warning. Use the new form. The
+unreleased `sync --onedrive` option has been removed; use `sync onedrive run`.
+
+### OneDrive
+
+`sync onedrive run` synchronizes through Microsoft Graph with the account
+connected by `sync onedrive login`; the OneDrive desktop client is not needed. `login` uses
+the official Artisan Logbook application registration, so no registration of
+your own is needed; `--client-id <APPLICATION-ID>` optionally uses a custom
+one instead (see [OneDrive synchronization](onedrive.md)). Without
+`--client-id`, an existing connection keeps the application it was created
+with.
+
+```sh
+artisanlogbook sync onedrive login
+artisanlogbook sync onedrive login --browser
+artisanlogbook sync onedrive login --full-drive
+artisanlogbook sync onedrive login --client-id <APPLICATION-ID>
+artisanlogbook sync onedrive status
+artisanlogbook sync onedrive run
+artisanlogbook sync onedrive run --diagnostics
+artisanlogbook sync onedrive diagnose
+artisanlogbook sync onedrive logout
+```
+
+- `login` signs in interactively with a device code (or, with `--browser`, the
+  system browser with PKCE), resolves the app folder and stores the nonsecret
+  connection. It never enables synchronization automatically. Changing the
+  application or account requires `logout` first. It fails when secure
+  credential storage is unavailable rather than storing tokens in plain text.
+- `login` requests only the app-folder permission (`Files.ReadWrite.AppFolder`)
+  by default. `--full-drive` explicitly selects the FullDrive authorization
+  mode, which requests `Files.ReadWrite` (access to the whole OneDrive) after
+  printing a warning. Companion still works only inside its app folder. The
+  mode is stored with the connection. Logging in again with the other mode
+  changes it without changing the synchronization location or checkpoints.
+  A permission failure never switches mode automatically; see
+  [authorization modes](onedrive.md#authorization-modes).
+- `run` acquires tokens silently for the stored mode. If
+  interaction is needed (expired or revoked consent), it fails with exit code 3 and asks you to run
+  `login` again; nothing is published or consumed.
+- `status` prints the application, account, drive, app folder, authorization
+  mode and location identity, then checks silent sign-in and app-folder access (exit code 3 on
+  failure).
+- `run --diagnostics` performs an ordinary synchronization and additionally prints the last 40 Microsoft
+  Graph requests after the run, sanitized: method, path without query string,
+  status, Graph error and inner error codes, a bounded redacted error message,
+  `request-id`, `client-request-id`, date, authorization mode and, for
+  upload-session requests, the request body (protocol file name and
+  conflict behaviour only). Tokens, `Authorization` headers, query strings,
+  preauthenticated upload and download URLs and history content are never
+  printed. `--diagnostics` is valid only on `sync onedrive run`. Without it, a
+  failure still reports the HTTP status, error codes and `request-id`.
+- `diagnose` does not synchronize; it actively probes upload-session compatibility with the stored connection
+  and mode (silent sign-in only). It creates a new
+  `diagnostics-<timestamp>-<random>` folder in the app folder, compares
+  `createUploadSession` request variants there (each created session is
+  cancelled at once, so nothing is written), publishes one small probe object
+  through the production path, publishes different bytes under the same name
+  to confirm it is not replaced, reads it back, and deletes the folder by its ID unless
+  `--keep` is given. It never touches the `sync` folder, local checkpoints or
+  the history database, and never changes the authorization mode. The
+  historical `legacy-file-size` request, which OneDrive Personal rejects, is
+  kept as a labelled probe and reported as `[EXPECTED FAILURE]`. Exit code 0
+  means the production request and path worked; see
+  [live acceptance diagnostics](onedrive.md#live-acceptance-diagnostics).
+- `logout` removes locally cached credentials and the connection. Remote
+  history and local synchronization checkpoints are kept. It does not revoke
+  the consent granted on Microsoft's side; see
+  [revoking access](onedrive.md#revoking-access).
 
 The summary reports:
 
@@ -526,12 +629,12 @@ The summary reports:
 - pending prepared batches and unpublished changes;
 - the publication and per-stream consumption checkpoints.
 
-Run `sync` again until it completes cleanly after other computers have
+Run the same `run` command again until it completes cleanly after other computers have
 published. Ctrl+C stops at a safe point; rerunning resumes without losing
 prepared work.
 
 `sync status` reads only local synchronization state (it opens neither the
-history database nor the shared directory). It prints:
+history database nor the remote location). It prints:
 
 - the device ID and bound locations;
 - publication streams and pending batches;

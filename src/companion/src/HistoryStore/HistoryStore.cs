@@ -155,7 +155,8 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
     internal Action<string>? ReadCheckpoint { get; init; }
 
     public string DatabasePath { get; }
-    public static TimeSpan DefaultShutdownGracePeriod => TimeSpan.FromSeconds(5);
+    // Test assemblies widen this bound: closing DuckDB flushes to disk, which can stall on loaded CI runners.
+    public static TimeSpan DefaultShutdownGracePeriod { get; internal set; } = TimeSpan.FromSeconds(5);
     public TimeSpan ShutdownGracePeriod { get; }
 
     public int SchemaVersion => GetSchemaVersion();
@@ -233,7 +234,12 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
                 return new(CraftWriteStatus.Invalid, null, validationErrors, []);
 
             using DbTransaction transaction = _writerConnection.BeginTransaction();
-            CraftWriteResult result = WriteObservation(observation, transaction);
+            CraftWriteResult result = null!;
+            WriteObservations([observation], new(), transaction, validate: false, written =>
+            {
+                result = written;
+                return true;
+            }, operation.Token);
             operation.Token.ThrowIfCancellationRequested();
             transaction.Commit();
             return result;
@@ -279,11 +285,9 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
             int enrichedCrafts = 0;
             List<HistoryConflict> craftConflicts = [];
             List<CraftWriteResult> observations = [];
-            foreach (CraftObservation observation in history.Crafts)
+            CraftWriteResult? invalid = null;
+            WriteObservations(history.Crafts, new(), transaction, validate: false, result =>
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                CraftWriteResult result = WriteObservation(observation, transaction);
-                observations.Add(result);
                 switch (result.Status)
                 {
                     case CraftWriteStatus.Inserted:
@@ -299,11 +303,18 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
                         craftConflicts.AddRange(result.Conflicts);
                         break;
                     case CraftWriteStatus.Invalid:
-                        transaction.Rollback();
-                        return new(0, 0, 0, 0, 0, result.ValidationErrors, [], []);
+                        invalid = result;
+                        return false;
                     default:
                         throw new InvalidOperationException($"Unexpected craft write status: {result.Status}.");
                 }
+                observations.Add(result);
+                return true;
+            }, cancellationToken);
+            if (invalid is not null)
+            {
+                transaction.Rollback();
+                return new(0, 0, 0, 0, 0, invalid.ValidationErrors, [], []);
             }
 
             if (craftConflicts.Count > 0)
@@ -1007,32 +1018,6 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
             Deserialize<IReadOnlyList<CraftRecipeSchematicEvidence>>(row.RecipeSchematicEvidenceJson));
     }
 
-    private CraftWriteResult WriteObservation(CraftObservation observation, DbTransaction transaction)
-    {
-        CraftObservation? existing = Read(observation.Identity, transaction);
-        if (existing is null)
-        {
-            StoreObservation(observation, transaction, isUpdate: false);
-            RecordCraftChange(observation, transaction);
-            return new(CraftWriteStatus.Inserted, observation, [], []);
-        }
-
-        HistoryMergeResult merge = HistoryReconciler.Merge([existing], [observation]);
-        if (!merge.IsSuccessful)
-            return new(CraftWriteStatus.Conflict, null, [], merge.Conflicts);
-
-        CraftObservation reconciled = merge.Observations!.Single();
-        IReadOnlyList<HistoryValidationError> validation = HistoryValidator.Validate([reconciled]);
-        if (validation.Count > 0)
-            return new(CraftWriteStatus.Invalid, null, validation, []);
-        if (EquivalentIncludingEvidence(existing, reconciled))
-            return new(CraftWriteStatus.AlreadyPresent, existing, [], []);
-
-        StoreObservation(reconciled, transaction, isUpdate: true);
-        RecordCraftChange(reconciled, transaction);
-        return new(CraftWriteStatus.Enriched, reconciled, [], []) { PreviousObservation = existing };
-    }
-
     private static (int Inserted, int Enriched) CountDimensionChanges(
         CraftDimensions existing,
         CraftDimensions reconciled,
@@ -1135,98 +1120,6 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
         }
         cancellationToken.ThrowIfCancellationRequested();
         return outputs;
-    }
-
-    private void StoreObservation(CraftObservation observation, DbTransaction transaction, bool isUpdate)
-    {
-        EnsureContext(observation.Game, transaction);
-        EnsureCharacter(observation.Game, observation.Character, transaction);
-        if (observation.RecipeId is int recipeId)
-            EnsureRecipe(observation.Game, recipeId, transaction);
-        if (observation.ProfessionId is int professionId)
-            EnsureProfession(observation.Game, professionId, transaction);
-        if (observation.ProfessionExpansionKey is string expansionKey)
-            EnsureExpansion(observation.Game, expansionKey, transaction);
-        EnsureObservationItems(observation, transaction);
-
-        long craftKey;
-
-        if (isUpdate)
-        {
-            craftKey = ReadCraftKey(observation.Identity, transaction) ??
-                throw new InvalidDataException("A craft disappeared during reconciliation.");
-            transaction.Connection!.Execute("DELETE FROM CraftReagent WHERE CraftKey = $craftKey",
-                new { craftKey }, transaction);
-            transaction.Connection!.Execute("DELETE FROM CraftOutput WHERE CraftKey = $craftKey",
-                new { craftKey }, transaction);
-            transaction.Connection!.Execute("""
-                UPDATE Craft SET
-                    ContextKey = $ContextKey, CharacterKey = $CharacterKey, RecordedAt = $RecordedAt,
-                    RecipeId = $RecipeId, ProfessionId = $ProfessionId, ProfessionExpansionKey = $ProfessionExpansionKey,
-                    ConcentrationSpent = $ConcentrationSpent, IngenuityRefund = $IngenuityRefund,
-                    ConcentrationCurrencyId = $ConcentrationCurrencyId, HasIngenuityProc = $HasIngenuityProc,
-                    HasResourcefulnessProc = $HasResourcefulnessProc, MulticraftBonus = $MulticraftBonus,
-                    InputsComplete = $InputsComplete, ResourcefulnessComplete = $ResourcefulnessComplete,
-                    OutputsComplete = $OutputsComplete, ReagentsObserved = $ReagentsObserved,
-                    OutputsObserved = $OutputsObserved, ProvenanceJson = $ProvenanceJson,
-                    OutputEvidenceJson = $OutputEvidenceJson, ConfigurationEvidenceJson = $ConfigurationEvidenceJson,
-                    EvidenceFormatVersion = $EvidenceFormatVersion, RecipeSchematicEvidenceJson = $RecipeSchematicEvidenceJson
-                WHERE CraftKey = $CraftKey
-                """, CraftValues(observation, craftKey), transaction);
-        }
-        else
-        {
-            craftKey = transaction.Connection!.ExecuteScalar<long>("SELECT nextval('CraftKeySequence')", transaction: transaction);
-            transaction.Connection!.Execute("""
-                INSERT INTO CraftIdentity (IdentityOrigin, IdentityObservation, CraftKey)
-                VALUES ($Origin, $Observation, $CraftKey)
-                """, new { observation.Identity.Origin, observation.Identity.Observation, CraftKey = craftKey }, transaction);
-            transaction.Connection!.Execute("INSERT INTO CraftShortId (ShortId, CraftKey) VALUES ($ShortId, $CraftKey)",
-                new { observation.Identity.ShortId, CraftKey = craftKey }, transaction);
-            transaction.Connection!.Execute("""
-                INSERT INTO Craft (
-                    CraftKey, ContextKey, CharacterKey, RecordedAt,
-                    RecipeId, ProfessionId, ProfessionExpansionKey, ConcentrationSpent, IngenuityRefund,
-                    ConcentrationCurrencyId, HasIngenuityProc, HasResourcefulnessProc, MulticraftBonus,
-                    InputsComplete, ResourcefulnessComplete, OutputsComplete, ReagentsObserved, OutputsObserved,
-                    ProvenanceJson, OutputEvidenceJson, ConfigurationEvidenceJson, EvidenceFormatVersion,
-                    RecipeSchematicEvidenceJson
-                ) VALUES ($CraftKey, $ContextKey, $CharacterKey, $RecordedAt, $RecipeId, $ProfessionId,
-                    $ProfessionExpansionKey, $ConcentrationSpent, $IngenuityRefund, $ConcentrationCurrencyId,
-                    $HasIngenuityProc, $HasResourcefulnessProc, $MulticraftBonus, $InputsComplete,
-                    $ResourcefulnessComplete, $OutputsComplete, $ReagentsObserved, $OutputsObserved,
-                    $ProvenanceJson, $OutputEvidenceJson, $ConfigurationEvidenceJson, $EvidenceFormatVersion,
-                    $RecipeSchematicEvidenceJson)
-                """, CraftValues(observation, craftKey), transaction);
-        }
-
-        foreach (CraftReagent reagent in observation.Reagents ?? [])
-            transaction.Connection!.Execute("""
-                INSERT INTO CraftReagent (
-                    CraftKey, ItemId, AllocatedQuantity, ReturnedQuantity, Role
-                ) VALUES ($craftKey, $ItemId, $AllocatedQuantity, $ReturnedQuantity, $Role)
-                """, new
-            {
-                craftKey,
-                reagent.ItemId,
-                reagent.AllocatedQuantity,
-                ReturnedQuantity = reagent.ReturnedQuantity?.ToString(CultureInfo.InvariantCulture),
-                Role = reagent.Role is null ? (short?)null : (short)reagent.Role.Value
-            }, transaction);
-
-        foreach (CraftOutput output in observation.Outputs ?? [])
-            transaction.Connection!.Execute("""
-                INSERT INTO CraftOutput (
-                    CraftKey, ItemId, QualityKey, Quality, Quantity
-                ) VALUES ($craftKey, $ItemId, $QualityKey, $Quality, $Quantity)
-                """, new
-            {
-                craftKey,
-                output.ItemId,
-                QualityKey = output.Quality ?? -1,
-                output.Quality,
-                output.Quantity
-            }, transaction);
     }
 
     private CraftDimensions ReadDimensions(DbTransaction transaction, CancellationToken cancellationToken = default)
@@ -1463,29 +1356,6 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
         }
     }
 
-    private long? ReadCraftKey(CraftIdentity identity, DbTransaction transaction)
-    {
-        return transaction.Connection!.QuerySingleOrDefault<long?>("""
-            SELECT CraftKey FROM CraftIdentity
-            WHERE IdentityOrigin = $Origin AND IdentityObservation = $Observation
-            """, new { identity.Origin, identity.Observation }, transaction);
-    }
-
-    private void EnsureObservationItems(CraftObservation observation, DbTransaction transaction)
-    {
-        foreach (CraftReagent reagent in observation.Reagents ?? [])
-            EnsureItem(observation.Game, reagent.ItemId, transaction);
-        foreach (CraftOutput output in observation.Outputs ?? [])
-            EnsureItem(observation.Game, output.ItemId, transaction);
-        foreach (CraftOutputEvidence evidence in observation.OutputEvidence ?? [])
-            foreach (CraftOutputObservation callback in evidence.Callbacks)
-            {
-                EnsureItem(observation.Game, callback.Output.ItemId, transaction);
-                foreach (CraftReagent returned in callback.Returns)
-                    EnsureItem(observation.Game, returned.ItemId, transaction);
-            }
-    }
-
     private void EnsureContext(GameContext game, DbTransaction transaction)
     {
         transaction.Connection!.Execute("""
@@ -1493,18 +1363,6 @@ public sealed partial class HistoryStore : IDisposable, IAsyncDisposable
             VALUES ($ContextKey, $ProjectId, $ProgressionTrack)
             ON CONFLICT DO NOTHING
             """, new { ContextKey = ContextKey(game), ProjectId = (int)game.Project, game.ProgressionTrack }, transaction);
-    }
-
-    private void EnsureCharacter(GameContext game, CharacterIdentity character, DbTransaction transaction)
-    {
-        string? inserted = transaction.Connection!.QuerySingleOrDefault<string>("""
-            INSERT INTO Character (ContextKey, IdentityKey)
-            VALUES ($ContextKey, $IdentityKey)
-            ON CONFLICT DO NOTHING
-            RETURNING IdentityKey
-            """, new { ContextKey = ContextKey(game), IdentityKey = character.Key }, transaction);
-        if (inserted is not null)
-            RecordChange(HistoryEntityType.Character, game, inserted, null, null, null, transaction);
     }
 
     private void EnsureRecipe(GameContext game, int recipeId, DbTransaction transaction)

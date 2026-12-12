@@ -544,6 +544,8 @@ public sealed class CompanionHostingTests
         await app.StartAsync();
         Store store = app.Services.GetRequiredService<Store>();
         CompanionWorkAdmission admission = app.Services.GetRequiredService<CompanionWorkAdmission>();
+        // Keep the drain pending even if the transaction rolls back before its cancellation is observed.
+        using IDisposable pendingWork = admission.Admit();
         CraftHistory parsed = SavedVariablesReader.Parse(CompanionCommandAppTests.Snapshot(1, null, 1)).History!;
         TaskCompletionSource written = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource continueTransaction = new(TaskCreationOptions.RunContinuationsAsynchronously);

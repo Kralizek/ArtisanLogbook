@@ -56,25 +56,26 @@ public sealed partial class HistoryStore
                 EnsureDimensionReferences(batch, transaction);
             }
 
-            foreach (CraftObservation observation in crafts)
+            StagedHistoryWriteResult? rejected = null;
+            WriteObservations(crafts, new(), transaction, validate: true, result =>
             {
-                token.ThrowIfCancellationRequested();
-                IReadOnlyList<HistoryValidationError> errors = HistoryValidator.Validate([observation]);
-                if (errors.Count != 0)
-                    return new(0, 0, 0, 0, 0, errors, [], []);
-                CraftWriteResult result = WriteObservation(observation, transaction);
                 switch (result.Status)
                 {
                     case CraftWriteStatus.Inserted: inserted++; break;
                     case CraftWriteStatus.AlreadyPresent: present++; break;
                     case CraftWriteStatus.Enriched: enriched++; break;
                     case CraftWriteStatus.Conflict:
-                        return new(0, 0, 0, 0, 0, [], result.Conflicts, []);
+                        rejected = new(0, 0, 0, 0, 0, [], result.Conflicts, []);
+                        return false;
                     case CraftWriteStatus.Invalid:
-                        return new(0, 0, 0, 0, 0, result.ValidationErrors, [], []);
+                        rejected = new(0, 0, 0, 0, 0, result.ValidationErrors, [], []);
+                        return false;
                     default: throw new InvalidOperationException($"Unexpected craft write status: {result.Status}.");
                 }
-            }
+                return true;
+            }, token);
+            if (rejected is not null)
+                return rejected;
 
             token.ThrowIfCancellationRequested();
             transaction.Commit();
