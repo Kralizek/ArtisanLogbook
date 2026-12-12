@@ -246,6 +246,16 @@ internal sealed class FakeGraph : HttpMessageHandler
         Dictionary<string, string> query = Query(uri);
         lock (_gate)
         {
+            if (request.Method == HttpMethod.Get && path.Contains(":/streams/", StringComparison.Ordinal)
+                && path.EndsWith(':') && query.ContainsKey("$select"))
+                return Json(HttpStatusCode.BadRequest, new JsonObject
+                {
+                    ["error"] = new JsonObject
+                    {
+                        ["code"] = "BadRequest",
+                        ["message"] = "Parsing OData Select and Expand failed: Could not find a property named 'file' on type 'microsoft.graph.driveItemStream'."
+                    }
+                });
             if (path.StartsWith("me/drive/special/approot", StringComparison.Ordinal) && RootStatus is { } rootStatus)
                 return Error(rootStatus, rootStatus == HttpStatusCode.Forbidden ? "accessDenied" : "itemNotFound");
             if (path == "me/drive/special/approot" && request.Method == HttpMethod.Get)

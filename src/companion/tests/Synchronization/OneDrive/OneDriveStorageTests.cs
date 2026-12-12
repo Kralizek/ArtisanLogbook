@@ -88,6 +88,42 @@ public sealed class OneDriveStorageTests
             () => _graph.Storage().PublishIfAbsentAsync(Key(), new MemoryStream([1]), CancellationToken.None));
     }
 
+    [Test]
+    public async Task FreshProviderPublishesIntoExistingNestedFoldersDespiteObservedMetadataFailure()
+    {
+        OneDriveStorage first = _graph.Storage();
+        Assert.That(await first.PublishIfAbsentAsync(Key(), new MemoryStream([1]), CancellationToken.None),
+            Is.EqualTo(PublishOutcome.Created));
+
+        using HttpClient client = new(_graph, disposeHandler: false);
+        using HttpRequestMessage legacy = new(HttpMethod.Get,
+            new Uri(_graph.BaseAddress, $"drives/drive-1/items/{_graph.IdOf("sync")}:/streams/abc:?$select=id,name,size,file,folder"));
+        legacy.Headers.Authorization = new AuthenticationHeaderValue("Bearer", "token-1");
+        using HttpResponseMessage failure = await client.SendAsync(legacy);
+        Assert.That(failure.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest));
+        Assert.That(await failure.Content.ReadAsStringAsync(), Does.Contain("microsoft.graph.driveItemStream"));
+
+        _graph.PageSize = 1;
+        _graph.PutFolder("sync/streams/aaa");
+        _graph.PutFile("sync/streams/abc/000000000000.alhistory", [3]);
+        OneDriveStorage fresh = _graph.Storage();
+        Assert.That(await fresh.PublishIfAbsentAsync(Key("000000000002.alhistory"), new MemoryStream([2]), CancellationToken.None),
+            Is.EqualTo(PublishOutcome.Created));
+        Assert.That(await fresh.PublishIfAbsentAsync(Key(), new MemoryStream([9]), CancellationToken.None),
+            Is.EqualTo(PublishOutcome.AlreadyExists));
+        Assert.That(_graph.File("sync/streams/abc/000000000001.alhistory"), Is.EqualTo(new byte[] { 1 }));
+    }
+
+    [Test]
+    public void AFileOccupyingAnExistingNestedFolderIsRejected()
+    {
+        _graph.PutFolder("sync");
+        _graph.PutFolder("sync/streams");
+        _graph.PutFile("sync/streams/abc", [1]);
+        Assert.ThrowsAsync<InvalidDataException>(
+            () => _graph.Storage().PublishIfAbsentAsync(Key(), new MemoryStream([1]), CancellationToken.None));
+    }
+
     // ---- 9 and 10. Listing ----------------------------------------------------------------------------------------
 
     [Test]

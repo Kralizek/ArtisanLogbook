@@ -100,6 +100,7 @@ public sealed partial class OneDriveStorage
                 steps.Add(step);
             }
             steps.Add(await EndToEndAsync(cancellationToken).ConfigureAwait(false));
+            steps.Add(await NestedEndToEndAsync(cancellationToken).ConfigureAwait(false));
         }
         finally
         {
@@ -225,6 +226,35 @@ public sealed partial class OneDriveStorage
             return exception.InnerException is OneDriveException inner
                 ? Failed("end-to-end", description, inner)
                 : new("end-to-end", description, OneDriveDiagnosticsOutcome.Failed, exception.Message);
+        }
+    }
+
+    private async Task<OneDriveDiagnosticsStep> NestedEndToEndAsync(CancellationToken cancellationToken)
+    {
+        const string description = "Publish through existing nested stream folders with a fresh provider, then verify immutability";
+        StorageKey firstKey = StorageKey.Of("streams", "diagnostic-stream", "first.json");
+        StorageKey secondKey = StorageKey.Of("streams", "diagnostic-stream", "second.json");
+        byte[] content = Encoding.UTF8.GetBytes("{\"probe\":\"nested publication\"}");
+        try
+        {
+            PublishOutcome first = await PublishIfAbsentAsync(firstKey, new MemoryStream(content), cancellationToken).ConfigureAwait(false);
+            OneDriveStorage fresh = new(_http, _tokens, _options);
+            PublishOutcome second = await fresh.PublishIfAbsentAsync(secondKey, new MemoryStream(content), cancellationToken).ConfigureAwait(false);
+            PublishOutcome conflict = await fresh.PublishIfAbsentAsync(secondKey, new MemoryStream([1]), cancellationToken).ConfigureAwait(false);
+            await using Stream? read = await fresh.OpenReadAsync(secondKey, cancellationToken).ConfigureAwait(false);
+            using MemoryStream copy = new();
+            if (read is not null)
+                await read.CopyToAsync(copy, cancellationToken).ConfigureAwait(false);
+            bool passed = first == PublishOutcome.Created && second == PublishOutcome.Created
+                && conflict == PublishOutcome.AlreadyExists && read is not null && copy.ToArray().AsSpan().SequenceEqual(content);
+            return new("nested-end-to-end", description, passed ? OneDriveDiagnosticsOutcome.Passed : OneDriveDiagnosticsOutcome.Failed,
+                $"first {first}, fresh provider {second}, conflict {conflict}, original bytes {(passed ? "verified" : "not verified")}");
+        }
+        catch (StorageUnavailableException exception)
+        {
+            return exception.InnerException is OneDriveException inner
+                ? Failed("nested-end-to-end", description, inner)
+                : new("nested-end-to-end", description, OneDriveDiagnosticsOutcome.Failed, exception.Message);
         }
     }
 

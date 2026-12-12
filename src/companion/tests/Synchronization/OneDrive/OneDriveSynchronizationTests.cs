@@ -141,6 +141,32 @@ public sealed class OneDriveSynchronizationTests
         Assert.That(b.Canonical(), Is.EqualTo(a.Canonical()));
     }
 
+    [Test]
+    public async Task PreparedIncrementResumesIntoExistingStreamAndThenIsANoOp()
+    {
+        Device device = NewDevice("resume");
+        device.Write(Craft("a", "1"));
+        SyncSummary first = await SyncOkAsync(device);
+        device.Write(Craft("a", "2"));
+        device.FaultPoint = (point, _) => point == "publish:after-outbox"
+            ? throw new SimulatedCrashException(point) : Task.CompletedTask;
+        Assert.ThrowsAsync<SimulatedCrashException>(() => SyncAsync(device));
+        Assert.That(device.Status.Publications.Single().PublishedRevision, Is.EqualTo(first.PublishedRevision));
+        Assert.That(device.Status.Publications.Single().HasPendingPublication, Is.True);
+        string outbox = Directory.GetFiles(Path.Combine(device.StateDirectory, SyncStateStore.OutboxFolderName), "*.alhistory").Single();
+        byte[] prepared = File.ReadAllBytes(outbox);
+
+        device.FaultPoint = null;
+        device.Restart();
+        SyncSummary resumed = await SyncOkAsync(device);
+        Assert.That(resumed.PendingPublications, Is.Zero);
+        Assert.That(resumed.PublishedRevision, Is.EqualTo(device.Revision));
+        Assert.That(_graph.File(Payload(resumed, 2)), Is.EqualTo(prepared));
+        SyncSummary replay = await SyncOkAsync(device);
+        Assert.That(replay.PublishedBatches + replay.ImportedBatches, Is.Zero);
+        Assert.That(replay.PublishedRevision, Is.EqualTo(device.Revision));
+    }
+
     // 28
     [Test]
     public async Task CompatibleEnrichmentPropagates()

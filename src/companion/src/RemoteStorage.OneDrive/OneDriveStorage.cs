@@ -494,16 +494,29 @@ public sealed partial class OneDriveStorage : ISyncStorage
 
     private async Task<JsonObject?> GetItemAsync(IReadOnlyList<string> path, CancellationToken cancellationToken)
     {
-        Uri uri = ItemUri(path, $"?$select={ItemSelect}");
-        using HttpResponseMessage response = await SendAsync(() => new(HttpMethod.Get, uri), authenticate: true,
-            HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
-        if (response.StatusCode == HttpStatusCode.NotFound)
+        // Graph has interpreted a nested metadata path under "streams" as driveItemStream. Listing the parent
+        // avoids that ambiguous lookup and still verifies the actual child and its type after a conflict.
+        Uri? next = ItemUri(path.Take(path.Count - 1).ToArray(), $"/children?$select={ItemSelect}&$top=200");
+        for (bool first = true; next is not null; first = false)
         {
-            await ConfirmAnchorsAsync(cancellationToken).ConfigureAwait(false);
-            return null;
+            Uri pageUri = next;
+            using HttpResponseMessage response = await SendAsync(() => new(HttpMethod.Get, pageUri), authenticate: true,
+                HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+            if (response.StatusCode == HttpStatusCode.NotFound && first)
+            {
+                await ConfirmAnchorsAsync(cancellationToken).ConfigureAwait(false);
+                return null;
+            }
+            await EnsureSuccessAsync(response, "read synchronization object metadata", cancellationToken).ConfigureAwait(false);
+            JsonObject page = await ReadJsonAsync(response, cancellationToken).ConfigureAwait(false);
+            if (page["value"] is not JsonArray values)
+                throw Protocol("A folder listing has no value array.");
+            foreach (JsonNode? value in values)
+                if (value is JsonObject item && string.Equals(Text(item["name"]), path[^1], StringComparison.OrdinalIgnoreCase))
+                    return item;
+            next = page["@odata.nextLink"]?.GetValue<string>() is { } link ? GraphLink(link) : null;
         }
-        await EnsureSuccessAsync(response, "read synchronization object metadata", cancellationToken).ConfigureAwait(false);
-        return await ReadJsonAsync(response, cancellationToken).ConfigureAwait(false);
+        return null;
     }
 
     private async Task<bool> ExistsAsync(StorageKey key, CancellationToken cancellationToken)
