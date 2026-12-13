@@ -88,10 +88,12 @@ Microsoft's documentation and public reports conflict on whether
 Live acceptance has since shown that, with the official registration and a
 newly consented personal account, `Files.ReadWrite.AppFolder` is enough for
 sign-in, app-folder discovery, folder creation by ID and `createUploadSession`
-on the production ID-based endpoint (see the
-[first live results](#first-live-results-stage-a-in-progress)). Fragment
-upload, immutable publication and two-device synchronization still need live
-verification in [Stage A](#stage-a--restricted-permission).
+on the production ID-based endpoint. Fragment upload with immutable
+create-if-absent publication and readback, and complete synchronization runs,
+have since been verified too (see the [live results](#live-results)).
+Two-device synchronization and the remaining
+[Stage A](#stage-a--restricted-permission) checks still need live
+verification (#104).
 
 ### Troubleshooting permission errors
 
@@ -474,7 +476,7 @@ collection is `RootUnavailable`, never an absent object.
 | Create a child folder | `POST /drives/<d>/items/<coll>/children` or `POST /drives/<d>/items/<coll>:/<path>:/children`, with `conflictBehavior: fail` |
 | List | `GET /drives/<d>/items/<coll>[:/<path>:]/children?$select=id,name,size,file,folder&$top=200`, following every `@odata.nextLink` |
 | Read | `GET /drives/<d>/items/<coll>:/<key>:/content` → `302` to a preauthenticated download URL, fetched **without** the bearer token |
-| Publish | `POST /drives/<d>/items/<coll>:/<key>:/createUploadSession` with `item: { @microsoft.graph.conflictBehavior: fail, name }` (no `fileSize`; see [first live results](#first-live-results-stage-a-in-progress)), then `PUT` fragments to the preauthenticated `uploadUrl` **without** the bearer token |
+| Publish | `POST /drives/<d>/items/<coll>:/<key>:/createUploadSession` with `item: { @microsoft.graph.conflictBehavior: fail, name }` (no `fileSize`; see [live results](#live-results)), then `PUT` fragments to the preauthenticated `uploadUrl` **without** the bearer token |
 | Inspect or cancel a session | `GET` or `DELETE` on the `uploadUrl` |
 | Check an object after a conflict | List its parent folder and match the child name and file/folder facet |
 
@@ -672,9 +674,9 @@ is not available.
 
 These steps prove that Microsoft Graph honours the permission, addressing,
 conflict and upload-session semantics for personal accounts. The owner
-performs them with a real account. **Live acceptance has not passed and must
-not be marked as passed without recorded evidence.** See the
-[first live results](#first-live-results-stage-a-in-progress).
+performs them with a real account. **Live acceptance is only partially
+verified. Do not mark it as passed without recorded evidence.** See the
+[live results](#live-results) and #104.
 
 Use:
 
@@ -864,7 +866,7 @@ On the isolated installation only:
 
 The real two-device acceptance is tracked in #104.
 
-### First live results (Stage A, in progress)
+### Live results
 
 The owner ran Stage A with the official registration, a personal Microsoft
 account and `sync onedrive login --browser` at build `4e37b8f`.
@@ -922,10 +924,23 @@ construction and length validation, session recovery and immutable
 publication are unchanged. Quota exhaustion is now detected during the upload
 (see [uploads and service limits](#uploads-and-service-limits)).
 
-**Still not verified live:** fragment upload, immutable create-if-absent
-publication, byte-identical readback, a complete `sync onedrive run` and
-two-device synchronization. The diagnostic `end-to-end` step and the
-remaining Stage A steps cover them.
+**Verified later** (owner-reported, AppFolder mode with the official
+registration; the full record is in #104):
+
+- The corrected `diagnose`: the production upload session returns `200`, the
+  `legacy-file-size` probe reproduces the expected `400`, and `end-to-end`
+  passes (`Created`, then `AlreadyExists`, with byte-identical readback).
+  `nested-end-to-end` passes after #112.
+- A complete first `sync onedrive run` (15 batches, 7008 changes), a no-op
+  repeat, and incremental publication after a restart that resumed the
+  prepared batch.
+- Silent sign-in after a restart.
+- Hosted synchronization (#114) on the existing connection:
+  - activation without `login` or `enable`;
+  - publication triggered by an import;
+  - periodic no-op cycles;
+  - idle graceful shutdown and restart continuity;
+  - `sync disable` and re-enable without reauthentication.
 
 **Original hypotheses (resolved):**
 
@@ -954,9 +969,19 @@ both with and without `fileSize`, and
 Neither identifies a cause; the live comparison above does, at least for
 this account.
 
-**Stage A has not passed.** Sign-in, app-folder discovery, folder creation by
-ID and upload-session creation without `fileSize` are verified live; the rest
-of Stage A is pending.
+**Stage A is partially verified, not fully accepted.** Still outstanding
+(#104):
+
+- an independent second installation converging, including enrichment from
+  both devices;
+- concurrent publishers, 25 MiB multi-fragment upload and readback, and
+  paginated listing at scale;
+- network interruption during an active upload, and concurrent namespace
+  initialization;
+- root replacement, logout and consent revocation, on disposable test state;
+- device-code sign-in;
+- for hosted synchronization: shutdown during an active real upload, and
+  dashboard responsiveness during a cycle.
 
 ### Live acceptance diagnostics
 
@@ -1033,16 +1058,18 @@ artisanlogbook sync onedrive login --browser
 The last command returns to AppFolder. Revoke the broader consent at
 <https://account.live.com/consent/Manage> afterwards.
 
-**Result:** the first run isolated `fileSize` as the cause (see
-[first live results](#first-live-results-stage-a-in-progress)). Run it again
-with the fixed build to verify `production` and `end-to-end` live.
+**Result:** the first run isolated `fileSize` as the cause. The corrected
+build passes `production`, `end-to-end` and `nested-end-to-end` live (see
+[live results](#live-results)).
 
 ## Remaining work
 
-- **C10 automatic synchronization:** implemented (#113); live acceptance
-  below ("Background synchronization").
-- **C11 and C12:** status, settings and sign-in UI.
-- Verify the `fileSize` fix live (`diagnose`, then `sync onedrive run`), then
-  finish [live acceptance](#live-acceptance), including fragment upload,
-  immutable publication and two-device synchronization, and record Stage A's
-  result for AppFolder mode with the official registration.
+- **C10 automatic synchronization:** delivered (#113, #114). The owner's
+  hosted acceptance on the existing connection passed (see
+  [live results](#live-results)).
+- **C11 (next):** synchronization status and control API.
+- **C12:** synchronization status, settings and sign-in web UI.
+- **C13** desktop integration and **C09** restoration remain future work.
+- Finish the outstanding [live acceptance](#live-acceptance) checks listed
+  under [live results](#live-results), tracked in #104, including the
+  two-device convergence.
