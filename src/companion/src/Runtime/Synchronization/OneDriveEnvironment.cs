@@ -13,6 +13,13 @@ public sealed class OneDriveEnvironment
 
     public Func<OneDriveStorageOptions, OneDriveStorageOptions> ConfigureStorage { get; init; } = options => options;
 
+    /// <summary>The application registration a first sign-in without an explicit client ID uses.</summary>
+    public string DefaultClientId { get; init; } = OneDriveConnection.DefaultClientId;
+
+    /// <summary>The interactive system-browser (PKCE) sign-in; tests replace it because it needs a desktop browser.</summary>
+    public Func<OneDriveAuthentication, OneDriveAccessMode, CancellationToken, Task<OneDriveAccount>> BrowserSignIn { get; init; } =
+        (authentication, mode, cancellationToken) => authentication.SignInWithBrowserAsync(mode, cancellationToken);
+
     public OneDriveConnectionStore Connections(ApplicationPaths paths) => new(paths.OneDriveDirectory);
 
     public Task<OneDriveAuthentication> AuthenticateAsync(ApplicationPaths paths, string clientId, CancellationToken cancellationToken) =>

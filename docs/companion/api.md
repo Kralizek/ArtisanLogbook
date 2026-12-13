@@ -43,6 +43,11 @@ The server binds IPv4 loopback only and never a wildcard or LAN address.
 | GET | `/api/v1/imports?limit=N` | Recent import operations (1–100, default 20), newest first |
 | GET | `/api/v1/imports/{id}` | One operation, or 404 |
 | POST | `/api/v1/imports` | Start an import; returns 202 with `Location` |
+| GET | `/api/v1/synchronization` | Saved/effective automatic synchronization preferences, overrides, state, schedule, last attempt and progress |
+| PUT | `/api/v1/synchronization` | Revision-checked synchronization preferences, applied to the running host without a restart |
+| POST | `/api/v1/synchronization/run` | Request a synchronization cycle through the scheduler; returns 202 with status `Location` |
+| GET, DELETE | `/api/v1/synchronization/onedrive` | Safe OneDrive connection and sign-in state, or disconnect OneDrive |
+| POST, DELETE | `/api/v1/synchronization/onedrive/sign-in` | Start (202) or cancel the background system-browser sign-in |
 | GET | `/api/v1/games/{context}/entity-preferences` | List recipe and item preferences for one exact context |
 | PUT | `/api/v1/games/{context}/entity-preferences/{Recipe\|Item}/{id}/pin` | Set one entity's pinned state |
 | PUT | `/api/v1/games/{context}/entity-preferences/{Recipe\|Item}/{id}/hidden` | Set one entity's hidden state |
@@ -234,6 +239,147 @@ shutdown; a later restart conservatively repeats any unacknowledged ingestion.
 See [event flow and component ownership](rx-monitoring-architecture.md) for the
 implementation invariants, and [monitoring.http](../../src/companion/src/Runtime/monitoring.http)
 for executable request examples.
+
+## Synchronization
+
+These endpoints manage C10 automatic synchronization in the running host. They
+do not implement synchronization: requests go to the single C10 scheduler, which
+runs C08 cycles with the host's one history writer, so there is never a second
+concurrent cycle or `HistoryStore`. Reads answer from in-memory runtime state,
+the settings file and the local OneDrive connection record; they never
+authenticate, contact OneDrive or wait for a cycle. Responses contain no
+credentials, tokens, authentication URLs, account names, account/drive/item
+identifiers, shared-directory paths, raw provider errors or internal objects.
+See [synchronization.http](../../src/companion/src/Runtime/synchronization.http)
+for executable examples.
+
+```bash
+curl -s $BASE/api/v1/synchronization
+
+curl -si -X PUT $BASE/api/v1/synchronization \
+  -H 'X-Artisan-Logbook-Client: curl' \
+  -H 'Content-Type: application/json' \
+  -d '{"revision":"<GET revision>","enabled":true,"provider":"OneDrive","intervalSeconds":300,"targetBatchMebibytes":32}'
+
+curl -si -X POST $BASE/api/v1/synchronization/run \
+  -H 'X-Artisan-Logbook-Client: curl' -H 'Content-Type: application/json' -d '{}'
+```
+
+### Status
+
+`GET /api/v1/synchronization` (also the body of PUT and run responses):
+
+| Field | Meaning |
+|---|---|
+| `state` | Current state, see below |
+| `problem` | Structured cause (`ConfigurationRequired`, `AuthenticationRequired`, `Network`, `Throttled`, `Server`, `Unavailable`, `PermissionDenied`, `QuotaExceeded`, `RootUnavailable`, `NamespaceUnavailable`, `Integrity`, `ConfigurationChanged`, `Busy`, `RemoteRejected`, `RequestRejected`, `Unexpected`); null when none |
+| `enabled`, `provider`, `source` | Effective configuration and where it came from: `Invocation` (`serve` options), `Saved`, `OneDriveConnection` (no explicit choice and a connection exists) or `Default` |
+| `intervalSeconds`, `targetBatchMebibytes` | Effective interval and batch target |
+| `preferences` | Saved preferences (`enabled` null means no explicit choice); null when none were saved |
+| `overrides` | `enabled`/`intervalSeconds` are true when a `serve` option overrides the saved value |
+| `revision` | Opaque settings revision required by PUT; null when settings cannot be read |
+| `configurationGeneration` | Increases whenever the running configuration changes |
+| `lastAttemptAt`, `lastSuccessAt`, `nextAttemptAt` | Schedule; `nextAttemptAt` is the earliest start allowed by spacing, backoff, Retry-After and holds, and null while disabled, unconfigured, running, faulted or stopping |
+| `consecutiveFailures`, `attempts` | Failures since the last success; attempts finished since the host started |
+| `lastAttempt` | The most recent finished attempt only: `outcome` (`Completed`, `CompletedWithIssues`, `Failed`, `Superseded`) and that attempt's counts (`publishedBatches`, `publishedChanges`, `importedBatches`, `importedChanges`, `blockedStreams`). Counts are null when the attempt ended before synchronization reported them |
+| `progress` | Local backlog (`pendingPublications`, `unpublishedChanges`, `observedAt`) observed by the last completed cycle against the current destination; null until one completes. Later imports are not included |
+
+Unknown values are null, never zero. `lastAttempt` describes one attempt, not
+durable progress: a superseded or failed attempt leaves `progress` unchanged.
+
+| State | Meaning | Next step for a client |
+|---|---|---|
+| `Disabled` | Effectively off: an explicit or invocation disable, or no saved choice and no OneDrive connection | Enable, or connect OneDrive |
+| `ConfigurationRequired` | Enabled without a usable destination (for example OneDrive enabled but not connected); held until the configuration changes | Connect OneDrive or choose a destination |
+| `Waiting` | Idle until `nextAttemptAt` | — |
+| `Running` | A cycle is in progress | Poll |
+| `Backoff` | A transient failure (`Network`, `Throttled`, `Server`, `Unavailable`, `Busy`); retries automatically at `nextAttemptAt`, never earlier than a provider Retry-After | Wait |
+| `AuthenticationRequired` | Credentials expired or were revoked; held, no background sign-in | Sign in |
+| `InterventionRequired` | A failure retrying cannot fix (permission, quota, integrity, remote rejection…); retried at most hourly, sooner after a configuration or connection change | Fix the cause |
+| `CompletedWithIssues` | The cycle completed but some remote streams are blocked; `lastAttempt.blockedStreams` counts them | Inspect with `sync status` |
+| `Faulted` | The scheduler stopped unexpectedly; local imports and queries continue | Restart `serve` |
+| `Stopping` | The host is shutting down | — |
+
+### Preferences
+
+`PUT /api/v1/synchronization` requires all of `revision`, `enabled`
+(true, false or null), `provider` (`OneDrive`, `Directory` or null),
+`intervalSeconds` (60–86400) and `targetBatchMebibytes` (1–1024). It saves the
+complete synchronization preferences through the revision-checked settings
+store, preserving all other settings, and only then applies them to the running
+worker. Errors: 400 `invalid-synchronization-preferences` (also `enabled: true`
+without a provider); 409 `settings-conflict` (stale revision or invalid
+settings file) or `directory-not-configured`; 503 `settings-save-failed` or
+`application-stopping`. A failed request never changes the running configuration.
+
+- `enabled: null` is no explicit choice: a OneDrive connection enables
+  synchronization. `enabled: false` is an explicit disable a connection never
+  overrides.
+- `Directory` can only be selected when a shared directory is already saved;
+  the path is kept but never accepted or returned over HTTP. Configure it with
+  `artisanlogbook sync directory enable <PATH>` on that computer.
+- `serve --sync`/`--sync-interval` remain authoritative for the running host;
+  the saved value is reported in `preferences` and `overrides`.
+
+Changes during a cycle are deterministic. Disabling or changing the
+destination cancels the active cycle; it is reported as `Superseded` and never
+overwrites the newer state, failures or progress. Changing only the interval or
+batch target lets the cycle finish; the new interval applies from the last
+success and the batch target from the next cycle. A new destination starts with
+a fresh schedule (no inherited failures, backoff or holds, but still minimum
+spacing); a Retry-After stated by the same destination is kept. Local history,
+synchronization identities, checkpoints and prepared publications are always
+kept, so re-enabling resumes where synchronization stopped.
+
+### Synchronize now
+
+`POST /api/v1/synchronization/run` with `{}` asks the scheduler for a cycle and
+returns 202 with `Location: /api/v1/synchronization`. Requests coalesce and skip
+the local-change trigger delay, but minimum cycle spacing (30 seconds), backoff,
+provider Retry-After deadlines and intervention holds still apply: compare
+`nextAttemptAt`. A request during a running cycle is served by the next cycle.
+Errors: 409 `synchronization-disabled`, `configuration-required` or
+`synchronization-faulted`; 503 `application-stopping`.
+
+### OneDrive connection
+
+`GET /api/v1/synchronization/onedrive` returns `connection` (`Connected`,
+`NotConnected`, `Unreadable`), `accessMode` (`AppFolder`, `FullDrive`) and
+`signIn`, the latest sign-in started through this host: `state` (`Running`,
+`Succeeded`, `Failed`, `Cancelled`), `startedAt`, `finishedAt` and `failure`
+(`code` and a safe message).
+
+`POST /api/v1/synchronization/onedrive/sign-in` with `{}` returns 202 and
+starts a bounded (five-minute) background sign-in in the system browser of the
+computer running the Companion, using the authorization-code flow with PKCE. The
+request does not wait for the user; poll the `Location`
+(`/api/v1/synchronization/onedrive`). The sign-in holds the cross-process
+synchronization lock, so no cycle or CLI connection command runs concurrently,
+but status, local imports and queries remain available. It uses the app-folder
+permission, or the permission of an existing connection, and never escalates;
+an existing connection accepts only the same Microsoft account and application
+registration. A successful first connection enables synchronization in the
+running host unless it was explicitly disabled. 409 codes: `sign-in-running`,
+`synchronization-busy`, `onedrive-connection-unreadable`; 503
+`application-stopping`.
+
+`DELETE /api/v1/synchronization/onedrive/sign-in` cancels it (202, or 409
+`sign-in-not-running`). Failure codes: `different-account`,
+`sign-in-timed-out`, `sign-in-declined`, `app-folder-permission-denied`,
+`app-folder-unavailable`, `network`, `secure-storage-unavailable`,
+`authentication-failed`, `unexpected`. Shutting down cancels a running sign-in.
+
+`DELETE /api/v1/synchronization/onedrive` disconnects like
+`sync onedrive logout`: it releases an explicitly enabled OneDrive preference to
+"no explicit choice" (so a later sign-in enables it again), then removes cached
+credentials and the connection record. Local and remote history, checkpoints and
+prepared publications are kept. It succeeds when already disconnected. 409
+`sign-in-running`, `synchronization-busy` or `onedrive-connection-unreadable`;
+503 `settings-save-failed` (nothing changed), `disconnect-failed` or
+`application-stopping`.
+
+Advanced options stay in the CLI: device-code sign-in, `--full-drive`,
+`--client-id` and directory configuration.
 
 ## Local access and security
 

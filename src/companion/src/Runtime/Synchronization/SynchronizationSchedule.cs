@@ -45,21 +45,28 @@ internal sealed record SynchronizationSchedulePolicy
 }
 
 /// <summary>
-/// Pure scheduling state: one periodic deadline, one coalesced pending trigger and one not-before deadline that
-/// triggers can never bypass. Not thread-safe; the worker serializes access.
+/// Pure scheduling state: one periodic deadline, one coalesced pending trigger, one coalesced explicit request and one
+/// not-before deadline that triggers and requests can never bypass. Not thread-safe; the worker serializes access.
 /// </summary>
 internal sealed class SynchronizationSchedule(SynchronizationSchedulePolicy policy, TimeSpan interval)
 {
+    private TimeSpan _interval = interval;
     private DateTimeOffset _periodicDue;
     private DateTimeOffset _notBefore;
+    private DateTimeOffset _spacedUntil;
     private DateTimeOffset? _requested;
+    private DateTimeOffset? _requestedNow;
+    private DateTimeOffset? _lastSuccess;
 
     public int ConsecutiveFailures { get; private set; }
 
     /// <summary>True while waiting out a failure that requires intervention.</summary>
     public bool Held { get; private set; }
 
-    public bool Pending => _requested is not null;
+    public bool Pending => _requested is not null || _requestedNow is not null;
+
+    /// <summary>The deadline a provider required (Retry-After) for the current backoff, when it stated one.</summary>
+    public DateTimeOffset? RequiredUntil { get; private set; }
 
     public DateTimeOffset NextAttempt
     {
@@ -68,6 +75,8 @@ internal sealed class SynchronizationSchedule(SynchronizationSchedulePolicy poli
             DateTimeOffset due = _requested is { } requested && requested + policy.TriggerDelay < _periodicDue
                 ? requested + policy.TriggerDelay
                 : _periodicDue;
+            if (_requestedNow is { } now && now < due)
+                due = now;
             return due < _notBefore ? _notBefore : due;
         }
     }
@@ -81,15 +90,27 @@ internal sealed class SynchronizationSchedule(SynchronizationSchedulePolicy poli
     /// <summary>Records a local change; repeated requests coalesce into the earliest pending one.</summary>
     public void Request(DateTimeOffset now) => _requested ??= now;
 
+    /// <summary>
+    /// Records an explicit request to synchronize without the trigger delay; repeated requests coalesce. Spacing,
+    /// backoff, provider deadlines and holds still apply through the not-before deadline.
+    /// </summary>
+    public void RequestNow(DateTimeOffset now) => _requestedNow ??= now;
+
     /// <summary>A cycle starts and serves every request made so far; later requests stay pending.</summary>
-    public void Begin() => _requested = null;
+    public void Begin()
+    {
+        _requested = null;
+        _requestedNow = null;
+    }
 
     public void Succeeded(DateTimeOffset now)
     {
         ConsecutiveFailures = 0;
         Held = false;
-        _periodicDue = now + interval;
-        _notBefore = now + policy.MinimumSpacing;
+        RequiredUntil = null;
+        _lastSuccess = now;
+        _periodicDue = now + _interval;
+        _notBefore = _spacedUntil = now + policy.MinimumSpacing;
     }
 
     /// <summary>Exponential backoff that never shortens a delay the destination required.</summary>
@@ -103,6 +124,8 @@ internal sealed class SynchronizationSchedule(SynchronizationSchedulePolicy poli
             delay = required;
         if (delay < policy.MinimumSpacing)
             delay = policy.MinimumSpacing;
+        RequiredUntil = requiredDelay is { } stated ? now + stated : null;
+        _spacedUntil = now + policy.MinimumSpacing;
         _notBefore = now + delay;
         _periodicDue = _notBefore;
         return delay;
@@ -113,7 +136,9 @@ internal sealed class SynchronizationSchedule(SynchronizationSchedulePolicy poli
     {
         ConsecutiveFailures++;
         Held = true;
-        _notBefore = now + (interval > policy.InterventionRetry ? interval : policy.InterventionRetry);
+        RequiredUntil = null;
+        _spacedUntil = now + policy.MinimumSpacing;
+        _notBefore = now + (_interval > policy.InterventionRetry ? _interval : policy.InterventionRetry);
         _periodicDue = _notBefore;
     }
 
@@ -123,5 +148,42 @@ internal sealed class SynchronizationSchedule(SynchronizationSchedulePolicy poli
         Held = false;
         _notBefore = now;
         _periodicDue = now + policy.TriggerDelay;
+    }
+
+    /// <summary>
+    /// A cycle was cancelled because the configuration changed. Its outcome says nothing about the new configuration, so
+    /// failures, holds and backoff are left as they are; only minimum spacing applies from its end.
+    /// </summary>
+    public void Superseded(DateTimeOffset now)
+    {
+        _spacedUntil = now + policy.MinimumSpacing;
+        if (_notBefore < _spacedUntil)
+            _notBefore = _spacedUntil;
+        if (_periodicDue < _notBefore)
+            _periodicDue = _notBefore;
+    }
+
+    /// <summary>
+    /// The destination changed: failures, backoff and holds of the previous destination no longer apply. Minimum
+    /// spacing still does, and so does a provider deadline the caller keeps because the destination is the same one.
+    /// </summary>
+    public void Reset(DateTimeOffset now, DateTimeOffset? keepUntil)
+    {
+        ConsecutiveFailures = 0;
+        Held = false;
+        RequiredUntil = keepUntil > now ? keepUntil : null;
+        _lastSuccess = null;
+        _notBefore = _spacedUntil > now ? _spacedUntil : now;
+        if (RequiredUntil is { } required && required > _notBefore)
+            _notBefore = required;
+        _periodicDue = now + policy.TriggerDelay;
+    }
+
+    /// <summary>A new interval re-anchors the periodic deadline on the last success; backoff and holds are unaffected.</summary>
+    public void ChangeInterval(TimeSpan value)
+    {
+        _interval = value;
+        if (!Held && ConsecutiveFailures == 0 && _lastSuccess is { } success)
+            _periodicDue = success + value;
     }
 }

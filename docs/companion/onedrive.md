@@ -237,7 +237,9 @@ artisanlogbook sync onedrive enable --interval 300    # optional: set the interv
 
 ### Connection and automatic synchronization
 
-`serve` resolves automatic synchronization once at startup, in this order:
+`serve` resolves automatic synchronization at startup, and again when its
+preferences are changed through the [HTTP API](api.md#synchronization) or the
+connection changes, in this order:
 
 1. `serve --sync true|false` and `--sync-interval`, for that run only. They are
    never saved.
@@ -277,13 +279,40 @@ Interval and target batch size are kept across `login`, `logout`,
   the state stays consistent; run `logout` again. An unreadable settings file
   is reported and left unchanged, and the logout continues, because without a
   connection `serve` cannot use OneDrive anyway.
-- **Restarts:** preferences are read when `serve` starts. Restart a running
-  `serve` after `sync disable`, `sync onedrive enable`, `sync directory enable`,
-  or a first `login` made while it was running without a destination.
-  Reauthentication (`login` again, including a mode change) and `logout` are
-  picked up by a running `serve` without a restart: after `logout` it reports
-  `configuration-required`, and a later `login` resumes it within about 30
-  seconds.
+- **Restarts:** the settings file is read when `serve` starts. Restart a
+  running `serve` after `sync disable`, `sync onedrive enable` or
+  `sync directory enable`, or make the change through its HTTP API instead.
+  Connection changes are picked up by a running `serve` without a restart,
+  within about 30 seconds: a first `login` (on when nothing explicit was
+  saved), reauthentication (including a mode change) and `logout`, after which
+  it reports `configuration-required`.
+
+### Connecting from the running Companion (C11)
+
+The Companion's [HTTP API](api.md#onedrive-connection) offers the same
+connection operations to the web interface, through the same shared
+application code and synchronization lock as the CLI:
+
+- `POST /api/v1/synchronization/onedrive/sign-in` starts a sign-in in the
+  system browser (authorization code with PKCE) on the computer running
+  `serve`, in the background, bounded to five minutes and cancellable. Poll
+  `GET /api/v1/synchronization/onedrive` for the result. The sign-in uses
+  AppFolder mode, or the mode of the existing connection, and never
+  escalates. An existing connection accepts only the same account and
+  application; another account is discarded and reported as
+  `different-account`.
+- A successful first connection turns on synchronization in the running host
+  immediately, under the same rules as `login`.
+- `DELETE /api/v1/synchronization/onedrive` behaves like `logout`, and the
+  running host stops OneDrive synchronization immediately.
+- While a sign-in runs it holds the synchronization lock: cycles and CLI
+  connection commands wait or are rejected, but imports, queries and status
+  remain available. Stopping `serve` cancels it and saves nothing.
+- Responses never contain account names or identifiers, tokens or
+  authentication URLs.
+
+Device-code sign-in, `--full-drive`, `--client-id`, `status` and `diagnose`
+remain CLI-only.
 
 ### Connection and credential boundary
 
@@ -864,6 +893,21 @@ On the isolated installation only:
     warning, and imports continue. Re-enable networking. Expected:
     "Automatic synchronization resumed."
 
+13. **Companion API (C11):** with `serve` running and OneDrive disconnected,
+    `POST /api/v1/synchronization/onedrive/sign-in` (see
+    [synchronization.http](../../src/companion/src/Runtime/synchronization.http)).
+    Expected: the system browser opens on the same computer and asks only for
+    the app-folder permission; `GET /api/v1/synchronization/onedrive` reports
+    `Running`, then `Succeeded` and `Connected`. `GET /api/v1/synchronization`
+    reports `enabled: true` with source `OneDriveConnection` and a cycle runs
+    without restarting. Start another sign-in and close the browser, or cancel
+    it with `DELETE .../sign-in`. Expected: `Cancelled` or `sign-in-declined`,
+    and the connection is unchanged. `POST /api/v1/synchronization/run`
+    returns 202 and a cycle starts within about 30 seconds of the previous
+    one. `PUT` with `enabled: false` stops it without a restart, and
+    `DELETE /api/v1/synchronization/onedrive` disconnects while keeping
+    `sync status` checkpoints and remote batches.
+
 The real two-device acceptance is tracked in #104.
 
 ### Live results
@@ -1067,7 +1111,8 @@ build passes `production`, `end-to-end` and `nested-end-to-end` live (see
 - **C10 automatic synchronization:** delivered (#113, #114). The owner's
   hosted acceptance on the existing connection passed (see
   [live results](#live-results)).
-- **C11 (next):** synchronization status and control API.
+- **C11 synchronization API:** implemented; live browser sign-in through the
+  API, step 13 above, is pending.
 - **C12:** synchronization status, settings and sign-in web UI.
 - **C13** desktop integration and **C09** restoration remain future work.
 - Finish the outstanding [live acceptance](#live-acceptance) checks listed

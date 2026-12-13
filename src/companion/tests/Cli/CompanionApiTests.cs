@@ -1479,7 +1479,9 @@ public sealed class CompanionApiTests
             "/api/v1/games/{context}/entity-preferences/{kind}/{id}/hidden",
             "/api/v1/games/{context}/entity-preferences/{kind}/{id}/pin",
             "/api/v1/games/{context}/saved-investigations",
-            "/api/v1/sources", "/api/v1/status", "/api/v1/installations"
+            "/api/v1/sources", "/api/v1/status", "/api/v1/installations",
+            "/api/v1/synchronization", "/api/v1/synchronization/run", "/api/v1/synchronization/onedrive",
+            "/api/v1/synchronization/onedrive/sign-in"
         }.Order().ToArray()));
         foreach (string operation in new[] { "getHealth", "getStatus", "listSources", "listImports", "startImport", "getImport",
             "getMonitoring", "updateMonitoring", "reconcileMonitoring", "getGameContextMetadata",
@@ -1487,7 +1489,9 @@ public sealed class CompanionApiTests
             "getEntityPreferences", "setEntityPinned",
             "setEntityHidden", "listSavedInvestigations", "listContextSavedInvestigations",
             "createSavedInvestigation", "getSavedInvestigation",
-            "updateSavedInvestigation", "deleteSavedInvestigation" })
+            "updateSavedInvestigation", "deleteSavedInvestigation", "getSynchronization", "updateSynchronization",
+            "runSynchronization", "getOneDriveConnection", "disconnectOneDrive", "startOneDriveSignIn",
+            "cancelOneDriveSignIn" })
             Assert.That(document, Does.Contain($"operationId: {operation}"));
         Assert.That(document, Does.Not.Contain("&BadRequest").And.Not.Contain("*BadRequest")
             .And.Not.Contain("last-selected-context").And.Not.Contain("/name").And.Not.Contain("/definition"));

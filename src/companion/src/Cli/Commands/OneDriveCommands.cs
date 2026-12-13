@@ -112,13 +112,13 @@ public sealed class OneDriveLoginCommand(
             "no sign-in was started and nothing was changed");
         if (exclusive is null)
             return ExitCodes.Failed;
-        OneDriveConnectionStore store = environment.Connections(paths);
-        OneDriveConnection? existing = store.Load();
+        OneDriveConnection? existing = environment.Connections(paths).Load();
         // An existing connection keeps its application unless another is named explicitly; it never switches silently.
-        string clientId = Guid.Parse(settings.ClientId ?? existing?.ClientId ?? OneDriveConnection.DefaultClientId).ToString("D");
-        if (existing is not null && !string.Equals(existing.ClientId, clientId, StringComparison.OrdinalIgnoreCase))
+        string? clientId = OneDriveConnectionOperations.ResolveClientId(
+            settings.ClientId ?? (existing is null ? environment.DefaultClientId : null), existing);
+        if (clientId is null)
         {
-            console.WriteLine($"This installation is connected through application {existing.ClientId}. " +
+            console.WriteLine($"This installation is connected through application {existing!.ClientId}. " +
                 "Run 'sync onedrive logout' before connecting with a different application.");
             return ExitCodes.Rejected;
         }
@@ -138,49 +138,25 @@ public sealed class OneDriveLoginCommand(
         console.WriteLine($"Requesting delegated permission: {string.Join(", ", OneDriveAuthentication.ScopesFor(mode))}.");
 
         using HistoryTransferCancellation cancellation = new();
-        OneDriveAuthentication authentication = await environment.AuthenticateAsync(paths, clientId, cancellation.Token)
-            .ConfigureAwait(false);
-        OneDriveAccount account = settings.Browser
-            ? await authentication.SignInWithBrowserAsync(mode, cancellation.Token).ConfigureAwait(false)
-            : await authentication.SignInWithDeviceCodeAsync(mode, (message, _) =>
-            {
-                console.WriteLine(message);
-                return Task.CompletedTask;
-            }, cancellation.Token).ConfigureAwait(false);
+        OneDriveSignInOutcome outcome = await new OneDriveConnectionOperations(paths, environment).SignInAsync(
+            exclusive, existing, clientId, mode, settings.Browser
+                ? environment.BrowserSignIn
+                : (authentication, accessMode, token) => authentication.SignInWithDeviceCodeAsync(accessMode, (message, _) =>
+                {
+                    console.WriteLine(message);
+                    return Task.CompletedTask;
+                }, token),
+            cancellation.Token).ConfigureAwait(false);
 
-        if (existing is not null && existing.AccountId != account.AccountId)
+        if (outcome.Result == OneDriveSignInResult.DifferentAccount)
         {
-            await authentication.RemoveAccountAsync(account.AccountId).ConfigureAwait(false);
-            console.WriteLine($"This installation is connected to a different Microsoft account ({existing.Username}). " +
+            console.WriteLine($"This installation is connected to a different Microsoft account ({existing!.Username}). " +
                 "The new sign-in was discarded. Run 'sync onedrive logout' first to change accounts deliberately.");
             return ExitCodes.Rejected;
         }
 
-        OneDriveAppFolder folder;
-        try
-        {
-            using HttpClient http = environment.HttpClient();
-            folder = await environment.Storage(http, authentication.ForAccount(account.AccountId, mode), paths, existing)
-                .ResolveAppFolderAsync(cancellation.Token).ConfigureAwait(false);
-        }
-        catch when (existing is null)
-        {
-            // A first sign-in that cannot reach its app folder must not leave an unused credential behind.
-            await authentication.RemoveAccountAsync(account.AccountId).ConfigureAwait(false);
-            throw;
-        }
-
-        OneDriveConnection connection = new()
-        {
-            ClientId = clientId,
-            AccountId = account.AccountId,
-            Username = account.Username,
-            DriveId = folder.DriveId,
-            AppFolderId = folder.AppFolderId,
-            Collection = existing?.Collection ?? OneDriveConnection.DefaultCollection,
-            AccessMode = mode
-        };
-        store.Save(connection);
+        OneDriveAccount account = outcome.Account;
+        OneDriveAppFolder folder = outcome.Folder!;
         console.WriteLine($"Signed in as {account.Username ?? account.AccountId} ({mode} mode); app folder {folder.AppFolderId} on drive {folder.DriveId}.");
         DescribeAutomatic(firstConnection: existing is null);
         return ExitCodes.Success;
@@ -202,8 +178,8 @@ public sealed class OneDriveLoginCommand(
                 (automatic.Source == SynchronizationPreferenceSource.Saved ? ", saved preference)." : ")."));
             console.WriteLine("'artisanlogbook serve' synchronizes automatically; nothing was synchronized now. Turn it off " +
                 "with 'sync disable', or run 'serve --sync false' for one run.");
-            console.WriteLine("A serve that is already synchronizing with OneDrive uses this connection from its next " +
-                "cycle; one started before OneDrive was connected must be restarted.");
+            console.WriteLine("A running 'artisanlogbook serve' picks up the connection without a restart, within about " +
+                "30 seconds, and uses it from its next cycle.");
         }
         else if (automatic.Provider == SynchronizationProvider.Directory)
             console.WriteLine($"Automatic synchronization {(automatic.Enabled ? "keeps using" : "remains off; its destination is")} " +
@@ -232,8 +208,7 @@ public sealed class OneDriveLogoutCommand(
             "the OneDrive connection was not changed");
         if (exclusive is null)
             return ExitCodes.Failed;
-        OneDriveConnectionStore store = environment.Connections(paths);
-        OneDriveConnection? connection = store.Load();
+        OneDriveConnection? connection = environment.Connections(paths).Load();
         if (connection is null)
         {
             console.WriteLine("This installation is not connected to OneDrive.");
@@ -243,10 +218,8 @@ public sealed class OneDriveLogoutCommand(
         if (!ReleaseAutomaticPreference())
             return ExitCodes.Failed;
         using HistoryTransferCancellation cancellation = new();
-        OneDriveAuthentication authentication = await environment.AuthenticateAsync(paths, connection.ClientId, cancellation.Token)
-            .ConfigureAwait(false);
-        int removed = await authentication.SignOutAsync().ConfigureAwait(false);
-        store.Delete();
+        int removed = await new OneDriveConnectionOperations(paths, environment)
+            .SignOutAsync(exclusive, connection, cancellation.Token).ConfigureAwait(false);
         console.WriteLine($"Signed out; removed {removed} cached account(s) and the OneDrive connection.");
         console.WriteLine("Remote history in OneDrive, local history, synchronization checkpoints and prepared publications were kept.");
         return ExitCodes.Success;
@@ -262,11 +235,12 @@ public sealed class OneDriveLogoutCommand(
             return true;
         }
         SynchronizationSettings? saved = loaded.Settings?.Synchronization;
-        if (saved is { Provider: SynchronizationProvider.OneDrive, Enabled: true })
+        SynchronizationSettings? released = OneDriveConnectionOperations.ReleasedPreference(saved);
+        if (released != saved)
         {
             try
             {
-                settingsStore.Save(loaded.Settings! with { Synchronization = saved with { Enabled = null } }, expected: loaded);
+                settingsStore.Save(loaded.Settings! with { Synchronization = released }, expected: loaded);
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
                 or CompanionSettingsException)

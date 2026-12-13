@@ -272,6 +272,368 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+  /api/v1/synchronization:
+    get:
+      operationId: getSynchronization
+      summary: Read automatic synchronization preferences, state and progress
+      description: >
+        Answers from the running host's in-memory state and local settings only; it never authenticates or contacts
+        the synchronization destination, and stays responsive while a cycle runs. Contains no credentials, account or
+        remote identifiers, URLs or local paths.
+      tags: [Synchronization]
+      responses:
+        "200":
+          description: Saved and effective preferences with the current runtime state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SynchronizationStatus"
+        "403":
+          description: Host or Origin rejected by the local security policy.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Unexpected failure.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+    put:
+      operationId: updateSynchronization
+      summary: Persist automatic synchronization preferences and apply them without restarting
+      description: >
+        Replaces the saved synchronization preferences using the revision from the last status read. Invocation
+        overrides remain authoritative. A null `enabled` means no explicit choice, so a OneDrive connection enables
+        synchronization; `false` is an explicit disable that a connection never overrides. The directory provider can
+        be selected only when a shared directory is already saved through the CLI; no path is accepted. Changing
+        whether or where synchronization runs cancels an active cycle, which is reported as superseded; interval and
+        batch changes let it finish.
+      tags: [Synchronization]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision, enabled, provider, intervalSeconds, targetBatchMebibytes]
+              properties:
+                revision:
+                  type: string
+                  description: Opaque settings revision from the latest status.
+                enabled:
+                  type: boolean
+                  nullable: true
+                provider:
+                  type: string
+                  nullable: true
+                  enum: [OneDrive, Directory]
+                intervalSeconds:
+                  type: integer
+                  format: int32
+                  minimum: 60
+                  maximum: 86400
+                targetBatchMebibytes:
+                  type: integer
+                  format: int32
+                  minimum: 1
+                  maximum: 1024
+      responses:
+        "200":
+          description: Preferences saved and applied; effective values may differ because of invocation overrides.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SynchronizationStatus"
+        "400":
+          description: Invalid preferences, such as an out-of-range value or enabling without a destination.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Local security checks failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Stale revision, invalid persisted settings, or no saved shared directory to select.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "411":
+          description: Content-Length is required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "413":
+          description: Request body too large.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "415":
+          description: Content-Type is not application/json.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Unexpected failure.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Settings could not be persisted (the running configuration is unchanged) or the application is stopping.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /api/v1/synchronization/run:
+    post:
+      operationId: runSynchronization
+      summary: Request a synchronization cycle as soon as it is allowed
+      description: >
+        Asks the running scheduler for a cycle; it never starts a second concurrent cycle. Requests are coalesced.
+        Minimum cycle spacing, provider Retry-After deadlines, backoff and intervention holds still apply; the
+        returned nextAttemptAt shows when the cycle can start. Follow Location for progress.
+      tags: [Synchronization]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "202":
+          description: Cycle requested. Location identifies the synchronization status resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SynchronizationStatus"
+        "400":
+          description: Invalid request body.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Local security checks failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Synchronization is disabled, has no usable destination, or the scheduler faulted.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "411":
+          description: Content-Length is required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "413":
+          description: Request body too large.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "415":
+          description: Content-Type is not application/json.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Unexpected failure.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: The application is stopping.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /api/v1/synchronization/onedrive:
+    get:
+      operationId: getOneDriveConnection
+      summary: Read the OneDrive connection and sign-in operation state
+      description: >
+        Reads only the local connection record; it never authenticates or contacts Microsoft. Account names,
+        account, drive and folder identifiers, tokens and authentication URLs are never returned.
+      tags: [Synchronization]
+      responses:
+        "200":
+          description: Safe connection state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OneDriveConnectionStatus"
+        "403":
+          description: Host or Origin rejected by the local security policy.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Unexpected failure.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+    delete:
+      operationId: disconnectOneDrive
+      summary: Disconnect OneDrive
+      description: >
+        Requires X-Artisan-Logbook-Client and an empty request body. Releases an explicitly enabled OneDrive
+        preference, removes cached credentials and the connection record. Local history, remote history,
+        synchronization checkpoints and prepared publications are kept. Succeeds when already disconnected.
+      tags: [Synchronization]
+      responses:
+        "200":
+          description: Disconnected.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OneDriveConnectionStatus"
+        "403":
+          description: Local security checks failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: A synchronization cycle, sign-in or connection command holds the synchronization lock, or the connection record is unreadable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Unexpected failure.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Settings could not be persisted (nothing was changed) or the application is stopping.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /api/v1/synchronization/onedrive/sign-in:
+    post:
+      operationId: startOneDriveSignIn
+      summary: Start an interactive OneDrive sign-in in the system browser
+      description: >
+        Starts a bounded background sign-in (authorization code with PKCE in the system browser of the machine running
+        the Companion) and returns immediately; poll Location for the outcome. Uses the default app-folder permission,
+        or the permission of the existing connection; it never escalates. An existing connection accepts only the
+        same Microsoft account. A first connection enables automatic synchronization unless it was explicitly disabled.
+      tags: [Synchronization]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "202":
+          description: Sign-in started. Location identifies the OneDrive connection resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OneDriveConnectionStatus"
+        "400":
+          description: Invalid request body.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Local security checks failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: A sign-in is already running, the synchronization lock is held, or the connection record is unreadable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "411":
+          description: Content-Length is required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "413":
+          description: Request body too large.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "415":
+          description: Content-Type is not application/json.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Unexpected failure.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: The application is stopping.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+    delete:
+      operationId: cancelOneDriveSignIn
+      summary: Cancel the running OneDrive sign-in
+      description: Requires X-Artisan-Logbook-Client and an empty request body. Nothing is saved by a cancelled sign-in.
+      tags: [Synchronization]
+      responses:
+        "202":
+          description: Cancellation requested. Location identifies the OneDrive connection resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OneDriveConnectionStatus"
+        "403":
+          description: Local security checks failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: No sign-in is running.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Unexpected failure.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
   /api/v1/sources:
     get:
       operationId: listSources
@@ -1218,6 +1580,190 @@ components:
                 nullable: true
         diagnosticsTruncated:
           type: boolean
+    SynchronizationPreferences:
+      type: object
+      description: Saved automatic synchronization preferences; the shared directory path is never exposed.
+      required: [enabled, provider, intervalSeconds, targetBatchMebibytes]
+      properties:
+        enabled:
+          type: boolean
+          nullable: true
+          description: Explicit choice; null when none was saved, so a OneDrive connection supplies the default.
+        provider:
+          type: string
+          nullable: true
+          enum: [OneDrive, Directory]
+        intervalSeconds:
+          type: integer
+          format: int32
+        targetBatchMebibytes:
+          type: integer
+          format: int32
+    SynchronizationLastAttempt:
+      type: object
+      description: >
+        Outcome of the most recent finished attempt only. Counts describe that attempt and are null when it ended
+        before synchronization reported them; they are not durable progress.
+      required: [outcome, publishedBatches, publishedChanges, importedBatches, importedChanges, blockedStreams]
+      properties:
+        outcome:
+          type: string
+          enum: [Completed, CompletedWithIssues, Failed, Superseded]
+        publishedBatches:
+          type: integer
+          format: int32
+          nullable: true
+        publishedChanges:
+          type: integer
+          format: int64
+          nullable: true
+        importedBatches:
+          type: integer
+          format: int32
+          nullable: true
+        importedChanges:
+          type: integer
+          format: int64
+          nullable: true
+        blockedStreams:
+          type: integer
+          format: int32
+          nullable: true
+    SynchronizationProgress:
+      type: object
+      description: Local publication backlog observed by the last completed cycle against the current destination.
+      required: [pendingPublications, unpublishedChanges, observedAt]
+      properties:
+        pendingPublications:
+          type: integer
+          format: int32
+        unpublishedChanges:
+          type: integer
+          format: int64
+          description: Local history changes not yet published when the cycle finished; later imports are not included.
+        observedAt:
+          type: string
+          format: date-time
+    SynchronizationStatus:
+      type: object
+      description: Public automatic synchronization projection shared by status and control responses.
+      required: [state, problem, enabled, provider, source, intervalSeconds, targetBatchMebibytes, preferences,
+        overrides, revision, configurationGeneration, lastAttemptAt, lastSuccessAt, nextAttemptAt,
+        consecutiveFailures, attempts, lastAttempt, progress]
+      properties:
+        state:
+          type: string
+          enum: [Disabled, ConfigurationRequired, Waiting, Running, Backoff, AuthenticationRequired,
+            CompletedWithIssues, InterventionRequired, Faulted, Stopping]
+        problem:
+          type: string
+          nullable: true
+          enum: [ConfigurationRequired, AuthenticationRequired, Network, Throttled, Server, Unavailable,
+            PermissionDenied, QuotaExceeded, RootUnavailable, NamespaceUnavailable, Integrity, ConfigurationChanged,
+            Busy, RemoteRejected, RequestRejected, Unexpected]
+          description: Structured cause of the current problem; null when there is none.
+        enabled:
+          type: boolean
+          description: Effective choice after invocation overrides, saved preferences and the OneDrive connection.
+        provider:
+          type: string
+          nullable: true
+          enum: [OneDrive, Directory]
+        source:
+          type: string
+          enum: [Invocation, Saved, OneDriveConnection, Default]
+        intervalSeconds:
+          type: integer
+          format: int32
+        targetBatchMebibytes:
+          type: integer
+          format: int32
+        preferences:
+          allOf:
+            - $ref: "#/components/schemas/SynchronizationPreferences"
+          nullable: true
+          description: Saved preferences; null when none were saved.
+        overrides:
+          type: object
+          description: True when the corresponding preference is overridden for this invocation.
+          required: [enabled, intervalSeconds]
+          properties:
+            enabled:
+              type: boolean
+            intervalSeconds:
+              type: boolean
+        revision:
+          type: string
+          nullable: true
+          description: Opaque settings revision to pass to updates; null when the settings file cannot be read.
+        configurationGeneration:
+          type: integer
+          format: int64
+          description: Increases whenever the running configuration changes.
+        lastAttemptAt:
+          type: string
+          format: date-time
+          nullable: true
+        lastSuccessAt:
+          type: string
+          format: date-time
+          nullable: true
+        nextAttemptAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Earliest start of the next cycle; null while disabled, running, faulted or stopping.
+        consecutiveFailures:
+          type: integer
+          format: int32
+        attempts:
+          type: integer
+          format: int64
+          description: Attempts finished since the host started.
+        lastAttempt:
+          allOf:
+            - $ref: "#/components/schemas/SynchronizationLastAttempt"
+          nullable: true
+        progress:
+          allOf:
+            - $ref: "#/components/schemas/SynchronizationProgress"
+          nullable: true
+          description: Null until a cycle against the current destination completes; unknown is never reported as zero.
+    OneDriveSignIn:
+      type: object
+      description: The latest sign-in operation started through this host.
+      required: [state, startedAt, finishedAt, failure]
+      properties:
+        state:
+          type: string
+          enum: [Running, Succeeded, Failed, Cancelled]
+        startedAt:
+          type: string
+          format: date-time
+        finishedAt:
+          type: string
+          format: date-time
+          nullable: true
+        failure:
+          allOf:
+            - $ref: "#/components/schemas/Failure"
+          nullable: true
+    OneDriveConnectionStatus:
+      type: object
+      required: [connection, accessMode, signIn]
+      properties:
+        connection:
+          type: string
+          enum: [Connected, NotConnected, Unreadable]
+        accessMode:
+          type: string
+          nullable: true
+          enum: [AppFolder, FullDrive]
+          description: Authorized permission of the connection; FullDrive is only granted through the CLI.
+        signIn:
+          allOf:
+            - $ref: "#/components/schemas/OneDriveSignIn"
+          nullable: true
     ApplicationStateStatus:
       type: object
       required: [available, failure]

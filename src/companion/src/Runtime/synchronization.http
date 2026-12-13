@@ -1,0 +1,55 @@
+@baseUrl = http://127.0.0.1:48721
+
+### Read preferences, overrides, state, schedule, last attempt and progress (copy "revision" for updates)
+GET {{baseUrl}}/api/v1/synchronization
+
+### Save preferences and apply them without restarting (invocation overrides still take precedence)
+PUT {{baseUrl}}/api/v1/synchronization
+Content-Type: application/json
+X-Artisan-Logbook-Client: http-file
+
+{
+  "revision": "<revision from GET>",
+  "enabled": true,
+  "provider": "OneDrive",
+  "intervalSeconds": 300,
+  "targetBatchMebibytes": 32
+}
+
+### Clear the explicit choice: a OneDrive connection then enables synchronization
+PUT {{baseUrl}}/api/v1/synchronization
+Content-Type: application/json
+X-Artisan-Logbook-Client: http-file
+
+{
+  "revision": "<revision from GET>",
+  "enabled": null,
+  "provider": null,
+  "intervalSeconds": 300,
+  "targetBatchMebibytes": 32
+}
+
+### Synchronize now (202 with Location; spacing, backoff and Retry-After still apply; 409 when disabled)
+POST {{baseUrl}}/api/v1/synchronization/run
+Content-Type: application/json
+X-Artisan-Logbook-Client: http-file
+
+{}
+
+### Read the OneDrive connection and latest sign-in
+GET {{baseUrl}}/api/v1/synchronization/onedrive
+
+### Start a sign-in in the system browser of the computer running the Companion (202; poll the connection)
+POST {{baseUrl}}/api/v1/synchronization/onedrive/sign-in
+Content-Type: application/json
+X-Artisan-Logbook-Client: http-file
+
+{}
+
+### Cancel the running sign-in (409 when none is running)
+DELETE {{baseUrl}}/api/v1/synchronization/onedrive/sign-in
+X-Artisan-Logbook-Client: http-file
+
+### Disconnect OneDrive (local and remote history, checkpoints and prepared publications are kept)
+DELETE {{baseUrl}}/api/v1/synchronization/onedrive
+X-Artisan-Logbook-Client: http-file
