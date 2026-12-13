@@ -567,7 +567,9 @@ exists.
 ## Limitations
 
 - One automatic destination per installation; preferences apply at startup.
-- No web UI for status or settings yet (C11/C12).
+- Synchronization status and controls are not exposed yet. The C11 API is the
+  next milestone, followed by the C12 web UI. C13 desktop integration and C09
+  restoration are future work.
 - Manual `sync ... run` needs exclusive DuckDB access, so stop `serve` first or
   rely on automatic synchronization.
 - A restore of the database without the matching synchronization state

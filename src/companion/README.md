@@ -93,10 +93,14 @@ being rewritten. An explicit saved `"enabled": false` remains disabled.
 
 The host binds loopback only and serves the [local HTTP API](../../docs/companion/api.md)
 (`/api/v1`, OpenAPI at `/openapi/v1.yaml`); the URL is printed at startup. It has
-browser overview and recent-crafts pages at `/` and `/history`. It does **not**
-provide the complete C12 analytics dashboard, automatic synchronization (only manual
-[`sync`](../../docs/companion/synchronization.md)), restoration into WoW, or OS service
-installation. Aggregate-only history cannot be recovered as individual crafts.
+browser overview and recent-crafts pages at `/` and `/history`. It
+[synchronizes automatically](../../docs/companion/synchronization.md#automatic-synchronization-c10)
+with one destination: after `sync onedrive login`, or once enabled with
+`sync onedrive enable` or `sync directory enable <PATH>`. Standalone `sync ... run`
+still needs exclusive database ownership, so stop `serve` first. It does **not**
+provide synchronization status or controls in the API or web UI (C11/C12), the
+complete C12 analytics dashboard, restoration into WoW (C09), or OS service
+installation and desktop integration (C13). Aggregate-only history cannot be recovered as individual crafts.
 
 Imports may include locally sensitive character/account information. Avoid sharing raw SavedVariables or diagnostic logs.
 
