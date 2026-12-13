@@ -148,15 +148,14 @@ public sealed class CompanionSettingsStore(ApplicationPaths paths)
             throw new ArgumentException(
                 "Automatic synchronization is enabled without a destination. Run 'artisanlogbook sync onedrive enable' or " +
                 "'artisanlogbook sync directory enable <PATH>'.");
-        if (settings.Provider == SynchronizationProvider.Directory)
-        {
-            if (string.IsNullOrWhiteSpace(settings.Directory) || !Path.IsPathFullyQualified(settings.Directory))
-                throw new ArgumentException("synchronization.directory must be an absolute path for the directory provider.");
-            return settings with { Directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(settings.Directory)) };
-        }
-        if (settings.Directory is not null)
-            throw new ArgumentException("synchronization.directory is only valid for the directory provider.");
-        return settings;
+        if (settings.Provider == SynchronizationProvider.Directory && settings.Directory is null)
+            throw new ArgumentException("synchronization.directory must be an absolute path for the directory provider.");
+        // A trusted directory configured with the CLI is remembered while another provider is selected.
+        if (settings.Directory is null)
+            return settings;
+        if (string.IsNullOrWhiteSpace(settings.Directory) || !Path.IsPathFullyQualified(settings.Directory))
+            throw new ArgumentException("synchronization.directory must be an absolute path.");
+        return settings with { Directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(settings.Directory)) };
     }
 
     internal static bool HasDuplicateProperties(JsonElement element) => element.ValueKind switch

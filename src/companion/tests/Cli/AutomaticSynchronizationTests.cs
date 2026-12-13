@@ -104,10 +104,123 @@ public sealed class SynchronizationScheduleTests
         Assert.That(schedule.Held, Is.False);
         Assert.That(schedule.NextAttempt, Is.LessThanOrEqualTo(Start + TimeSpan.FromMinutes(1) + Policy.TriggerDelay));
     }
+
+    [Test]
+    public void ExplicitRequestsCoalesceSkipTheTriggerDelayAndRespectSpacing()
+    {
+        SynchronizationSchedule schedule = new(Policy, Interval);
+        schedule.Start(Start);
+        schedule.Begin();
+        schedule.Succeeded(Start);
+        schedule.RequestNow(Start + TimeSpan.FromSeconds(1));
+        schedule.RequestNow(Start + TimeSpan.FromSeconds(20));
+        Assert.That(schedule.NextAttempt, Is.EqualTo(Start + Policy.MinimumSpacing), "Spacing from the last cycle still applies.");
+        schedule.Begin();
+        Assert.That(schedule.Pending, Is.False, "One cycle serves every coalesced request.");
+        schedule.Succeeded(Start + TimeSpan.FromMinutes(1));
+        DateTimeOffset later = Start + TimeSpan.FromMinutes(2);
+        schedule.RequestNow(later);
+        Assert.That(schedule.NextAttempt, Is.EqualTo(later), "No trigger delay once spacing has passed.");
+    }
+
+    [Test]
+    public void ExplicitRequestsNeverBypassBackoffProviderDeadlinesOrHolds()
+    {
+        SynchronizationSchedule schedule = new(Policy, Interval);
+        schedule.Start(Start);
+        schedule.Begin();
+        schedule.Retry(Start, TimeSpan.FromMinutes(10));
+        schedule.RequestNow(Start + TimeSpan.FromSeconds(1));
+        Assert.That(schedule.NextAttempt, Is.EqualTo(Start + TimeSpan.FromMinutes(10)));
+        Assert.That(schedule.RequiredUntil, Is.EqualTo(Start + TimeSpan.FromMinutes(10)));
+
+        schedule.Begin();
+        DateTimeOffset failed = Start + TimeSpan.FromMinutes(10);
+        schedule.Hold(failed);
+        schedule.RequestNow(failed + TimeSpan.FromSeconds(1));
+        Assert.That(schedule.NextAttempt, Is.EqualTo(failed + Policy.InterventionRetry));
+    }
+
+    [Test]
+    public void ADestinationChangeClearsFailuresButKeepsSpacingAndASameDestinationProviderDeadline()
+    {
+        SynchronizationSchedule schedule = new(Policy, Interval);
+        schedule.Start(Start);
+        schedule.Begin();
+        schedule.Retry(Start, TimeSpan.FromMinutes(10));
+        schedule.Reset(Start + TimeSpan.FromSeconds(5), keepUntil: Start + TimeSpan.FromMinutes(10));
+        Assert.That((schedule.ConsecutiveFailures, schedule.Held), Is.EqualTo((0, false)));
+        Assert.That(schedule.NextAttempt, Is.EqualTo(Start + TimeSpan.FromMinutes(10)), "Retry-After of the same destination is kept.");
+
+        schedule.Reset(Start + TimeSpan.FromSeconds(5), keepUntil: null);
+        Assert.That(schedule.RequiredUntil, Is.Null);
+        Assert.That(schedule.NextAttempt, Is.EqualTo(Start + Policy.MinimumSpacing), "Spacing from the failed cycle still applies.");
+
+        schedule.Hold(Start + TimeSpan.FromMinutes(1));
+        schedule.Reset(Start + TimeSpan.FromMinutes(2), keepUntil: null);
+        Assert.That(schedule.Held, Is.False);
+        Assert.That(schedule.NextAttempt, Is.EqualTo(Start + TimeSpan.FromMinutes(2) + Policy.TriggerDelay));
+    }
+
+    [Test]
+    public void IntervalChangesReanchorOnTheLastSuccessButLeaveBackoffAlone()
+    {
+        SynchronizationSchedule schedule = new(Policy, Interval);
+        schedule.Start(Start);
+        schedule.Begin();
+        schedule.Succeeded(Start);
+        schedule.ChangeInterval(TimeSpan.FromMinutes(2));
+        Assert.That(schedule.NextAttempt, Is.EqualTo(Start + TimeSpan.FromMinutes(2)));
+        schedule.ChangeInterval(TimeSpan.FromHours(1));
+        Assert.That(schedule.NextAttempt, Is.EqualTo(Start + TimeSpan.FromHours(1)));
+
+        schedule.Begin();
+        schedule.Retry(Start + TimeSpan.FromMinutes(5), null);
+        DateTimeOffset backoff = schedule.NextAttempt;
+        schedule.ChangeInterval(TimeSpan.FromMinutes(1));
+        Assert.That(schedule.NextAttempt, Is.EqualTo(backoff));
+    }
+
+    [Test]
+    public void AProviderDeadlineFromASupersededAttemptStillGovernsItsDestination()
+    {
+        SynchronizationSchedule schedule = new(Policy, Interval);
+        schedule.Start(Start);
+        schedule.Begin();
+        schedule.Superseded(Start + TimeSpan.FromSeconds(10));
+        schedule.Require(Start + TimeSpan.FromMinutes(20));
+        schedule.RequestNow(Start + TimeSpan.FromSeconds(10));
+        Assert.That((schedule.NextAttempt, schedule.RequiredUntil, schedule.ConsecutiveFailures),
+            Is.EqualTo((Start + TimeSpan.FromMinutes(20), (DateTimeOffset?)(Start + TimeSpan.FromMinutes(20)), 0)));
+        schedule.Require(Start + TimeSpan.FromMinutes(5));
+        Assert.That(schedule.NextAttempt, Is.EqualTo(Start + TimeSpan.FromMinutes(20)), "An earlier deadline never shortens it.");
+    }
+
+    [Test]
+    public void ASupersededCycleKeepsFailureStateAndAppliesOnlySpacing()
+    {
+        SynchronizationSchedule schedule = new(Policy, Interval);
+        schedule.Start(Start);
+        schedule.Begin();
+        schedule.Retry(Start, TimeSpan.FromMinutes(10));
+        int failures = schedule.ConsecutiveFailures;
+        DateTimeOffset backoff = schedule.NextAttempt;
+        schedule.Begin();
+        schedule.Superseded(Start + TimeSpan.FromSeconds(1));
+        Assert.That(schedule.ConsecutiveFailures, Is.EqualTo(failures));
+        Assert.That(schedule.NextAttempt, Is.EqualTo(backoff));
+
+        SynchronizationSchedule fresh = new(Policy, Interval);
+        fresh.Start(Start);
+        fresh.Begin();
+        fresh.Superseded(Start + TimeSpan.FromMinutes(1));
+        fresh.RequestNow(Start + TimeSpan.FromMinutes(1));
+        Assert.That(fresh.NextAttempt, Is.EqualTo(Start + TimeSpan.FromMinutes(1) + Policy.MinimumSpacing));
+    }
 }
 
 [TestFixture]
-public sealed class AutomaticSynchronizationTests
+public sealed partial class AutomaticSynchronizationTests
 {
     private static readonly GameContext Retail = new(GameProject.Retail);
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(SynchronizationSettings.DefaultIntervalSeconds);
@@ -153,7 +266,7 @@ public sealed class AutomaticSynchronizationTests
         (int exit, string output) = await Run(a, "sync", "onedrive", "login", "--client-id", _identity.ClientId);
         Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
         Assert.That(output, Does.Contain("Automatic synchronization: on (OneDrive, every 300 seconds)")
-            .And.Contain("nothing was synchronized now").And.Contain("must be restarted"));
+            .And.Contain("nothing was synchronized now").And.Contain("picks up the connection without a restart"));
         Assert.That(Saved(a), Is.Null, "Signing in writes no settings; the connection supplies the default.");
         Assert.That(DurableSyncFiles(a), Is.Empty, "Signing in does not synchronize.");
         Assert.That((await Run(a, "sync", "status")).Output, Does.Contain("Automatic synchronization: on (OneDrive"));
@@ -787,20 +900,23 @@ public sealed class AutomaticSynchronizationTests
     private static SynchronizationRuntimeStatus Status(WebApplication app) =>
         app.Services.GetRequiredService<SynchronizationRuntimeStatus>();
 
-    private WebApplication Host(ApplicationPaths paths, OneDriveEnvironment? oneDrive = null, CapturingLoggerProvider? logs = null)
+    private WebApplication Host(ApplicationPaths paths, OneDriveEnvironment? oneDrive = null, CapturingLoggerProvider? logs = null,
+        bool? synchronization = null, Action<IServiceCollection>? configure = null)
     {
         WebApplicationBuilder builder = WebApplication.CreateEmptyBuilder(new()
         {
             Args = [],
             ApplicationName = typeof(CompanionCommandApp).Assembly.GetName().Name
         });
-        CompanionRuntimeConfiguration configuration = CompanionRuntimeConfiguration.Resolve(paths, new CompanionSettingsStore(paths));
+        CompanionRuntimeConfiguration configuration = CompanionRuntimeConfiguration.Resolve(paths, new CompanionSettingsStore(paths),
+            synchronization: synchronization);
         builder.ConfigureCompanionHost(configuration);
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         if (logs is not null)
             builder.Logging.AddProvider(logs);
         builder.Services.AddSingleton<SynchronizationClock>(_clock);
         builder.Services.AddSingleton(oneDrive ?? Environment(paths));
+        configure?.Invoke(builder.Services);
         builder.Services.AddArtisanLogbookCompanion(paths, configuration);
         return builder.Build();
     }
@@ -828,7 +944,8 @@ public sealed class AutomaticSynchronizationTests
     }
 
     private OneDriveEnvironment Environment(ApplicationPaths paths, Func<HttpClient>? http = null, TimeProvider? time = null,
-        int? maxAttempts = null)
+        int? maxAttempts = null,
+        Func<OneDriveAuthentication, OneDriveAccessMode, CancellationToken, Task<OneDriveAccount>>? browser = null)
     {
         string name = Path.GetFileName(paths.DataDirectory);
         if (!_caches.TryGetValue(name, out MemoryTokenCache? cache))
@@ -841,6 +958,10 @@ public sealed class AutomaticSynchronizationTests
                 return _caches[name];
             },
             AuthenticationOptions = _identity.Options,
+            DefaultClientId = _identity.ClientId,
+            // The fake identity provider has no browser; the device-code grant stands in for the PKCE redirect.
+            BrowserSignIn = browser ?? ((authentication, mode, token) =>
+                authentication.SignInWithDeviceCodeAsync(mode, (_, _) => Task.CompletedTask, token)),
             HttpClient = http ?? (() => new HttpClient(_graph, disposeHandler: false)),
             ConfigureStorage = options => options with
             {
@@ -916,14 +1037,32 @@ internal sealed class ManualClock(DateTimeOffset start) : SynchronizationClock
     private readonly object _gate = new();
     private readonly List<(DateTimeOffset Deadline, TaskCompletionSource Done)> _waiters = [];
     private DateTimeOffset _now = start;
+    private Action? _onRead;
+    private int _registrations;
 
     public override DateTimeOffset Now
     {
         get
         {
+            DateTimeOffset now;
             lock (_gate)
-                return _now;
+                now = _now;
+            // A one-shot hook that runs on the reading thread, to interleave work at an exact point of the scheduler.
+            Interlocked.Exchange(ref _onRead, null)?.Invoke();
+            return now;
         }
+    }
+
+    /// <summary>Runs once, synchronously, at the next read of <see cref="Now"/>.</summary>
+    public void OnNextRead(Action action) => _onRead = action;
+
+    /// <summary>How many waits were registered so far; a scheduler that registered a new wait is idle again.</summary>
+    public int Registrations => Volatile.Read(ref _registrations);
+
+    public async Task WaitForRegistrationAsync(int after, CancellationToken cancellationToken)
+    {
+        while (Registrations <= after)
+            await Task.Delay(5, cancellationToken);
     }
 
     /// <summary>When set, new waits fail with this exception, emulating a scheduler fault.</summary>
@@ -939,6 +1078,7 @@ internal sealed class ManualClock(DateTimeOffset start) : SynchronizationClock
                 return Task.CompletedTask;
             TaskCompletionSource done = new(TaskCreationOptions.RunContinuationsAsynchronously);
             _waiters.Add((deadline, done));
+            Interlocked.Increment(ref _registrations);
             cancellationToken.Register(() => done.TrySetCanceled(cancellationToken));
             return done.Task;
         }

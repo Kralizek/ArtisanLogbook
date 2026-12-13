@@ -692,10 +692,11 @@ artisanlogbook sync disable
 - `disable` keeps credentials, checkpoints and remote history, and stays in
   effect across restarts, upgrades and later `login`s until `enable`.
 - `sync onedrive run` synchronizes once regardless of these preferences.
-- Restart a running `serve` after `enable`, `disable` or a first `login` made
-  while it had no destination. Signing in again and `logout` are picked up by
-  a running `serve` without a restart. `--sync-interval` overrides the
-  interval for one run.
+- Restart a running `serve` after `enable` or `disable`, or change its
+  preferences through the [HTTP API](api.md#synchronization), which applies
+  them immediately. `login` (including a first connection) and `logout` are
+  picked up by a running `serve` within about 30 seconds without a restart.
+  `--sync-interval` overrides the interval for one run.
 - While `serve` owns the database, a manual `sync ... run` fails with the
   database lock message; rely on the automatic cycle instead.
 - `sync onedrive login` and `logout` are rejected while a cycle is running;

@@ -291,7 +291,9 @@ follows these rules (see below).
 
 ### Automatic synchronization worker
 
-`SynchronizationWorker` is registered last, so it stops first. It is the C10
+`SynchronizationWorker` is registered after the other workers, followed only
+by `OneDriveSignInTracker`, so a sign-in is cancelled first and the worker
+stops before the rest. It is the C10
 host for C08: scheduling, configuration, admission and status only.
 Publication, consumption, checkpoints and conflicts stay in
 `SynchronizationService`, and transports stay in C05. Destinations are built
@@ -315,8 +317,34 @@ use for path and OneDrive validation. Runtime has no dependency on Spectre.Conso
 - `SynchronizationSchedule` coalesces triggers into one pending cycle, keeps the
   periodic deadline, and applies backoff and holds that triggers cannot
   bypass. Waits use the injectable `SynchronizationClock`.
-- `SynchronizationRuntimeStatus` is internal state for later C11/C12 mapping.
-  It is not an HTTP contract.
+- `SynchronizationRuntimeStatus` is internal state. C11's
+  `SynchronizationEndpoints` maps it to explicit contract DTOs; it is never
+  serialized directly.
+- Configuration is dynamic. `Apply` (preferences saved by C11) and
+  `ConnectionChanged` (C11 sign-in/disconnect, or the 30-second connection
+  poll) re-resolve the effective settings under the worker lock and increment
+  a configuration generation. Disabling or changing destination cancels the
+  running cycle; its completion is recorded only as a `Superseded` attempt,
+  never over newer state. A OneDrive destination is identified by a private,
+  in-memory hash of the connection's location binding
+  (`SynchronizationDestinations.ConnectionIdentity`), so another account is a
+  new destination while reauthentication is not. Provider Retry-After deadlines
+  are kept per destination in a bounded map, including those of superseded
+  attempts, and admission rechecks eligibility under the worker lock.
+  `RequestRun` is a coalesced explicit trigger that respects spacing, backoff,
+  provider deadlines and holds.
+- `SynchronizationManagement` is the C11 application layer: it persists
+  preferences through `CompanionSettingsStore` under
+  `CompanionSettingsMutationGate` and applies them to the worker only after a
+  successful save. Status reads return the persisted preferences and their
+  revision from one settings snapshot, loaded under the same gate so a read
+  never holds the file while an in-process save replaces it, independently of
+  the effective settings, because CLI preference changes are not hot-reloaded.
+  `OneDriveConnectionOperations` holds the sign-in, account
+  binding, app-folder check and disconnect logic shared with the CLI.
+  `OneDriveSignInTracker` runs one bounded, cancellable background browser
+  sign-in holding the C08 lock, and is cancelled on shutdown before the
+  worker stops. Status reads never authenticate or contact the network.
 - An exception that escapes the scheduler loop (outside a classified cycle)
   is terminal. The worker closes trigger admission, unsubscribes from
   `HistoryChangeSignal`, logs only the exception type, and reports `Faulted` /
@@ -331,7 +359,7 @@ use for path and OneDrive validation. Runtime has no dependency on Spectre.Conso
   shutdown token, and awaits the loop within the host shutdown budget, before
   Runtime's StoppedAsync disposes C03.
 
-Preferences are startup-only; see
+Settings-file changes made by the CLI are read at startup; see
 [automatic synchronization](../../../../docs/companion/synchronization.md#automatic-synchronization-c10).
 
 ### Host and DI disposal ownership

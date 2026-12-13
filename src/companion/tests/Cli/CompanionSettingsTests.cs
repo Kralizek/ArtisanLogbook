@@ -403,12 +403,21 @@ public sealed class CompanionSettingsTests
             TargetBatchMebibytes = 4
         }));
 
+        // A trusted directory saved with the CLI is remembered while another destination is selected.
+        _store.Save(CompanionSettings.ForRoots() with
+        {
+            Synchronization = new() { Provider = SynchronizationProvider.OneDrive, Directory = shared + Path.DirectorySeparatorChar }
+        });
+        Assert.That(_store.Load().Settings!.Synchronization!.Directory, Is.EqualTo(shared));
+
         string[] invalid =
         [
             """{"version":1,"installationRoots":[],"synchronization":{"enabled":true}}""",
             """{"version":1,"installationRoots":[],"synchronization":{"provider":"onedrive","intervalSeconds":59}}""",
             """{"version":1,"installationRoots":[],"synchronization":{"provider":"onedrive","targetBatchMebibytes":0}}""",
+            """{"version":1,"installationRoots":[],"synchronization":{"provider":"directory"}}""",
             """{"version":1,"installationRoots":[],"synchronization":{"provider":"directory","directory":"relative"}}""",
+            """{"version":1,"installationRoots":[],"synchronization":{"provider":"onedrive","directory":"relative"}}""",
             """{"version":1,"installationRoots":[],"synchronization":{"provider":"ftp"}}""",
             """{"version":1,"installationRoots":[],"synchronization":{"provider":"onedrive","accessToken":"x"}}"""
         ];

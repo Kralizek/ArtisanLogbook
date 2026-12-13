@@ -118,6 +118,11 @@ public static class CompanionHostingExtensions
         services.AddSingleton<SynchronizationRuntimeStatus>();
         services.AddSingleton<SynchronizationWorker>();
         services.AddHostedService(provider => provider.GetRequiredService<SynchronizationWorker>());
+        // After the worker, so an interactive sign-in is cancelled and awaited before the worker stops.
+        services.TryAddSingleton(new OneDriveSignInOptions());
+        services.AddSingleton<OneDriveSignInTracker>();
+        services.AddHostedService(provider => provider.GetRequiredService<OneDriveSignInTracker>());
+        services.AddSingleton<SynchronizationManagement>();
         return services;
     }
 }

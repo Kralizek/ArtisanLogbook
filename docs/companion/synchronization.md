@@ -385,7 +385,8 @@ artisanlogbook serve --sync-interval 120               # this run only: another 
   existing connection file and platform credential store.
 - Only one destination is active. Enabling another provider replaces the
   previous destination and keeps the interval and batch size.
-- Precedence, resolved once when `serve` starts:
+- Precedence, resolved when `serve` starts and again whenever the
+  preferences or the OneDrive connection change while it runs:
 
   | Source | Example | Effect |
   | --- | --- | --- |
@@ -408,12 +409,16 @@ artisanlogbook serve --sync-interval 120               # this run only: another 
   prepared publications and all history. The per-command table, and recovery
   from failures between the connection and settings stores, are in
   [OneDrive](onedrive.md#connection-and-automatic-synchronization).
-- Preferences are read when `serve` starts. Restart a running `serve` after
-  `sync disable`, `sync onedrive enable`, `sync directory enable`, another
-  preference change, or a first OneDrive `login` made while it was running
-  without a destination. These changes are picked up without a restart:
-  re-signing in to the same connection, an authorization-mode change, and
-  `logout`, which leads to `ConfigurationRequired`.
+- A running `serve` applies preferences saved through its
+  [HTTP API](api.md#synchronization) immediately, without a restart. It reads
+  the settings file only at startup, so restart it after `sync disable`,
+  `sync onedrive enable`, `sync directory enable` or another preference change
+  made with the CLI. Connection changes made with the CLI are picked up within
+  about 30 seconds without a restart: a first OneDrive `login` (which turns
+  synchronization on when nothing explicit was saved), re-signing in to the
+  same connection, an authorization-mode change, and `logout`, which leads to
+  `ConfigurationRequired` until the host restarts or its preferences are saved
+  again.
 - Settings files written before C10 load without a saved choice and are not
   rewritten. They synchronize only if OneDrive is already connected, so an
   upgraded connected installation needs no extra command. The
@@ -533,16 +538,62 @@ afterwards is safe and idempotent.
 - After an authentication or configuration problem, a new connection resumes
   synchronization within about 30 seconds without restarting `serve`.
 
+### Runtime reconfiguration
+
+The worker's configuration is not fixed at startup. A C11 preference update,
+or a connection change (C11 sign-in or disconnect, or a CLI change detected by
+the 30-second local poll), re-resolves the effective settings under the
+worker's lock and increments a configuration generation:
+
+- A destination is the shared directory or the connected OneDrive location.
+  The worker identifies OneDrive by a hash of the connection's location binding
+  (client ID, account, drive and app folder, not the access mode), kept only in
+  memory and never logged or exposed. Signing in again to the same location
+  keeps the destination; connecting a different account changes it.
+- Disabling, or changing the destination, cancels a running cycle. Its
+  completion is recorded only as a `Superseded` last attempt plus minimum
+  spacing; it never overwrites the newer state, failure count, backoff or
+  progress.
+- A new destination starts with a fresh schedule: no inherited failures,
+  backoff, intervention hold or progress, but minimum spacing still applies.
+- Provider Retry-After deadlines are remembered per destination while they
+  apply (a small bounded set). One received by a superseded attempt is kept
+  for its destination too. Switching destinations, disabling and re-enabling,
+  or signing in again therefore never bypasses a deadline.
+- Eligibility is checked again under the worker's lock when a cycle is
+  admitted, so a reconfiguration just before admission cannot start it early.
+  A cycle also re-reads the OneDrive connection after taking the C08 lock and
+  applies a change made outside the host (for example by the CLI between
+  polls) before using it, superseding itself if the destination changed.
+- An interval change re-anchors the periodic deadline on the last success
+  unless the worker is backing off or held. A batch-target change applies from
+  the next cycle. Neither cancels a running cycle.
+- An explicit "synchronize now" request is coalesced like an import trigger
+  but without the 10-second delay. It never bypasses minimum spacing, backoff,
+  provider deadlines or holds, and never starts a second concurrent cycle.
+- History, identities, checkpoints and prepared publications are never reset
+  by a reconfiguration, so re-enabling resumes from durable C08 state.
+
+C11 persists preferences with the revision-checked settings store under the
+in-process settings mutation gate and applies them only after the save
+succeeded, so a failed save never changes the running configuration.
+
 ### Status and logging
 
 The runtime keeps an internal `SynchronizationRuntimeStatus` with:
 
-- the state, provider, effective enabled state and interval;
+- the state, provider, effective enabled state, interval and batch target;
+- the saved preferences, invocation-override indicators and configuration
+  generation;
 - the times of the last attempt, the last success and the next eligible attempt;
-- the latest summary, pending publications and unpublished changes;
+- the outcome and summary of the last finished attempt, kept separate from the
+  backlog (pending publications, unpublished changes) observed by the last
+  completed cycle against the current destination;
 - a structured problem code.
 
-C11 and C12 will expose it. It does not duplicate C08 checkpoints.
+C11 exposes a safe projection of it at
+[`GET /api/v1/synchronization`](api.md#synchronization), which reads memory and
+local files only. It does not duplicate C08 checkpoints.
 
 At normal verbosity, `serve` logs:
 
@@ -566,10 +617,13 @@ exists.
 
 ## Limitations
 
-- One automatic destination per installation; preferences apply at startup.
-- Synchronization status and controls are available through the CLI, but not
-  yet through the HTTP API. The C11 API is the next milestone, followed by the
-  C12 web UI. C13 desktop integration and C09 restoration are future work.
+- One automatic destination per installation. Preferences changed through the
+  HTTP API apply immediately; CLI preference changes apply at the next start.
+- The HTTP API cannot configure a shared directory path; use the CLI. API
+  preference changes keep a saved path while another provider is selected.
+- Synchronization status and controls are available through the CLI and the
+  [HTTP API](api.md#synchronization). The C12 web UI is next. C13 desktop
+  integration and C09 restoration are future work.
 - Manual `sync ... run` needs exclusive DuckDB access, so stop `serve` first or
   rely on automatic synchronization.
 - A restore of the database without the matching synchronization state

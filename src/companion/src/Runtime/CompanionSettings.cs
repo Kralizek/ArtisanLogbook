@@ -55,7 +55,10 @@ public sealed record SynchronizationSettings
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public SynchronizationProvider? Provider { get; init; }
 
-    /// <summary>Absolute trusted shared directory; only for <see cref="SynchronizationProvider.Directory"/>.</summary>
+    /// <summary>
+    /// Absolute trusted shared directory configured with the CLI. Required for, and only used by,
+    /// <see cref="SynchronizationProvider.Directory"/>; it is remembered while another provider is selected.
+    /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Directory { get; init; }
 
