@@ -343,17 +343,18 @@ for the C10/C11 boundary and DuckDB independence.
 The OpenAPI contract uses standard reusable path-parameter and
 `components.responses` references without YAML anchors. It defines
 `GameContext` as the canonical string schema and `GameContextLocator` as the
-accepted route locator. MinimalOpenAPI 1.1.0 does not map `$ref`s to primitive
-string schemas to C# `string` handler/DTO members; for generated C# contracts,
-the affected fields therefore inline the same string type and canonical-ID
-description. The component remains available to OpenAPI consumers, and the
-generated TypeScript client still sees these values as strings. MinimalOpenAPI
-currently resolves response references in
-the served contract but generates status-only (`BadRequest`, `NotFound`,
-`Conflict`) or generic `IResult` handler unions instead of its endpoint-specific
-`*Problem` wrappers for inline response schemas. Affected handlers therefore
-return the same redacted `application/problem+json` body through the generated
-`IResult` union. The generated C# contracts and TypeScript client are validated
+accepted route locator. MinimalOpenAPI 1.1.0 did not map `$ref`s to primitive
+string schemas to C# `string` handler/DTO members, so for generated C# contracts
+the affected fields inline the same string type and canonical-ID description.
+MinimalOpenAPI 1.2 maps such `$ref`s to `string`; the inlined fields are kept so
+the authored contract is unchanged. The component remains available to OpenAPI
+consumers, and the generated TypeScript client still sees these values as strings.
+Error responses use the endpoint-specific `*Problem` result wrappers that
+MinimalOpenAPI 1.2 generates for both inline and referenced `application/problem+json`
+responses, so handlers return the declared status and the redacted problem body
+(including its `code`) through typed results. The `Problem` schema is the
+contract's own type, so it is serialized as authored and is not changed by ASP.NET
+Core's problem details service. The generated C# contracts and TypeScript client are validated
 from the shared authored contract; generated code is not hand-edited.
 
 ## Operational behavior
