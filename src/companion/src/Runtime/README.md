@@ -337,8 +337,9 @@ use for path and OneDrive validation. Runtime has no dependency on Spectre.Conso
   preferences through `CompanionSettingsStore` under
   `CompanionSettingsMutationGate` and applies them to the worker only after a
   successful save. Status reads return the persisted preferences and their
-  revision from one settings snapshot, independently of the effective
-  settings, because CLI preference changes are not hot-reloaded.
+  revision from one settings snapshot, loaded under the same gate so a read
+  never holds the file while an in-process save replaces it, independently of
+  the effective settings, because CLI preference changes are not hot-reloaded.
   `OneDriveConnectionOperations` holds the sign-in, account
   binding, app-folder check and disconnect logic shared with the CLI.
   `OneDriveSignInTracker` runs one bounded, cancellable background browser

@@ -62,7 +62,11 @@ internal sealed class SynchronizationManagement(
     /// <summary>Reads local state only: no authentication, network or synchronization lock.</summary>
     public SynchronizationStatusView Read()
     {
-        SettingsLoadResult loaded = settings.Load();
+        SettingsLoadResult loaded;
+        // Holders of the settings gate only touch local files, so this stays responsive; it keeps reads from holding the
+        // file open while an in-process save replaces it, which Windows refuses.
+        lock (mutations.Gate)
+            loaded = settings.Load();
         // Unreadable settings expose neither preferences nor a revision, so nothing stale can be resubmitted.
         return loaded.CanSave
             ? new(status.Current, loaded.Settings?.Synchronization, Revision(loaded))
