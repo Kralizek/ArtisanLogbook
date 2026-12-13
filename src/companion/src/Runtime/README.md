@@ -325,12 +325,21 @@ use for path and OneDrive validation. Runtime has no dependency on Spectre.Conso
   poll) re-resolve the effective settings under the worker lock and increment
   a configuration generation. Disabling or changing destination cancels the
   running cycle; its completion is recorded only as a `Superseded` attempt,
-  never over newer state. `RequestRun` is a coalesced explicit trigger that
-  respects spacing, backoff, provider deadlines and holds.
+  never over newer state. A OneDrive destination is identified by a private,
+  in-memory hash of the connection's location binding
+  (`SynchronizationDestinations.ConnectionIdentity`), so another account is a
+  new destination while reauthentication is not. Provider Retry-After deadlines
+  are kept per destination in a bounded map, including those of superseded
+  attempts, and admission rechecks eligibility under the worker lock.
+  `RequestRun` is a coalesced explicit trigger that respects spacing, backoff,
+  provider deadlines and holds.
 - `SynchronizationManagement` is the C11 application layer: it persists
   preferences through `CompanionSettingsStore` under
   `CompanionSettingsMutationGate` and applies them to the worker only after a
-  successful save. `OneDriveConnectionOperations` holds the sign-in, account
+  successful save. Status reads return the persisted preferences and their
+  revision from one settings snapshot, independently of the effective
+  settings, because CLI preference changes are not hot-reloaded.
+  `OneDriveConnectionOperations` holds the sign-in, account
   binding, app-folder check and disconnect logic shared with the CLI.
   `OneDriveSignInTracker` runs one bounded, cancellable background browser
   sign-in holding the C08 lock, and is cancelled on shutdown before the

@@ -275,7 +275,7 @@ curl -si -X POST $BASE/api/v1/synchronization/run \
 | `problem` | Structured cause (`ConfigurationRequired`, `AuthenticationRequired`, `Network`, `Throttled`, `Server`, `Unavailable`, `PermissionDenied`, `QuotaExceeded`, `RootUnavailable`, `NamespaceUnavailable`, `Integrity`, `ConfigurationChanged`, `Busy`, `RemoteRejected`, `RequestRejected`, `Unexpected`); null when none |
 | `enabled`, `provider`, `source` | Effective configuration and where it came from: `Invocation` (`serve` options), `Saved`, `OneDriveConnection` (no explicit choice and a connection exists) or `Default` |
 | `intervalSeconds`, `targetBatchMebibytes` | Effective interval and batch target |
-| `preferences` | Saved preferences (`enabled` null means no explicit choice); null when none were saved |
+| `preferences` | Persisted preferences (`enabled` null means no explicit choice), read from the same settings snapshot as `revision`; null when none were saved or settings cannot be read. They can differ from the effective values (see below) |
 | `overrides` | `enabled`/`intervalSeconds` are true when a `serve` option overrides the saved value |
 | `revision` | Opaque settings revision required by PUT; null when settings cannot be read |
 | `configurationGeneration` | Increases whenever the running configuration changes |
@@ -322,6 +322,13 @@ settings file) or `directory-not-configured`; 503 `settings-save-failed` or
   selected again later without the CLI.
 - `serve --sync`/`--sync-interval` remain authoritative for the running host;
   the saved value is reported in `preferences` and `overrides`.
+- Preferences changed with the CLI while `serve` runs are persisted but not
+  hot-reloaded: `preferences` and `revision` show them immediately, while the
+  effective fields keep the running configuration until a restart or the next
+  successful PUT. A PUT always presents the revision whose `preferences` the
+  client displayed, so an external change can never be overwritten unknowingly:
+  a client still holding the earlier revision receives `settings-conflict` and
+  must read again.
 
 Changes during a cycle are deterministic. Disabling or changing the
 destination cancels the active cycle; it is reported as `Superseded` and never
@@ -329,7 +336,13 @@ overwrites the newer state, failures or progress. Changing only the interval or
 batch target lets the cycle finish; the new interval applies from the last
 success and the batch target from the next cycle. A new destination starts with
 a fresh schedule (no inherited failures, backoff or holds, but still minimum
-spacing); a Retry-After stated by the same destination is kept. Local history,
+spacing) and reports no `progress` until it completes a cycle. A destination is
+the shared directory or the connected OneDrive location (application, account,
+drive and app folder): signing in again to the same location keeps its state,
+while disconnecting and connecting a different account starts fresh. Provider
+Retry-After deadlines are remembered per destination for as long as they apply,
+including those received by a superseded attempt, so switching destinations,
+disabling and re-enabling, or signing in again never bypasses one. Local history,
 synchronization identities, checkpoints and prepared publications are always
 kept, so re-enabling resumes where synchronization stopped.
 

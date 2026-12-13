@@ -58,7 +58,7 @@ internal static class SynchronizationApiMapping
             },
             IntervalSeconds = (int)status.Interval.TotalSeconds,
             TargetBatchMebibytes = status.TargetBatchMebibytes,
-            Preferences = status.SavedPreferences is { } saved
+            Preferences = view.Preferences is { } saved
                 ? new()
                 {
                     Enabled = saved.Enabled,

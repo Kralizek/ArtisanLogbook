@@ -545,13 +545,26 @@ or a connection change (C11 sign-in or disconnect, or a CLI change detected by
 the 30-second local poll), re-resolves the effective settings under the
 worker's lock and increments a configuration generation:
 
-- Disabling, or changing the destination (provider or OneDrive connection),
-  cancels a running cycle. Its completion is recorded only as a `Superseded`
-  last attempt plus minimum spacing; it never overwrites the newer state,
-  failure count, backoff or progress.
+- A destination is the shared directory or the connected OneDrive location.
+  The worker identifies OneDrive by a hash of the connection's location binding
+  (client ID, account, drive and app folder, not the access mode), kept only in
+  memory and never logged or exposed. Signing in again to the same location
+  keeps the destination; connecting a different account changes it.
+- Disabling, or changing the destination, cancels a running cycle. Its
+  completion is recorded only as a `Superseded` last attempt plus minimum
+  spacing; it never overwrites the newer state, failure count, backoff or
+  progress.
 - A new destination starts with a fresh schedule: no inherited failures,
-  backoff or intervention hold, but minimum spacing still applies and a
-  Retry-After stated earlier by the same destination is kept.
+  backoff, intervention hold or progress, but minimum spacing still applies.
+- Provider Retry-After deadlines are remembered per destination while they
+  apply (a small bounded set). One received by a superseded attempt is kept
+  for its destination too. Switching destinations, disabling and re-enabling,
+  or signing in again therefore never bypasses a deadline.
+- Eligibility is checked again under the worker's lock when a cycle is
+  admitted, so a reconfiguration just before admission cannot start it early.
+  A cycle also re-reads the OneDrive connection after taking the C08 lock and
+  applies a change made outside the host (for example by the CLI between
+  polls) before using it, superseding itself if the destination changed.
 - An interval change re-anchors the periodic deadline on the last success
   unless the worker is backing off or held. A batch-target change applies from
   the next cycle. Neither cancels a running cycle.

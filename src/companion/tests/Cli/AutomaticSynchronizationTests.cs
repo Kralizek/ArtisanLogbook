@@ -182,6 +182,21 @@ public sealed class SynchronizationScheduleTests
     }
 
     [Test]
+    public void AProviderDeadlineFromASupersededAttemptStillGovernsItsDestination()
+    {
+        SynchronizationSchedule schedule = new(Policy, Interval);
+        schedule.Start(Start);
+        schedule.Begin();
+        schedule.Superseded(Start + TimeSpan.FromSeconds(10));
+        schedule.Require(Start + TimeSpan.FromMinutes(20));
+        schedule.RequestNow(Start + TimeSpan.FromSeconds(10));
+        Assert.That((schedule.NextAttempt, schedule.RequiredUntil, schedule.ConsecutiveFailures),
+            Is.EqualTo((Start + TimeSpan.FromMinutes(20), (DateTimeOffset?)(Start + TimeSpan.FromMinutes(20)), 0)));
+        schedule.Require(Start + TimeSpan.FromMinutes(5));
+        Assert.That(schedule.NextAttempt, Is.EqualTo(Start + TimeSpan.FromMinutes(20)), "An earlier deadline never shortens it.");
+    }
+
+    [Test]
     public void ASupersededCycleKeepsFailureStateAndAppliesOnlySpacing()
     {
         SynchronizationSchedule schedule = new(Policy, Interval);
@@ -1022,14 +1037,32 @@ internal sealed class ManualClock(DateTimeOffset start) : SynchronizationClock
     private readonly object _gate = new();
     private readonly List<(DateTimeOffset Deadline, TaskCompletionSource Done)> _waiters = [];
     private DateTimeOffset _now = start;
+    private Action? _onRead;
+    private int _registrations;
 
     public override DateTimeOffset Now
     {
         get
         {
+            DateTimeOffset now;
             lock (_gate)
-                return _now;
+                now = _now;
+            // A one-shot hook that runs on the reading thread, to interleave work at an exact point of the scheduler.
+            Interlocked.Exchange(ref _onRead, null)?.Invoke();
+            return now;
         }
+    }
+
+    /// <summary>Runs once, synchronously, at the next read of <see cref="Now"/>.</summary>
+    public void OnNextRead(Action action) => _onRead = action;
+
+    /// <summary>How many waits were registered so far; a scheduler that registered a new wait is idle again.</summary>
+    public int Registrations => Volatile.Read(ref _registrations);
+
+    public async Task WaitForRegistrationAsync(int after, CancellationToken cancellationToken)
+    {
+        while (Registrations <= after)
+            await Task.Delay(5, cancellationToken);
     }
 
     /// <summary>When set, new waits fail with this exception, emulating a scheduler fault.</summary>
@@ -1045,6 +1078,7 @@ internal sealed class ManualClock(DateTimeOffset start) : SynchronizationClock
                 return Task.CompletedTask;
             TaskCompletionSource done = new(TaskCreationOptions.RunContinuationsAsynchronously);
             _waiters.Add((deadline, done));
+            Interlocked.Increment(ref _registrations);
             cancellationToken.Register(() => done.TrySetCanceled(cancellationToken));
             return done.Task;
         }

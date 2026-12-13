@@ -176,7 +176,7 @@ internal sealed class OneDriveSignInTracker(
         }
         // The lock is released before the worker re-resolves its configuration, so an activated cycle can start.
         if (connected)
-            worker.ConnectionChanged(CompanionRuntimeConfiguration.HasOneDriveConnection(paths));
+            worker.ConnectionChanged();
         lock (_gate)
         {
             _current = result;

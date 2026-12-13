@@ -97,9 +97,10 @@ browser overview and recent-crafts pages at `/` and `/history`. It
 [synchronizes automatically](../../docs/companion/synchronization.md#automatic-synchronization-c10)
 with one destination: after `sync onedrive login`, or once enabled with
 `sync onedrive enable` or `sync directory enable <PATH>`. Standalone `sync ... run`
-still needs exclusive database ownership, so stop `serve` first. It does **not**
-provide synchronization status or controls in the API or web UI (C11/C12), the
-complete C12 analytics dashboard, restoration into WoW (C09), or OS service
+still needs exclusive database ownership, so stop `serve` first. Synchronization
+status, preferences, run-now and OneDrive sign-in are available through the
+[HTTP API](../../docs/companion/api.md#synchronization) (C11). It does **not**
+provide them in the web UI (C12), the complete C12 analytics dashboard, restoration into WoW (C09), or OS service
 installation and desktop integration (C13). Aggregate-only history cannot be recovered as individual crafts.
 
 Imports may include locally sensitive character/account information. Avoid sharing raw SavedVariables or diagnostic logs.

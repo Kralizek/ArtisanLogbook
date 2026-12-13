@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text;
 
 using ArtisanLogbook.RemoteStorage;
 using ArtisanLogbook.RemoteStorage.OneDrive;
@@ -83,6 +84,25 @@ internal sealed class SynchronizationDestinations(ApplicationPaths paths, OneDri
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             return "unreadable";
+        }
+    }
+
+    /// <summary>
+    /// A private identity of the connected OneDrive location (application, account, drive and app folder), or null when
+    /// none is connected or it is unreadable. Reauthenticating the same location keeps it; connecting a different one
+    /// changes it. It is a hash and stays in memory: it is never persisted, logged or exposed.
+    /// </summary>
+    public string? ConnectionIdentity()
+    {
+        try
+        {
+            return oneDrive.Connections(paths).Load() is { } connection
+                ? Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(connection.LocationIdentity)))
+                : null;
+        }
+        catch (Exception exception) when (exception is InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            return null;
         }
     }
 

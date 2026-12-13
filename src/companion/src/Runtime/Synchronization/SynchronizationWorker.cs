@@ -39,15 +39,17 @@ internal sealed class SynchronizationWorker(
     IHostApplicationLifetime lifetime,
     ILogger<SynchronizationWorker> logger) : IHostedService, IDisposable
 {
+    private const int MaximumRememberedDeadlines = 16;
+
     private readonly object _gate = new();
     private readonly CancellationTokenSource _stopping = new();
     private SynchronizationSettings? _saved = configuration.PersistedPreferences?.Synchronization;
-    private bool _connected = configuration.OneDriveConnected;
+    private readonly Dictionary<string, DateTimeOffset> _deadlines = new(StringComparer.Ordinal);
+    private string? _connection;
     private long _connectionVersion;
     private EffectiveSynchronizationSettings _settings = configuration.Synchronization;
     private long _generation;
     private SynchronizationSchedule? _schedule;
-    private (string Destination, DateTimeOffset Until)? _providerDeadline;
     private TaskCompletionSource _wake = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private CancellationTokenRegistration _started;
     private CancellationTokenRegistration _stoppingRegistration;
@@ -66,8 +68,16 @@ internal sealed class SynchronizationWorker(
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
+        string? connection = destinations.ConnectionIdentity();
         lock (_gate)
+        {
+            if (connection is not null == configuration.OneDriveConnected)
+                _connection = connection;
+            else
+                // The connection changed after the configuration was resolved; nothing runs yet, so nothing is superseded.
+                Reconfigure(_saved, connection);
             Publish();
+        }
         _started = lifetime.ApplicationStarted.Register(Begin);
         _stoppingRegistration = lifetime.ApplicationStopping.Register(BeginStopping);
         return Task.CompletedTask;
@@ -95,18 +105,21 @@ internal sealed class SynchronizationWorker(
     {
         Change change;
         lock (_gate)
-            change = Reconfigure(saved, _connected);
+            change = Reconfigure(saved, _connection);
         Finish(change);
     }
 
-    /// <summary>Reports that the OneDrive connection was saved or removed, so the effective default is re-resolved.</summary>
-    public void ConnectionChanged(bool connected)
+    /// <summary>
+    /// Reports that the OneDrive connection was saved or removed, so the effective default and the destination identity
+    /// are re-resolved. It reads the connection under the gate so concurrent reports apply in order.
+    /// </summary>
+    public void ConnectionChanged()
     {
         Change change;
         lock (_gate)
         {
             _connectionVersion++;
-            change = Reconfigure(_saved, connected);
+            change = Reconfigure(_saved, destinations.ConnectionIdentity());
             // A new connection may resolve an authentication or configuration hold; the loop compares the stamp now.
             _wake.TrySetResult();
         }
@@ -177,8 +190,36 @@ internal sealed class SynchronizationWorker(
 
     private static bool Active(EffectiveSynchronizationSettings settings) => settings.Enabled && settings.Provider is not null;
 
-    private static string? Destination(EffectiveSynchronizationSettings settings) =>
-        settings.Provider is { } provider ? $"{provider}:{settings.Directory}" : null;
+    /// <summary>
+    /// The private scheduling identity of a destination: the directory, or the hashed OneDrive location binding. Failures,
+    /// holds, provider deadlines and progress belong to it. It is kept in memory only and never logged or exposed.
+    /// </summary>
+    private static string? Destination(EffectiveSynchronizationSettings settings, string? connection) => settings.Provider switch
+    {
+        SynchronizationProvider.Directory => $"directory:{settings.Directory}",
+        SynchronizationProvider.OneDrive => $"onedrive:{connection ?? "none"}",
+        _ => null
+    };
+
+    /// <summary>
+    /// Remembers a provider deadline for a destination, so switching away and back, disabling and re-enabling, or a
+    /// superseded attempt cannot bypass it. Expired entries are dropped and the map is bounded.
+    /// </summary>
+    private void RememberDeadline(string destination, DateTimeOffset until, DateTimeOffset now)
+    {
+        foreach (string expired in _deadlines.Where(entry => entry.Value <= now).Select(entry => entry.Key).ToList())
+            _deadlines.Remove(expired);
+        if (until <= now)
+            return;
+        if (_deadlines.TryGetValue(destination, out DateTimeOffset existing) && existing >= until)
+            return;
+        _deadlines[destination] = until;
+        if (_deadlines.Count > MaximumRememberedDeadlines)
+            _deadlines.Remove(_deadlines.MinBy(entry => entry.Value).Key);
+    }
+
+    private DateTimeOffset? DeadlineFor(string? destination, DateTimeOffset now) =>
+        destination is not null && _deadlines.TryGetValue(destination, out DateTimeOffset until) && until > now ? until : null;
 
     private SynchronizationSchedule EnsureSchedule()
     {
@@ -194,20 +235,23 @@ internal sealed class SynchronizationWorker(
     /// Resolves and applies a new configuration under the gate. Returns the new effective settings when whether or where
     /// synchronization runs changed (for logging), and the superseded cycle that the caller cancels after the gate.
     /// </summary>
-    private Change Reconfigure(SynchronizationSettings? saved, bool connected)
+    private Change Reconfigure(SynchronizationSettings? saved, string? connection)
     {
         EffectiveSynchronizationSettings previous = _settings;
-        EffectiveSynchronizationSettings next = EffectiveSynchronizationSettings.Resolve(saved, connected,
+        string? previousConnection = _connection;
+        EffectiveSynchronizationSettings next = EffectiveSynchronizationSettings.Resolve(saved, connection is not null,
             configuration.InvocationOverrides.Synchronization, configuration.InvocationOverrides.SynchronizationIntervalSeconds);
-        bool same = Equals(saved, _saved) && connected == _connected;
+        string? previousDestination = Destination(previous, previousConnection);
+        string? nextDestination = Destination(next, connection);
+        bool same = Equals(saved, _saved) && string.Equals(connection, previousConnection, StringComparison.Ordinal);
         _saved = saved;
-        _connected = connected;
+        _connection = connection;
         if (same && next == previous)
             return default;
         _settings = next;
         _generation++;
 
-        bool destinationChanged = Destination(previous) != Destination(next);
+        bool destinationChanged = !string.Equals(previousDestination, nextDestination, StringComparison.Ordinal);
         Cycle? superseded = null;
         if (_cycle is { } cycle && (!Active(next) || destinationChanged))
         {
@@ -220,10 +264,9 @@ internal sealed class SynchronizationWorker(
         {
             if (destinationChanged)
             {
-                if (schedule.RequiredUntil is { } until && Destination(previous) is { } old)
-                    _providerDeadline = (old, until);
-                schedule.Reset(now, _providerDeadline is { } deadline && deadline.Destination == Destination(next)
-                    ? deadline.Until : null);
+                if (schedule.RequiredUntil is { } until && previousDestination is not null)
+                    RememberDeadline(previousDestination, until, now);
+                schedule.Reset(now, DeadlineFor(nextDestination, now));
                 _outcome = SynchronizationState.Waiting;
                 _problem = SynchronizationProblem.None;
                 _heldStamp = null;
@@ -267,7 +310,6 @@ internal sealed class SynchronizationWorker(
             Source = settings.Source,
             Interval = TimeSpan.FromSeconds(settings.IntervalSeconds),
             TargetBatchMebibytes = settings.TargetBatchMebibytes,
-            SavedPreferences = _saved,
             EnabledOverridden = configuration.InvocationOverrides.Synchronization.HasValue,
             IntervalOverridden = configuration.InvocationOverrides.SynchronizationIntervalSeconds.HasValue,
             ConfigurationGeneration = _generation,
@@ -361,11 +403,11 @@ internal sealed class SynchronizationWorker(
         long version;
         lock (_gate)
             version = _connectionVersion;
-        bool connected = CompanionRuntimeConfiguration.HasOneDriveConnection(paths);
+        string? connection = destinations.ConnectionIdentity();
         Change change = default;
         lock (_gate)
-            if (version == _connectionVersion && connected != _connected)
-                change = Reconfigure(_saved, connected);
+            if (version == _connectionVersion && !string.Equals(connection, _connection, StringComparison.Ordinal))
+                change = Reconfigure(_saved, connection);
         Finish(change);
     }
 
@@ -422,10 +464,12 @@ internal sealed class SynchronizationWorker(
         {
             token.ThrowIfCancellationRequested();
             settings = _settings;
-            if (!Active(settings))
+            // Eligibility is rechecked at admission: a reconfiguration after the loop read the deadline (a restored
+            // provider deadline, for example) must not let this cycle start early.
+            if (!Active(settings) || clock.Now < EnsureSchedule().NextAttempt)
                 return;
             _schedule!.Begin();
-            cycle = _cycle = new(CancellationTokenSource.CreateLinkedTokenSource(token));
+            cycle = _cycle = new(CancellationTokenSource.CreateLinkedTokenSource(token), Destination(settings, _connection));
             DateTimeOffset started = clock.Now;
             Publish(current => current with { LastAttemptAt = started });
         }
@@ -461,9 +505,22 @@ internal sealed class SynchronizationWorker(
                 else
                     using (held)
                     {
+                        // A connection saved or removed outside this host since the last poll is applied first, under
+                        // the lock, so the attempt never runs against a destination the worker does not know.
+                        string? connection = destinations.ConnectionIdentity();
+                        Change change = default;
+                        lock (_gate)
+                            if (!string.Equals(connection, _connection, StringComparison.Ordinal))
+                            {
+                                _connectionVersion++;
+                                change = Reconfigure(_saved, connection);
+                            }
+                        Finish(change);
                         try
                         {
-                            attempt = await AttemptAsync(settings, held, cycle.Token).ConfigureAwait(false);
+                            attempt = cycle.Superseded
+                                ? new(SynchronizationProblem.None, null, null)
+                                : await AttemptAsync(settings, held, cycle.Token).ConfigureAwait(false);
                         }
                         catch (OperationCanceledException) when (!token.IsCancellationRequested && cycle.Superseded)
                         {
@@ -530,10 +587,18 @@ internal sealed class SynchronizationWorker(
         {
             _cycle = null;
             SynchronizationSchedule schedule = _schedule!;
+            // A provider deadline belongs to the destination the attempt used, whatever the configuration is now.
+            DateTimeOffset? required = now + attempt.RetryAfter;
+            if (required is { } until && cycle.Destination is { } destination)
+                RememberDeadline(destination, until, now);
             if (cycle.Superseded)
             {
-                // The configuration this cycle ran for no longer applies: newer state is never overwritten.
+                // The configuration this cycle ran for no longer applies: newer state is never overwritten, but its
+                // provider deadline still governs the same destination if it is current again.
                 schedule.Superseded(now);
+                if (required is { } deadline
+                    && string.Equals(cycle.Destination, Destination(_settings, _connection), StringComparison.Ordinal))
+                    schedule.Require(deadline);
                 Publish(current => current with
                 {
                     LastOutcome = SynchronizationAttemptOutcome.Superseded,
@@ -709,13 +774,16 @@ internal sealed class SynchronizationWorker(
     /// One running cycle. It is marked superseded under the worker gate, which makes its completion deterministic, and
     /// cancelled afterwards outside the gate so storage access stops cooperatively.
     /// </summary>
-    private sealed class Cycle(CancellationTokenSource cancellation) : IDisposable
+    private sealed class Cycle(CancellationTokenSource cancellation, string? destination) : IDisposable
     {
         private readonly object _gate = new();
         private bool _disposed;
         private volatile bool _superseded;
 
         public CancellationToken Token { get; } = cancellation.Token;
+
+        /// <summary>The private identity of the destination this cycle was admitted for.</summary>
+        public string? Destination { get; } = destination;
         public bool Superseded => _superseded;
 
         public void Supersede() => _superseded = true;

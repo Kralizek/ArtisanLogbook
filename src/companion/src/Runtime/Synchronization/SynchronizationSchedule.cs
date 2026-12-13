@@ -164,6 +164,20 @@ internal sealed class SynchronizationSchedule(SynchronizationSchedulePolicy poli
     }
 
     /// <summary>
+    /// Applies a provider deadline that an attempt for this destination reported after it was superseded, so a newer
+    /// configuration for the same destination can never start before it.
+    /// </summary>
+    public void Require(DateTimeOffset until)
+    {
+        if (RequiredUntil is not { } required || until > required)
+            RequiredUntil = until;
+        if (_notBefore < until)
+            _notBefore = until;
+        if (_periodicDue < _notBefore)
+            _periodicDue = _notBefore;
+    }
+
+    /// <summary>
     /// The destination changed: failures, backoff and holds of the previous destination no longer apply. Minimum
     /// spacing still does, and so does a provider deadline the caller keeps because the destination is the same one.
     /// </summary>

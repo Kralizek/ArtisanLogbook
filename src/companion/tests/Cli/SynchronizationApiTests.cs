@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -535,6 +536,258 @@ public sealed partial class AutomaticSynchronizationTests
         Assert.That((current.State, current.Enabled, current.ConfigurationGeneration),
             Is.EqualTo((SynchronizationState.Waiting, true, before.GetProperty("configurationGeneration").GetInt64())));
         Assert.That(Saved(a)!.Enabled, Is.True);
+    }
+
+    [Test]
+    public async Task ProviderDeadlinesFollowTheirDestinationAcrossSwitchesAndDisabling()
+    {
+        ApplicationPaths a = Installation("a");
+        Seed(a, Craft("a-1"));
+        Assert.That((await Run(a, "sync", "onedrive", "login", "--client-id", _identity.ClientId)).Exit, Is.EqualTo(ExitCodes.Success));
+        Enable(a, new() { Enabled = true, Provider = SynchronizationProvider.OneDrive, Directory = _shared });
+        _graph.Intercept = _ => FakeGraph.Error(HttpStatusCode.TooManyRequests, "activityLimitReached", TimeSpan.FromMinutes(20));
+        await using WebApplication app = Host(a);
+        await app.StartAsync();
+        using HttpClient http = Api(app);
+        SynchronizationRuntimeSnapshot throttled = await CycleAsync(app);
+        Assert.That(throttled.State, Is.EqualTo(SynchronizationState.Backoff));
+        DateTimeOffset deadline = throttled.LastAttemptAt!.Value + TimeSpan.FromMinutes(20);
+        _graph.Intercept = null;
+
+        // Another destination is not governed by OneDrive's deadline, and synchronizes meanwhile.
+        JsonElement directory = await Put(http, true, "Directory");
+        Assert.That(directory.GetProperty("nextAttemptAt").GetDateTimeOffset(), Is.LessThan(deadline));
+        Assert.That((await CycleAsync(app)).State, Is.EqualTo(SynchronizationState.Waiting));
+
+        // Disabling and re-enabling OneDrive, or switching back to it, cannot bypass its deadline.
+        Assert.That((await Put(http, false, "OneDrive")).GetProperty("state").GetString(), Is.EqualTo("Disabled"));
+        JsonElement back = await Put(http, true, "OneDrive");
+        Assert.That((back.GetProperty("state").GetString(), back.GetProperty("nextAttemptAt").GetDateTimeOffset()),
+            Is.EqualTo(("Waiting", deadline)));
+        (HttpStatusCode code, _, JsonElement run) = await Send(http, HttpMethod.Post, StatusPath + "/run", "{}");
+        Assert.That((code, run.GetProperty("nextAttemptAt").GetDateTimeOffset()), Is.EqualTo((HttpStatusCode.Accepted, deadline)));
+        SynchronizationRuntimeSnapshot resumed = await CycleAsync(app);
+        Assert.That((resumed.State, resumed.LastAttemptAt), Is.EqualTo((SynchronizationState.Waiting, (DateTimeOffset?)deadline)));
+    }
+
+    [Test]
+    public async Task AReconfigurationBeforeAdmissionCannotStartACycleBeforeAProviderDeadline()
+    {
+        ApplicationPaths a = Installation("a");
+        Seed(a, Craft("a-1"));
+        Assert.That((await Run(a, "sync", "onedrive", "login", "--client-id", _identity.ClientId)).Exit, Is.EqualTo(ExitCodes.Success));
+        Enable(a, new() { Enabled = true, Provider = SynchronizationProvider.OneDrive, Directory = _shared });
+        _graph.Intercept = _ => FakeGraph.Error(HttpStatusCode.TooManyRequests, "activityLimitReached", TimeSpan.FromMinutes(20));
+        await using WebApplication app = Host(a);
+        await app.StartAsync();
+        using HttpClient http = Api(app);
+        SynchronizationRuntimeSnapshot throttled = await CycleAsync(app);
+        DateTimeOffset deadline = throttled.LastAttemptAt!.Value + TimeSpan.FromMinutes(20);
+        _graph.Intercept = null;
+
+        int registrations = _clock.Registrations;
+        DateTimeOffset due = (await Put(http, true, "Directory")).GetProperty("nextAttemptAt").GetDateTimeOffset();
+        await _clock.WaitForRegistrationAsync(registrations, _timeout.Token);
+        SynchronizationRuntimeSnapshot before = Status(app).Current;
+
+        // The scheduler reads the directory's due time, then OneDrive becomes current before it admits the cycle.
+        SynchronizationWorker worker = app.Services.GetRequiredService<SynchronizationWorker>();
+        SynchronizationSettings oneDrive = Saved(a)! with { Provider = SynchronizationProvider.OneDrive };
+        _clock.OnNextRead(() => worker.Apply(oneDrive));
+        registrations = _clock.Registrations;
+        _clock.AdvanceTo(due);
+        await _clock.WaitForRegistrationAsync(registrations, _timeout.Token);
+
+        SynchronizationRuntimeSnapshot after = Status(app).Current;
+        Assert.That((after.Provider, after.Attempts, after.LastAttemptAt, after.NextAttemptAt),
+            Is.EqualTo(((SynchronizationProvider?)SynchronizationProvider.OneDrive, before.Attempts, before.LastAttemptAt,
+                (DateTimeOffset?)deadline)), "Eligibility is rechecked when the cycle is admitted.");
+    }
+
+    [Test]
+    public async Task ASupersededAttemptKeepsTheProviderDeadlineItReceived()
+    {
+        ApplicationPaths a = Installation("a");
+        Seed(a, Craft("a-1"));
+        Assert.That((await Run(a, "sync", "onedrive", "login", "--client-id", _identity.ClientId)).Exit, Is.EqualTo(ExitCodes.Success));
+        Enable(a, new() { Enabled = true, Provider = SynchronizationProvider.OneDrive, Directory = _shared });
+        ThrottlingHandler throttling = new(_graph, TimeSpan.FromMinutes(20));
+        await using WebApplication app = Host(a, Environment(a, () => new HttpClient(throttling, disposeHandler: false)));
+        await app.StartAsync();
+        using HttpClient http = Api(app);
+        SynchronizationRuntimeSnapshot waiting = await Status(app).WaitForAsync(snapshot => snapshot.NextAttemptAt is not null, _timeout.Token);
+        _clock.AdvanceTo(waiting.NextAttemptAt!.Value);
+        await throttling.Entered.Task.WaitAsync(_timeout.Token);
+
+        // Away and back while the request is in flight: the cycle is superseded, but OneDrive is current again.
+        await Put(http, true, "Directory");
+        await Put(http, true, "OneDrive");
+        DateTimeOffset received = _clock.Now;
+        throttling.Release.TrySetResult();
+        SynchronizationRuntimeSnapshot superseded = await Status(app).WaitForAsync(
+            snapshot => snapshot.LastOutcome is not null && snapshot.State != SynchronizationState.Running, _timeout.Token);
+        Assert.That((superseded.LastOutcome, superseded.ConsecutiveFailures, superseded.NextAttemptAt),
+            Is.EqualTo(((SynchronizationAttemptOutcome?)SynchronizationAttemptOutcome.Superseded, 0,
+                (DateTimeOffset?)(received + TimeSpan.FromMinutes(20)))));
+        (_, _, JsonElement run) = await Send(http, HttpMethod.Post, StatusPath + "/run", "{}");
+        Assert.That(run.GetProperty("nextAttemptAt").GetDateTimeOffset(), Is.EqualTo(received + TimeSpan.FromMinutes(20)));
+    }
+
+    [Test]
+    public async Task ReauthenticationKeepsTheDestinationButAnotherAccountStartsFresh()
+    {
+        ApplicationPaths a = Installation("a");
+        Seed(a, Craft("a-1"));
+        Assert.That((await Run(a, "sync", "onedrive", "login", "--client-id", _identity.ClientId)).Exit, Is.EqualTo(ExitCodes.Success));
+        CapturingLoggerProvider logs = new();
+        await using WebApplication app = Host(a, logs: logs);
+        await app.StartAsync();
+        using HttpClient http = Api(app);
+        Assert.That((await CycleAsync(app)).Progress, Is.Not.Null);
+        _graph.Intercept = _ => FakeGraph.Error(HttpStatusCode.TooManyRequests, "activityLimitReached", TimeSpan.FromMinutes(20));
+        Assert.That((await Send(http, HttpMethod.Post, StatusPath + "/run", "{}")).Code, Is.EqualTo(HttpStatusCode.Accepted));
+        SynchronizationRuntimeSnapshot throttled = await CycleAsync(app);
+        Assert.That(throttled.State, Is.EqualTo(SynchronizationState.Backoff));
+        DateTimeOffset deadline = throttled.LastAttemptAt!.Value + TimeSpan.FromMinutes(20);
+        _graph.Intercept = null;
+
+        // Signing in again to the same account, drive and app folder keeps the destination and its deadline.
+        Assert.That((await Send(http, HttpMethod.Post, SignInPath, "{}")).Code, Is.EqualTo(HttpStatusCode.Accepted));
+        Assert.That((await SignInFinished(http)).Json.GetProperty("signIn").GetProperty("state").GetString(), Is.EqualTo("Succeeded"));
+        JsonElement same = (await Send(http, HttpMethod.Get, StatusPath)).Json;
+        Assert.That((same.GetProperty("state").GetString(), same.GetProperty("consecutiveFailures").GetInt32(),
+            same.GetProperty("nextAttemptAt").GetDateTimeOffset(), same.GetProperty("progress").ValueKind),
+            Is.EqualTo(("Backoff", 1, deadline, JsonValueKind.Object)));
+
+        // A deliberately connected different account is a new destination: nothing of the old one governs it.
+        Assert.That((await Send(http, HttpMethod.Delete, OneDrivePath)).Code, Is.EqualTo(HttpStatusCode.OK));
+        _identity.UserObjectId = "00000000-0000-0000-aaaa-000000000002";
+        _identity.Username = "someone-else@example.test";
+        Assert.That((await Send(http, HttpMethod.Post, SignInPath, "{}")).Code, Is.EqualTo(HttpStatusCode.Accepted));
+        Assert.That((await SignInFinished(http)).Json.GetProperty("signIn").GetProperty("state").GetString(), Is.EqualTo("Succeeded"));
+        (_, string body, JsonElement other) = await Send(http, HttpMethod.Get, StatusPath);
+        Assert.That((other.GetProperty("state").GetString(), other.GetProperty("problem").ValueKind,
+            other.GetProperty("consecutiveFailures").GetInt32(), other.GetProperty("progress").ValueKind),
+            Is.EqualTo(("Waiting", JsonValueKind.Null, 0, JsonValueKind.Null)));
+        Assert.That(other.GetProperty("nextAttemptAt").GetDateTimeOffset(), Is.LessThan(deadline));
+        SynchronizationRuntimeSnapshot fresh = await CycleAsync(app);
+        Assert.That((fresh.State, fresh.LastAttemptAt < deadline), Is.EqualTo((SynchronizationState.Waiting, true)));
+        Assert.That(fresh.Progress, Is.Not.Null, "Progress is reported again once the new destination was synchronized.");
+        Assert.Multiple(() =>
+        {
+            foreach (string secret in new[] { _identity.UserObjectId, "00000000-0000-0000-aaaa-000000000001", _identity.Username })
+            {
+                Assert.That(body, Does.Not.Contain(secret));
+                Assert.That(logs.Entries.Select(entry => entry.Message), Has.None.Contains(secret));
+            }
+        });
+    }
+
+    [Test]
+    public async Task ExternalPreferenceChangesAreReportedWithTheirRevisionAndProtectedFromStaleUpdates()
+    {
+        ApplicationPaths a = Installation("a");
+        EnableDirectory(a);
+        await using WebApplication app = Host(a);
+        await app.StartAsync();
+        using HttpClient http = Api(app);
+        JsonElement before = (await Send(http, HttpMethod.Get, StatusPath)).Json;
+        string stale = before.GetProperty("revision").GetString()!;
+
+        Assert.That((await Run(a, "sync", "disable")).Exit, Is.EqualTo(ExitCodes.Success));
+        JsonElement external = (await Send(http, HttpMethod.Get, StatusPath)).Json;
+        Assert.That(external.GetProperty("revision").GetString(), Is.Not.EqualTo(stale));
+        Assert.That(external.GetProperty("preferences").GetProperty("enabled").GetBoolean(), Is.False,
+            "The persisted preferences come from the same snapshot as the revision.");
+        Assert.That((external.GetProperty("enabled").GetBoolean(), external.GetProperty("state").GetString(),
+            external.GetProperty("configurationGeneration").GetInt64()),
+            Is.EqualTo((true, "Waiting", before.GetProperty("configurationGeneration").GetInt64())),
+            "CLI changes are not hot-reloaded into the running host.");
+
+        (HttpStatusCode code, _, JsonElement conflict) = await Send(http, HttpMethod.Put, StatusPath,
+            Preferences(stale, true, "Directory", 900, 32));
+        Assert.That((code, conflict.GetProperty("code").GetString()), Is.EqualTo((HttpStatusCode.Conflict, "settings-conflict")));
+        Assert.That(Saved(a)!.Enabled, Is.False, "The external change is never overwritten by a stale client.");
+
+        (code, _, JsonElement applied) = await Send(http, HttpMethod.Put, StatusPath,
+            Preferences(external.GetProperty("revision").GetString()!, false, "Directory", 900, 32));
+        Assert.That((code, applied.GetProperty("state").GetString(), applied.GetProperty("preferences").GetProperty("intervalSeconds").GetInt32()),
+            Is.EqualTo((HttpStatusCode.OK, "Disabled", 900)));
+        Assert.That(new CompanionSettingsStore(a).Load().Settings!.Monitoring.Enabled, Is.False, "Other settings are kept.");
+    }
+
+    [Test]
+    public async Task ConcurrentReadsAlwaysPairPreferencesWithTheirRevision()
+    {
+        ApplicationPaths a = Installation("a");
+        EnableDirectory(a);
+        await using WebApplication app = Host(a);
+        await app.StartAsync();
+        using HttpClient http = Api(app);
+        ConcurrentBag<(string Revision, int Interval)> observed = [];
+        using CancellationTokenSource done = new();
+
+        async Task ReadAsync()
+        {
+            while (!done.IsCancellationRequested)
+            {
+                JsonElement status = (await Send(http, HttpMethod.Get, StatusPath)).Json;
+                observed.Add((status.GetProperty("revision").GetString()!,
+                    status.GetProperty("preferences").GetProperty("intervalSeconds").GetInt32()));
+            }
+        }
+
+        Task[] readers = [.. Enumerable.Range(0, 4).Select(_ => Task.Run(ReadAsync))];
+        Dictionary<string, int> written = [];
+        string revision = (await Send(http, HttpMethod.Get, StatusPath)).Json.GetProperty("revision").GetString()!;
+        written[revision] = SynchronizationSettings.DefaultIntervalSeconds;
+        for (int i = 0; i < 20; i++)
+        {
+            int interval = 60 + i;
+            (HttpStatusCode code, _, JsonElement updated) = await Send(http, HttpMethod.Put, StatusPath,
+                Preferences(revision, true, "Directory", interval, 32));
+            Assert.That(code, Is.EqualTo(HttpStatusCode.OK));
+            revision = updated.GetProperty("revision").GetString()!;
+            written[revision] = interval;
+        }
+        await done.CancelAsync();
+        await Task.WhenAll(readers);
+
+        Assert.That(observed, Is.Not.Empty);
+        Assert.That(observed.Where(pair => !written.TryGetValue(pair.Revision, out int interval) || interval != pair.Interval),
+            Is.Empty, "Every response pairs a revision with the preferences it identifies.");
+        Assert.That(Status(app).Current.Interval, Is.EqualTo(TimeSpan.FromSeconds(79)));
+    }
+
+    private async Task<JsonElement> Put(HttpClient http, bool? enabled, string? provider)
+    {
+        string revision = (await Send(http, HttpMethod.Get, StatusPath)).Json.GetProperty("revision").GetString()!;
+        (HttpStatusCode code, string body, JsonElement status) = await Send(http, HttpMethod.Put, StatusPath,
+            Preferences(revision, enabled, provider, SynchronizationSettings.DefaultIntervalSeconds,
+                SynchronizationSettings.DefaultTargetBatchMebibytes));
+        Assert.That(code, Is.EqualTo(HttpStatusCode.OK), body);
+        return status;
+    }
+
+    /// <summary>Holds the first upload, ignoring cancellation, then answers it with a provider deadline.</summary>
+    private sealed class ThrottlingHandler(HttpMessageHandler inner, TimeSpan retryAfter) : HttpMessageHandler
+    {
+        private readonly HttpMessageInvoker _inner = new(inner, disposeHandler: false);
+        private int _held;
+
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.Method == HttpMethod.Put && Interlocked.Exchange(ref _held, 1) == 0)
+            {
+                Entered.TrySetResult();
+                await Release.Task;
+                return FakeGraph.Error(HttpStatusCode.TooManyRequests, "activityLimitReached", retryAfter);
+            }
+            return await _inner.SendAsync(request, cancellationToken);
+        }
     }
 
     private static HttpClient Api(WebApplication app) =>

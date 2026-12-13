@@ -1683,7 +1683,10 @@ components:
           allOf:
             - $ref: "#/components/schemas/SynchronizationPreferences"
           nullable: true
-          description: Saved preferences; null when none were saved.
+          description: >-
+            Persisted preferences, read from the same settings snapshot as `revision`; null when none were saved or
+            the settings file cannot be read. They can differ from the effective values: changes saved with the CLI
+            while the Companion runs are not applied until it restarts or the next update.
         overrides:
           type: object
           description: True when the corresponding preference is overridden for this invocation.

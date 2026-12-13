@@ -94,9 +94,6 @@ public sealed record SynchronizationRuntimeSnapshot
     public TimeSpan Interval { get; init; } = TimeSpan.FromSeconds(SynchronizationSettings.DefaultIntervalSeconds);
     public int TargetBatchMebibytes { get; init; } = SynchronizationSettings.DefaultTargetBatchMebibytes;
 
-    /// <summary>The saved preferences the running configuration was resolved from; null when none were saved.</summary>
-    public SynchronizationSettings? SavedPreferences { get; init; }
-
     public bool EnabledOverridden { get; init; }
     public bool IntervalOverridden { get; init; }
 

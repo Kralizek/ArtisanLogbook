@@ -29,8 +29,14 @@ public sealed class SynchronizationRequestException(SynchronizationRequestFailur
     public string Code { get; } = code;
 }
 
-/// <summary>The runtime status together with the settings revision that preference updates must present.</summary>
-public sealed record SynchronizationStatusView(SynchronizationRuntimeSnapshot Runtime, string? Revision);
+/// <summary>
+/// The runtime status together with the persisted preferences and the settings revision that preference updates must
+/// present, both read from one settings snapshot. The effective runtime settings in <see cref="Runtime"/> are
+/// independent: preference changes made outside the host (by the CLI) are persisted but not applied until a restart or
+/// the next update.
+/// </summary>
+public sealed record SynchronizationStatusView(
+    SynchronizationRuntimeSnapshot Runtime, SynchronizationSettings? Preferences, string? Revision);
 
 public enum OneDriveConnectionState { Connected, NotConnected, Unreadable }
 
@@ -57,7 +63,10 @@ internal sealed class SynchronizationManagement(
     public SynchronizationStatusView Read()
     {
         SettingsLoadResult loaded = settings.Load();
-        return new(status.Current, loaded.CanSave ? Revision(loaded) : null);
+        // Unreadable settings expose neither preferences nor a revision, so nothing stale can be resubmitted.
+        return loaded.CanSave
+            ? new(status.Current, loaded.Settings?.Synchronization, Revision(loaded))
+            : new(status.Current, null, null);
     }
 
     public SynchronizationStatusView Update(string revision, bool? enabled, SynchronizationProvider? provider,
@@ -197,7 +206,7 @@ internal sealed class SynchronizationManagement(
                 logger.LogInformation(CompanionEvents.SynchronizationPreference, "OneDrive was disconnected through the Companion API.");
             }
         }
-        worker.ConnectionChanged(CompanionRuntimeConfiguration.HasOneDriveConnection(paths));
+        worker.ConnectionChanged();
         return ReadConnection();
     }
 
