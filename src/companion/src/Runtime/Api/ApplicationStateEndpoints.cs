@@ -88,47 +88,21 @@ internal static class ApplicationStateApiMapping
         ApiMapping.Problem(StatusCodes.Status503ServiceUnavailable, "application-state-unavailable",
             "Application-state persistence is unavailable or the Companion is stopping.");
 
-    public static JsonHttpResult<Problem> Response(Problem problem, int statusCode) =>
-        TypedResults.Json(problem, contentType: "application/problem+json", statusCode: statusCode);
-
-    public static JsonHttpResult<Problem> InvalidRequestResponse(string detail) =>
-        Response(InvalidRequest(detail), StatusCodes.Status400BadRequest);
-
-    public static JsonHttpResult<Problem> MissingInvestigationResponse() =>
-        Response(MissingInvestigation(), StatusCodes.Status404NotFound);
-
-    public static JsonHttpResult<Problem> RevisionConflictResponse() =>
-        Response(RevisionConflict(), StatusCodes.Status409Conflict);
-
-    public static JsonHttpResult<Problem> UnavailableResponse() =>
-        Response(Unavailable(), StatusCodes.Status503ServiceUnavailable);
-
-    public static Results<T1, T2, IResult> AsResult<T1, T2>(JsonHttpResult<Problem> result)
-        where T1 : IResult where T2 : IResult => result;
-
-    public static Results<T1, T2, T3, IResult> AsResult<T1, T2, T3>(JsonHttpResult<Problem> result)
-        where T1 : IResult where T2 : IResult where T3 : IResult =>
-        result;
-
-    public static Results<T1, T2, T3, T4, IResult> AsResult<T1, T2, T3, T4>(JsonHttpResult<Problem> result)
-        where T1 : IResult where T2 : IResult where T3 : IResult where T4 : IResult =>
-        result;
-
     public static void LogPersistenceFailure(ILogger logger, Exception exception) =>
         logger.LogWarning("Application-state persistence failed ({ExceptionType}).", exception.GetType().Name);
 }
 
 internal sealed class GetGameContextMetadataEndpoint : GetGameContextMetadataEndpointBase
 {
-    public override Task<Results<Ok<GameContextMetadata>, BadRequest, IResult>> HandleAsync(
+    public override Task<Results<Ok<GameContextMetadata>, BadRequestProblem, Status503Problem>> HandleAsync(
         string context, CancellationToken cancellationToken)
     {
         if (!GameContextRouteResolver.TryResolve(context, out ResolvedGameContext? resolved))
-            return Task.FromResult(ApplicationStateApiMapping.AsResult<Ok<GameContextMetadata>, BadRequest>(
-                ApplicationStateApiMapping.InvalidRequestResponse(
+            return Task.FromResult<Results<Ok<GameContextMetadata>, BadRequestProblem, Status503Problem>>(
+                new BadRequestProblem(ApplicationStateApiMapping.InvalidRequest(
                     "The game context identifier or route alias is invalid.")));
 
-        return Task.FromResult<Results<Ok<GameContextMetadata>, BadRequest, IResult>>(
+        return Task.FromResult<Results<Ok<GameContextMetadata>, BadRequestProblem, Status503Problem>>(
             TypedResults.Ok(ApplicationStateApiMapping.Map(resolved!)));
     }
 }
@@ -136,12 +110,12 @@ internal sealed class GetGameContextMetadataEndpoint : GetGameContextMetadataEnd
 internal sealed class GetEntityPreferencesEndpoint(
     ApplicationStateStore store, ILogger<GetEntityPreferencesEndpoint> logger) : GetEntityPreferencesEndpointBase
 {
-    public override async Task<Results<Ok<EntityPreferenceList>, BadRequest, IResult>> HandleAsync(
+    public override async Task<Results<Ok<EntityPreferenceList>, BadRequestProblem, Status503Problem>> HandleAsync(
         string context, CancellationToken cancellationToken)
     {
         if (!ApplicationStateApiMapping.TryContext(context, out DomainGameContext? gameContext))
-            return ApplicationStateApiMapping.AsResult<Ok<EntityPreferenceList>, BadRequest>(
-                ApplicationStateApiMapping.InvalidRequestResponse("The game context identifier or route alias is invalid."));
+            return new BadRequestProblem(
+                ApplicationStateApiMapping.InvalidRequest("The game context identifier or route alias is invalid."));
         try
         {
             IReadOnlyList<StoredEntityPreference> preferences =
@@ -154,13 +128,11 @@ internal sealed class GetEntityPreferencesEndpoint(
         catch (ApplicationStatePersistenceException exception)
         {
             ApplicationStateApiMapping.LogPersistenceFailure(logger, exception);
-            return ApplicationStateApiMapping.AsResult<Ok<EntityPreferenceList>, BadRequest>(
-                ApplicationStateApiMapping.UnavailableResponse());
+            return new Status503Problem(ApplicationStateApiMapping.Unavailable());
         }
         catch (InvalidOperationException)
         {
-            return ApplicationStateApiMapping.AsResult<Ok<EntityPreferenceList>, BadRequest>(
-                ApplicationStateApiMapping.UnavailableResponse());
+            return new Status503Problem(ApplicationStateApiMapping.Unavailable());
         }
     }
 }
@@ -168,13 +140,12 @@ internal sealed class GetEntityPreferencesEndpoint(
 internal sealed class SetEntityPinnedEndpoint(
     ApplicationStateStore store, ILogger<SetEntityPinnedEndpoint> logger) : SetEntityPinnedEndpointBase
 {
-    public override async Task<Results<Ok<ApiEntityPreference>, BadRequest, IResult>> HandleAsync(
+    public override async Task<Results<Ok<ApiEntityPreference>, BadRequestProblem, Status503Problem>> HandleAsync(
         string context, string kind, int id, SetPinnedPreference request, CancellationToken cancellationToken)
     {
         if (!TryKind(context, kind, id, out PreferredEntityKind entityKind,
                 out DomainGameContext? gameContext, out Problem? problem))
-            return ApplicationStateApiMapping.AsResult<Ok<ApiEntityPreference>, BadRequest>(
-                ApplicationStateApiMapping.Response(problem!, StatusCodes.Status400BadRequest));
+            return new BadRequestProblem(problem!);
         try
         {
             StoredEntityPreference preference = await store.SetPinnedAsync(
@@ -184,13 +155,11 @@ internal sealed class SetEntityPinnedEndpoint(
         catch (ApplicationStatePersistenceException exception)
         {
             ApplicationStateApiMapping.LogPersistenceFailure(logger, exception);
-            return ApplicationStateApiMapping.AsResult<Ok<ApiEntityPreference>, BadRequest>(
-                ApplicationStateApiMapping.UnavailableResponse());
+            return new Status503Problem(ApplicationStateApiMapping.Unavailable());
         }
         catch (InvalidOperationException)
         {
-            return ApplicationStateApiMapping.AsResult<Ok<ApiEntityPreference>, BadRequest>(
-                ApplicationStateApiMapping.UnavailableResponse());
+            return new Status503Problem(ApplicationStateApiMapping.Unavailable());
         }
     }
 
@@ -215,13 +184,12 @@ internal sealed class SetEntityPinnedEndpoint(
 internal sealed class SetEntityHiddenEndpoint(
     ApplicationStateStore store, ILogger<SetEntityHiddenEndpoint> logger) : SetEntityHiddenEndpointBase
 {
-    public override async Task<Results<Ok<ApiEntityPreference>, BadRequest, IResult>> HandleAsync(
+    public override async Task<Results<Ok<ApiEntityPreference>, BadRequestProblem, Status503Problem>> HandleAsync(
         string context, string kind, int id, SetHiddenPreference request, CancellationToken cancellationToken)
     {
         if (!SetEntityPinnedEndpoint.TryKind(context, kind, id,
                 out PreferredEntityKind entityKind, out DomainGameContext? gameContext, out Problem? problem))
-            return ApplicationStateApiMapping.AsResult<Ok<ApiEntityPreference>, BadRequest>(
-                ApplicationStateApiMapping.Response(problem!, StatusCodes.Status400BadRequest));
+            return new BadRequestProblem(problem!);
         try
         {
             StoredEntityPreference preference = await store.SetHiddenAsync(
@@ -231,13 +199,11 @@ internal sealed class SetEntityHiddenEndpoint(
         catch (ApplicationStatePersistenceException exception)
         {
             ApplicationStateApiMapping.LogPersistenceFailure(logger, exception);
-            return ApplicationStateApiMapping.AsResult<Ok<ApiEntityPreference>, BadRequest>(
-                ApplicationStateApiMapping.UnavailableResponse());
+            return new Status503Problem(ApplicationStateApiMapping.Unavailable());
         }
         catch (InvalidOperationException)
         {
-            return ApplicationStateApiMapping.AsResult<Ok<ApiEntityPreference>, BadRequest>(
-                ApplicationStateApiMapping.UnavailableResponse());
+            return new Status503Problem(ApplicationStateApiMapping.Unavailable());
         }
     }
 }
@@ -245,13 +211,17 @@ internal sealed class SetEntityHiddenEndpoint(
 internal sealed class ListSavedInvestigationsEndpoint(
     ApplicationStateStore store, ILogger<ListSavedInvestigationsEndpoint> logger) : ListSavedInvestigationsEndpointBase
 {
-    public override async Task<Results<Ok<SavedInvestigationList>, BadRequest, IResult>> HandleAsync(
+    public override async Task<Results<Ok<SavedInvestigationList>, BadRequestProblem, Status503Problem>> HandleAsync(
         CancellationToken cancellationToken) =>
-        await ListAsync(store, logger, context: null, cancellationToken).ConfigureAwait(false);
+        await ListAsync<BadRequestProblem, Status503Problem>(
+            store, logger, context: null, problem => new Status503Problem(problem), cancellationToken).ConfigureAwait(false);
 
-    internal static async Task<Results<Ok<SavedInvestigationList>, BadRequest, IResult>> ListAsync(
+    internal static async Task<Results<Ok<SavedInvestigationList>, TBadRequest, TUnavailable>> ListAsync<TBadRequest, TUnavailable>(
         ApplicationStateStore store, ILogger logger, DomainGameContext? context,
+        Func<Problem, TUnavailable> unavailable,
         CancellationToken cancellationToken)
+        where TBadRequest : IResult
+        where TUnavailable : IResult
     {
         try
         {
@@ -265,13 +235,11 @@ internal sealed class ListSavedInvestigationsEndpoint(
         catch (ApplicationStatePersistenceException exception)
         {
             ApplicationStateApiMapping.LogPersistenceFailure(logger, exception);
-            return ApplicationStateApiMapping.AsResult<Ok<SavedInvestigationList>, BadRequest>(
-                ApplicationStateApiMapping.UnavailableResponse());
+            return unavailable(ApplicationStateApiMapping.Unavailable());
         }
         catch (InvalidOperationException)
         {
-            return ApplicationStateApiMapping.AsResult<Ok<SavedInvestigationList>, BadRequest>(
-                ApplicationStateApiMapping.UnavailableResponse());
+            return unavailable(ApplicationStateApiMapping.Unavailable());
         }
     }
 }
@@ -280,29 +248,28 @@ internal sealed class ListContextSavedInvestigationsEndpoint(
     ApplicationStateStore store, ILogger<ListContextSavedInvestigationsEndpoint> logger)
     : ListContextSavedInvestigationsEndpointBase
 {
-    public override Task<Results<Ok<SavedInvestigationList>, BadRequest, IResult>> HandleAsync(
+    public override Task<Results<Ok<SavedInvestigationList>, BadRequestProblem, Status503Problem>> HandleAsync(
         string context, CancellationToken cancellationToken)
     {
         if (!ApplicationStateApiMapping.TryContext(context, out DomainGameContext? gameContext))
-            return Task.FromResult(
-                ApplicationStateApiMapping.AsResult<Ok<SavedInvestigationList>, BadRequest>(
-                    ApplicationStateApiMapping.InvalidRequestResponse(
-                        "The game context identifier or route alias is invalid.")));
+            return Task.FromResult<Results<Ok<SavedInvestigationList>, BadRequestProblem, Status503Problem>>(
+                new BadRequestProblem(ApplicationStateApiMapping.InvalidRequest(
+                    "The game context identifier or route alias is invalid.")));
 
-        return ListSavedInvestigationsEndpoint.ListAsync(store, logger, gameContext, cancellationToken);
+        return ListSavedInvestigationsEndpoint.ListAsync<BadRequestProblem, Status503Problem>(
+            store, logger, gameContext, problem => new Status503Problem(problem), cancellationToken);
     }
 }
 
 internal sealed class CreateSavedInvestigationEndpoint(
     ApplicationStateStore store, ILogger<CreateSavedInvestigationEndpoint> logger) : CreateSavedInvestigationEndpointBase
 {
-    public override async Task<Results<Created<ApiSavedInvestigation>, BadRequest, IResult>> HandleAsync(
+    public override async Task<Results<Created<ApiSavedInvestigation>, BadRequestProblem, Status503Problem>> HandleAsync(
         string context, CreateSavedInvestigation request, CancellationToken cancellationToken)
     {
         if (!ApplicationStateApiMapping.TryContext(context, out DomainGameContext? gameContext))
-            return ApplicationStateApiMapping.AsResult<Created<ApiSavedInvestigation>, BadRequest>(
-                ApplicationStateApiMapping.InvalidRequestResponse(
-                    "The game context identifier or route alias is invalid."));
+            return new BadRequestProblem(ApplicationStateApiMapping.InvalidRequest(
+                "The game context identifier or route alias is invalid."));
         try
         {
             StoredSavedInvestigation investigation = await store.CreateInvestigationAsync(
@@ -314,26 +281,22 @@ internal sealed class CreateSavedInvestigationEndpoint(
         }
         catch (ArgumentException)
         {
-            return ApplicationStateApiMapping.AsResult<Created<ApiSavedInvestigation>, BadRequest>(
-                ApplicationStateApiMapping.InvalidRequestResponse(
-                    "The saved investigation name or definition is invalid."));
+            return new BadRequestProblem(ApplicationStateApiMapping.InvalidRequest(
+                "The saved investigation name or definition is invalid."));
         }
         catch (JsonException)
         {
-            return ApplicationStateApiMapping.AsResult<Created<ApiSavedInvestigation>, BadRequest>(
-                ApplicationStateApiMapping.InvalidRequestResponse(
-                    "The saved investigation definition is invalid."));
+            return new BadRequestProblem(ApplicationStateApiMapping.InvalidRequest(
+                "The saved investigation definition is invalid."));
         }
         catch (ApplicationStatePersistenceException exception)
         {
             ApplicationStateApiMapping.LogPersistenceFailure(logger, exception);
-            return ApplicationStateApiMapping.AsResult<Created<ApiSavedInvestigation>, BadRequest>(
-                ApplicationStateApiMapping.UnavailableResponse());
+            return new Status503Problem(ApplicationStateApiMapping.Unavailable());
         }
         catch (InvalidOperationException)
         {
-            return ApplicationStateApiMapping.AsResult<Created<ApiSavedInvestigation>, BadRequest>(
-                ApplicationStateApiMapping.UnavailableResponse());
+            return new Status503Problem(ApplicationStateApiMapping.Unavailable());
         }
     }
 }
@@ -341,7 +304,7 @@ internal sealed class CreateSavedInvestigationEndpoint(
 internal sealed class GetSavedInvestigationEndpoint(
     ApplicationStateStore store, ILogger<GetSavedInvestigationEndpoint> logger) : GetSavedInvestigationEndpointBase
 {
-    public override async Task<Results<Ok<ApiSavedInvestigation>, NotFound, IResult>> HandleAsync(
+    public override async Task<Results<Ok<ApiSavedInvestigation>, NotFoundProblem, Status503Problem>> HandleAsync(
         Guid id, CancellationToken cancellationToken)
     {
         try
@@ -349,20 +312,17 @@ internal sealed class GetSavedInvestigationEndpoint(
             StoredSavedInvestigation? investigation = await store.GetInvestigationAsync(id.ToString("D"), cancellationToken)
                 .ConfigureAwait(false);
             if (investigation is null)
-                return ApplicationStateApiMapping.AsResult<Ok<ApiSavedInvestigation>, NotFound>(
-                    ApplicationStateApiMapping.MissingInvestigationResponse());
+                return new NotFoundProblem(ApplicationStateApiMapping.MissingInvestigation());
             return TypedResults.Ok(ApplicationStateApiMapping.Map(investigation));
         }
         catch (ApplicationStatePersistenceException exception)
         {
             ApplicationStateApiMapping.LogPersistenceFailure(logger, exception);
-            return ApplicationStateApiMapping.AsResult<Ok<ApiSavedInvestigation>, NotFound>(
-                ApplicationStateApiMapping.UnavailableResponse());
+            return new Status503Problem(ApplicationStateApiMapping.Unavailable());
         }
         catch (InvalidOperationException)
         {
-            return ApplicationStateApiMapping.AsResult<Ok<ApiSavedInvestigation>, NotFound>(
-                ApplicationStateApiMapping.UnavailableResponse());
+            return new Status503Problem(ApplicationStateApiMapping.Unavailable());
         }
     }
 }
@@ -370,41 +330,35 @@ internal sealed class GetSavedInvestigationEndpoint(
 internal sealed class DeleteSavedInvestigationEndpoint(
     ApplicationStateStore store, ILogger<DeleteSavedInvestigationEndpoint> logger) : DeleteSavedInvestigationEndpointBase
 {
-    public override async Task<Results<NoContent, BadRequest, NotFound, Conflict, IResult>>
+    public override async Task<Results<NoContent, BadRequestProblem, NotFoundProblem, ConflictProblem, Status503Problem>>
         HandleAsync(Guid id, Parameters parameters, CancellationToken cancellationToken)
     {
         if (parameters.Revision <= 0)
-            return ApplicationStateApiMapping.AsResult<NoContent, BadRequest, NotFound, Conflict>(
-                ApplicationStateApiMapping.InvalidRequestResponse("The revision must be positive."));
+            return new BadRequestProblem(ApplicationStateApiMapping.InvalidRequest("The revision must be positive."));
         try
         {
             bool deleted = await store.DeleteInvestigationAsync(id.ToString("D"), parameters.Revision, cancellationToken)
                 .ConfigureAwait(false);
             if (!deleted)
-                return ApplicationStateApiMapping.AsResult<NoContent, BadRequest, NotFound, Conflict>(
-                    ApplicationStateApiMapping.MissingInvestigationResponse());
+                return new NotFoundProblem(ApplicationStateApiMapping.MissingInvestigation());
             return TypedResults.NoContent();
         }
         catch (ArgumentException)
         {
-            return ApplicationStateApiMapping.AsResult<NoContent, BadRequest, NotFound, Conflict>(
-                ApplicationStateApiMapping.InvalidRequestResponse("The saved investigation ID is invalid."));
+            return new BadRequestProblem(ApplicationStateApiMapping.InvalidRequest("The saved investigation ID is invalid."));
         }
         catch (SavedInvestigationRevisionConflictException)
         {
-            return ApplicationStateApiMapping.AsResult<NoContent, BadRequest, NotFound, Conflict>(
-                ApplicationStateApiMapping.RevisionConflictResponse());
+            return new ConflictProblem(ApplicationStateApiMapping.RevisionConflict());
         }
         catch (ApplicationStatePersistenceException exception)
         {
             ApplicationStateApiMapping.LogPersistenceFailure(logger, exception);
-            return ApplicationStateApiMapping.AsResult<NoContent, BadRequest, NotFound, Conflict>(
-                ApplicationStateApiMapping.UnavailableResponse());
+            return new Status503Problem(ApplicationStateApiMapping.Unavailable());
         }
         catch (InvalidOperationException)
         {
-            return ApplicationStateApiMapping.AsResult<NoContent, BadRequest, NotFound, Conflict>(
-                ApplicationStateApiMapping.UnavailableResponse());
+            return new Status503Problem(ApplicationStateApiMapping.Unavailable());
         }
     }
 }
@@ -413,12 +367,11 @@ internal sealed class UpdateSavedInvestigationEndpoint(
     ApplicationStateStore store, ILogger<UpdateSavedInvestigationEndpoint> logger)
     : UpdateSavedInvestigationEndpointBase
 {
-    public override async Task<Results<Ok<ApiSavedInvestigation>, BadRequest, NotFound, Conflict, IResult>>
+    public override async Task<Results<Ok<ApiSavedInvestigation>, BadRequestProblem, NotFoundProblem, ConflictProblem, Status503Problem>>
         HandleAsync(Guid id, UpdateSavedInvestigation request, CancellationToken cancellationToken)
     {
         if (request.Revision <= 0)
-            return ApplicationStateApiMapping.AsResult<Ok<ApiSavedInvestigation>, BadRequest, NotFound, Conflict>(
-                ApplicationStateApiMapping.InvalidRequestResponse("The revision must be positive."));
+            return new BadRequestProblem(ApplicationStateApiMapping.InvalidRequest("The revision must be positive."));
         try
         {
             StoredSavedInvestigation? investigation = await store.UpdateInvestigationAsync(
@@ -426,37 +379,31 @@ internal sealed class UpdateSavedInvestigationEndpoint(
                 JsonSerializer.SerializeToElement(request.Definition), request.Revision, cancellationToken)
                 .ConfigureAwait(false);
             if (investigation is null)
-                return ApplicationStateApiMapping.AsResult<Ok<ApiSavedInvestigation>, BadRequest, NotFound, Conflict>(
-                    ApplicationStateApiMapping.MissingInvestigationResponse());
+                return new NotFoundProblem(ApplicationStateApiMapping.MissingInvestigation());
             return TypedResults.Ok(ApplicationStateApiMapping.Map(investigation));
         }
         catch (ArgumentException)
         {
-            return ApplicationStateApiMapping.AsResult<Ok<ApiSavedInvestigation>, BadRequest, NotFound, Conflict>(
-                ApplicationStateApiMapping.InvalidRequestResponse(
-                    "The saved investigation name or definition is invalid."));
+            return new BadRequestProblem(ApplicationStateApiMapping.InvalidRequest(
+                "The saved investigation name or definition is invalid."));
         }
         catch (JsonException)
         {
-            return ApplicationStateApiMapping.AsResult<Ok<ApiSavedInvestigation>, BadRequest, NotFound, Conflict>(
-                ApplicationStateApiMapping.InvalidRequestResponse(
-                    "The saved investigation definition is invalid."));
+            return new BadRequestProblem(ApplicationStateApiMapping.InvalidRequest(
+                "The saved investigation definition is invalid."));
         }
         catch (SavedInvestigationRevisionConflictException)
         {
-            return ApplicationStateApiMapping.AsResult<Ok<ApiSavedInvestigation>, BadRequest, NotFound, Conflict>(
-                ApplicationStateApiMapping.RevisionConflictResponse());
+            return new ConflictProblem(ApplicationStateApiMapping.RevisionConflict());
         }
         catch (ApplicationStatePersistenceException exception)
         {
             ApplicationStateApiMapping.LogPersistenceFailure(logger, exception);
-            return ApplicationStateApiMapping.AsResult<Ok<ApiSavedInvestigation>, BadRequest, NotFound, Conflict>(
-                ApplicationStateApiMapping.UnavailableResponse());
+            return new Status503Problem(ApplicationStateApiMapping.Unavailable());
         }
         catch (InvalidOperationException)
         {
-            return ApplicationStateApiMapping.AsResult<Ok<ApiSavedInvestigation>, BadRequest, NotFound, Conflict>(
-                ApplicationStateApiMapping.UnavailableResponse());
+            return new Status503Problem(ApplicationStateApiMapping.Unavailable());
         }
     }
 }

@@ -5,6 +5,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <HotChocolateImplicitUsings>disable</HotChocolateImplicitUsings>
     <AssemblyName>ArtisanLogbook.Companion.Runtime</AssemblyName>
+    <!-- Preserve existing endpoint validation and error responses on .NET 10. -->
+    <NoWarn>$(NoWarn);MOA031</NoWarn>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Tests.Cli" />

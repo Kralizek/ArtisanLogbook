@@ -1590,8 +1590,9 @@ public sealed class CompanionApiTests
             Assert.That(allInvestigations.GetProperty("investigations").GetArrayLength(), Is.EqualTo(4));
             Assert.That(allInvestigations.GetProperty("investigations")[0].TryGetProperty("definition", out _), Is.False);
         });
-        using (HttpResponseMessage invalidContext = await host.Http.GetAsync("/api/v1/games/unknown-context/entity-preferences"))
-            Assert.That(invalidContext.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest));
+        await AssertProblemAsync(
+            await host.Http.GetAsync("/api/v1/games/unknown-context/entity-preferences"),
+            HttpStatusCode.BadRequest, "invalid-request");
         using HttpResponseMessage updated = await host.Send(HttpMethod.Put,
             $"/api/v1/saved-investigations/{id}",
             $$"""{"name":"Renamed","definitionVersion":4,"definition":{"new":true},"revision":1}""", post: true);
@@ -1602,11 +1603,10 @@ public sealed class CompanionApiTests
         Assert.That(updatedBody.GetProperty("definitionVersion").GetInt32(), Is.EqualTo(4));
         Assert.That(updatedBody.GetProperty("context").GetString(), Is.EqualTo("1"));
 
-        using HttpResponseMessage stale = await host.Send(HttpMethod.Put,
+        HttpResponseMessage stale = await host.Send(HttpMethod.Put,
             $"/api/v1/saved-investigations/{id}",
             $$"""{"name":"Stale name","definitionVersion":5,"definition":{"stale":true},"revision":1}""", post: true);
-        Assert.That(stale.StatusCode, Is.EqualTo(HttpStatusCode.Conflict));
-        Assert.That((await Json(stale)).GetProperty("code").GetString(), Is.EqualTo("investigation-revision-conflict"));
+        await AssertProblemAsync(stale, HttpStatusCode.Conflict, "investigation-revision-conflict");
         JsonElement afterStale = await Json(await host.Http.GetAsync(location));
         Assert.That(afterStale.GetProperty("name").GetString(), Is.EqualTo("Renamed"));
         Assert.That(afterStale.GetProperty("definitionVersion").GetInt32(), Is.EqualTo(4));
@@ -1620,8 +1620,8 @@ public sealed class CompanionApiTests
         delete.Headers.Add(LocalApiSecurityMiddleware.ClientHeader, "tests");
         using (HttpResponseMessage deleted = await host.Http.SendAsync(delete))
             Assert.That(deleted.StatusCode, Is.EqualTo(HttpStatusCode.NoContent));
-        using (HttpResponseMessage missing = await host.Http.GetAsync(location))
-            Assert.That(missing.StatusCode, Is.EqualTo(HttpStatusCode.NotFound));
+        await AssertProblemAsync(
+            await host.Http.GetAsync(location), HttpStatusCode.NotFound, "unknown-investigation");
     }
 
     [Test]
@@ -1746,12 +1746,15 @@ public sealed class CompanionApiTests
             "/api/v1/games/18-Hardcore"));
         Assert.That(contextMetadata.GetProperty("canonicalId").GetString(), Is.EqualTo("18-Hardcore"));
 
-        using HttpResponseMessage preferences = await host.Http.GetAsync("/api/v1/games/1/entity-preferences");
-        Assert.That(preferences.StatusCode, Is.EqualTo(HttpStatusCode.ServiceUnavailable));
-        Assert.That((await Json(preferences)).GetProperty("code").GetString(), Is.EqualTo("application-state-unavailable"));
-        using HttpResponseMessage investigations = await host.Http.GetAsync("/api/v1/saved-investigations");
-        Assert.That(investigations.StatusCode, Is.EqualTo(HttpStatusCode.ServiceUnavailable));
-        Assert.That((await Json(investigations)).GetProperty("code").GetString(), Is.EqualTo("application-state-unavailable"));
+        await AssertProblemAsync(
+            await host.Http.GetAsync("/api/v1/games/1/entity-preferences"),
+            HttpStatusCode.ServiceUnavailable, "application-state-unavailable");
+        await AssertProblemAsync(
+            await host.Http.GetAsync("/api/v1/saved-investigations"),
+            HttpStatusCode.ServiceUnavailable, "application-state-unavailable");
+        await AssertProblemAsync(
+            await host.Http.GetAsync("/api/v1/games/1/saved-investigations"),
+            HttpStatusCode.ServiceUnavailable, "application-state-unavailable");
         Assert.That(await File.ReadAllBytesAsync(_paths.ApplicationStateDatabase), Is.EqualTo(invalidDatabase));
     }
 
