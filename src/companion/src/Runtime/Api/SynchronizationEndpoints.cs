@@ -6,7 +6,7 @@ using ArtisanLogbook.Synchronization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.HttpResults;
 
-using ApiSignInState = ArtisanLogbook.CompanionApi.Contracts.OneDriveConnectionStatusSignInState;
+using ApiSignInState = ArtisanLogbook.CompanionApi.Contracts.OneDriveSignInState;
 
 namespace ArtisanLogbook.Runtime;
 
@@ -64,8 +64,8 @@ internal static class SynchronizationApiMapping
                     Enabled = saved.Enabled,
                     Provider = saved.Provider switch
                     {
-                        SynchronizationProvider.OneDrive => SynchronizationStatusPreferencesProvider.OneDrive,
-                        SynchronizationProvider.Directory => SynchronizationStatusPreferencesProvider.Directory,
+                        SynchronizationProvider.OneDrive => SynchronizationPreferencesProvider.OneDrive,
+                        SynchronizationProvider.Directory => SynchronizationPreferencesProvider.Directory,
                         _ => null
                     },
                     IntervalSeconds = saved.IntervalSeconds,
@@ -85,10 +85,10 @@ internal static class SynchronizationApiMapping
                 {
                     Outcome = outcome switch
                     {
-                        SynchronizationAttemptOutcome.Completed => SynchronizationStatusLastAttemptOutcome.Completed,
-                        SynchronizationAttemptOutcome.CompletedWithIssues => SynchronizationStatusLastAttemptOutcome.CompletedWithIssues,
-                        SynchronizationAttemptOutcome.Failed => SynchronizationStatusLastAttemptOutcome.Failed,
-                        _ => SynchronizationStatusLastAttemptOutcome.Superseded
+                        SynchronizationAttemptOutcome.Completed => SynchronizationLastAttemptOutcome.Completed,
+                        SynchronizationAttemptOutcome.CompletedWithIssues => SynchronizationLastAttemptOutcome.CompletedWithIssues,
+                        SynchronizationAttemptOutcome.Failed => SynchronizationLastAttemptOutcome.Failed,
+                        _ => SynchronizationLastAttemptOutcome.Superseded
                     },
                     // Counts the attempt itself reported; unknown (null) when it ended before C08 produced a summary.
                     PublishedBatches = summary?.PublishedBatches,
