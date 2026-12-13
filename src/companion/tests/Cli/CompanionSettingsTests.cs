@@ -360,4 +360,134 @@ public sealed class CompanionSettingsTests
         }
         Assert.That(File.ReadAllBytes(_store.FilePath), Is.EqualTo(before));
     }
+
+    [Test]
+    public void OlderSettingsLoadWithAutomaticSynchronizationDisabledAndAreNotRewritten()
+    {
+        Directory.CreateDirectory(_paths.DataDirectory);
+        File.WriteAllText(_store.FilePath, """{"version":1,"installationRoots":[]}""");
+        byte[] before = File.ReadAllBytes(_store.FilePath);
+        CompanionRuntimeConfiguration configuration = CompanionRuntimeConfiguration.Resolve(_paths, _store);
+        Assert.That(configuration.EffectiveSettings.Synchronization?.Enabled ?? false, Is.False);
+        Assert.That(File.ReadAllBytes(_store.FilePath), Is.EqualTo(before), "Loading never migrates or rewrites settings.");
+        _store.Save(_store.Load().Settings! with { Http = new() { PreferredPort = 50000 } }, expected: _store.Load());
+        Assert.That(File.ReadAllText(_store.FilePath), Does.Not.Contain("synchronization"),
+            "An unconfigured section is omitted so older Companions keep reading the file.");
+    }
+
+    [Test]
+    public void SynchronizationPreferencesRoundTripAndInvalidOnesAreRejected()
+    {
+        string shared = Path.Combine(_directory, "shared");
+        _store.Save(CompanionSettings.ForRoots() with
+        {
+            Synchronization = new()
+            {
+                Enabled = true,
+                Provider = SynchronizationProvider.Directory,
+                Directory = shared + Path.DirectorySeparatorChar,
+                IntervalSeconds = 600,
+                TargetBatchMebibytes = 4
+            }
+        });
+        string json = File.ReadAllText(_store.FilePath);
+        Assert.That(json, Does.Contain("\"provider\": \"directory\"").And.Contain("\"intervalSeconds\": 600"));
+        Assert.That(json, Does.Not.Contain("token").IgnoreCase.And.Not.Contain("account").IgnoreCase);
+        SynchronizationSettings loaded = _store.Load().Settings!.Synchronization!;
+        Assert.That(loaded, Is.EqualTo(new SynchronizationSettings
+        {
+            Enabled = true,
+            Provider = SynchronizationProvider.Directory,
+            Directory = shared,
+            IntervalSeconds = 600,
+            TargetBatchMebibytes = 4
+        }));
+
+        string[] invalid =
+        [
+            """{"version":1,"installationRoots":[],"synchronization":{"enabled":true}}""",
+            """{"version":1,"installationRoots":[],"synchronization":{"provider":"onedrive","intervalSeconds":59}}""",
+            """{"version":1,"installationRoots":[],"synchronization":{"provider":"onedrive","targetBatchMebibytes":0}}""",
+            """{"version":1,"installationRoots":[],"synchronization":{"provider":"directory","directory":"relative"}}""",
+            """{"version":1,"installationRoots":[],"synchronization":{"provider":"ftp"}}""",
+            """{"version":1,"installationRoots":[],"synchronization":{"provider":"onedrive","accessToken":"x"}}"""
+        ];
+        foreach (string content in invalid)
+        {
+            File.WriteAllText(_store.FilePath, content);
+            SettingsLoadResult result = _store.Load();
+            Assert.That(result.Status, Is.EqualTo(SettingsStatus.Invalid), content);
+            Assert.That(result.Diagnostic, Is.Not.Empty, content);
+        }
+        File.WriteAllText(_store.FilePath, invalid[0]);
+        Assert.That(_store.Load().Diagnostic, Does.Contain("sync onedrive enable"));
+    }
+
+    [Test]
+    public void InvocationOverridesTakePrecedenceOverSynchronizationPreferences()
+    {
+        _store.Save(CompanionSettings.ForRoots() with
+        {
+            Synchronization = new() { Enabled = true, Provider = SynchronizationProvider.OneDrive, IntervalSeconds = 900 }
+        });
+        EffectiveSynchronizationSettings saved = CompanionRuntimeConfiguration.Resolve(_paths, _store).Synchronization;
+        Assert.That((saved.Enabled, saved.IntervalSeconds, saved.Source),
+            Is.EqualTo((true, 900, SynchronizationPreferenceSource.Saved)));
+        CompanionRuntimeConfiguration overridden = CompanionRuntimeConfiguration.Resolve(_paths, _store,
+            synchronization: false, synchronizationIntervalSeconds: 120);
+        Assert.That((overridden.Synchronization.Enabled, overridden.Synchronization.IntervalSeconds, overridden.Synchronization.Source),
+            Is.EqualTo((false, 120, SynchronizationPreferenceSource.Invocation)));
+        Assert.That(overridden.EffectiveSettings.Synchronization!.Enabled, Is.True, "Saved preferences stay as saved.");
+        Assert.That(_store.Load().Settings!.Synchronization!.IntervalSeconds, Is.EqualTo(900), "Overrides are never persisted.");
+
+        _store.Save(CompanionSettings.ForRoots());
+        EffectiveSynchronizationSettings none = CompanionRuntimeConfiguration.Resolve(_paths, _store).Synchronization;
+        Assert.That((none.Enabled, none.Provider, none.Source),
+            Is.EqualTo((false, (SynchronizationProvider?)null, SynchronizationPreferenceSource.Default)));
+        EffectiveSynchronizationSettings forced = CompanionRuntimeConfiguration.Resolve(_paths, _store, synchronization: true).Synchronization;
+        Assert.That((forced.Enabled, forced.Provider), Is.EqualTo((true, (SynchronizationProvider?)null)),
+            "Enabled without a destination resolves to a configuration-required state, never an arbitrary connection.");
+    }
+
+    [Test]
+    public void AConnectionSuppliesTheDefaultButNeverOverridesExplicitChoices()
+    {
+        static EffectiveSynchronizationSettings Resolve(SynchronizationSettings? saved, bool connected, bool? invocation = null) =>
+            EffectiveSynchronizationSettings.Resolve(saved, connected, invocation);
+
+        Assert.That(Resolve(null, connected: false),
+            Is.EqualTo(new EffectiveSynchronizationSettings()), "No destination: off and no remote requests.");
+        Assert.That(Resolve(null, connected: true), Is.EqualTo(new EffectiveSynchronizationSettings
+        {
+            Enabled = true,
+            Provider = SynchronizationProvider.OneDrive,
+            Source = SynchronizationPreferenceSource.OneDriveConnection
+        }), "An upgraded installation with a connection and no saved choice synchronizes.");
+        Assert.That(Resolve(new() { IntervalSeconds = 600, TargetBatchMebibytes = 16 }, connected: true),
+            Is.EqualTo(new EffectiveSynchronizationSettings
+            {
+                Enabled = true,
+                Provider = SynchronizationProvider.OneDrive,
+                IntervalSeconds = 600,
+                TargetBatchMebibytes = 16,
+                Source = SynchronizationPreferenceSource.OneDriveConnection
+            }), "Interval and batch preferences apply to the connection default.");
+        Assert.That(Resolve(new() { Enabled = false, Provider = SynchronizationProvider.OneDrive }, connected: true),
+            Has.Property(nameof(EffectiveSynchronizationSettings.Enabled)).False
+                .And.Property(nameof(EffectiveSynchronizationSettings.Source)).EqualTo(SynchronizationPreferenceSource.Saved),
+            "An explicit disable survives a connection.");
+        Assert.That(Resolve(new() { Enabled = false }, connected: true).Enabled, Is.False);
+        Assert.That(Resolve(new() { Enabled = false }, connected: true, invocation: true).Enabled, Is.True);
+
+        string shared = Path.Combine(_directory, "shared");
+        EffectiveSynchronizationSettings directory = Resolve(
+            new() { Enabled = true, Provider = SynchronizationProvider.Directory, Directory = shared }, connected: true);
+        Assert.That((directory.Enabled, directory.Provider, directory.Directory),
+            Is.EqualTo((true, (SynchronizationProvider?)SynchronizationProvider.Directory, shared)),
+            "A connection never replaces a chosen directory.");
+        Assert.That(Resolve(new() { Provider = SynchronizationProvider.Directory, Directory = shared }, connected: true).Enabled,
+            Is.False, "A connection does not enable an unrelated destination.");
+        Assert.That(Resolve(new() { Provider = SynchronizationProvider.OneDrive }, connected: false).Enabled, Is.False,
+            "Without a connection a OneDrive choice alone does not enable.");
+    }
 }

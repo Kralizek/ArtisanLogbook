@@ -101,6 +101,7 @@ public static class CompanionHostingExtensions
         services.AddSingleton<CompanionImportService>();
         services.AddSingleton<CompanionApplicationStatus>();
         services.AddSingleton<CompanionWorkAdmission>();
+        services.AddSingleton<HistoryChangeSignal>();
         services.AddSingleton<CompanionRuntimeImports>();
         services.AddHostedService<CompanionRuntimeLifecycle>();
         services.AddSingleton<SourceChangeFeed>();
@@ -108,6 +109,15 @@ public static class CompanionHostingExtensions
         services.AddSingleton<SourceMonitor>();
         services.AddHostedService(provider => provider.GetRequiredService<SourceMonitor>());
         services.AddCompanionApi();
+        // Registered after every other hosted service, so it stops first and before the lifecycle releases the store.
+        services.TryAddSingleton<OneDriveEnvironment>();
+        services.TryAddSingleton(TimeProvider.System);
+        services.TryAddSingleton<SynchronizationClock>(provider => new SystemSynchronizationClock(provider.GetRequiredService<TimeProvider>()));
+        services.TryAddSingleton(new SynchronizationSchedulePolicy());
+        services.AddSingleton<SynchronizationDestinations>();
+        services.AddSingleton<SynchronizationRuntimeStatus>();
+        services.AddSingleton<SynchronizationWorker>();
+        services.AddHostedService(provider => provider.GetRequiredService<SynchronizationWorker>());
         return services;
     }
 }

@@ -53,7 +53,8 @@ public sealed class OneDriveCommandTests
 
         (int exit, string output) = await Run(a, "sync", "onedrive", "login", "--client-id", ClientId);
         Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
-        Assert.That(output, Does.Contain("Signed in as player@example.test").And.Contain("not enabled automatically"));
+        Assert.That(output, Does.Contain("Signed in as player@example.test").And.Contain("Automatic synchronization: on (OneDrive, every 300 seconds)")
+            .And.Contain("nothing was synchronized now"));
         Assert.That(output, Does.Contain("enter the code"), "The device-code instructions are shown to the user.");
         Assert.That(File.Exists(Path.Combine(a.OneDriveDirectory, "connection.json")), Is.True);
         Assert.That(_graph.Paths(), Is.Empty, "Signing in does not start synchronization.");
@@ -331,7 +332,7 @@ public sealed class OneDriveCommandTests
 
         (int exit, string output) = await Run(a, "sync", "onedrive", "run");
         Assert.That(exit, Is.EqualTo(ExitCodes.Failed), output);
-        Assert.That(output, Does.Contain("could not create an upload session (HTTP 400, invalidRequest)")
+        Assert.That(output, Does.Contain("rejected the request to create an upload session (HTTP 400, invalidRequest)")
             .And.Contain("request-id: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").And.Contain("sync onedrive run --diagnostics"));
         Assert.That(output, Does.Not.Contain("OneDrive request diagnostics"), "Normal output stays concise.");
 

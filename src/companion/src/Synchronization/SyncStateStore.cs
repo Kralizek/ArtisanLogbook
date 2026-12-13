@@ -22,7 +22,7 @@ internal sealed record ConsumptionCursor(
 /// <summary>
 /// Durable C08 state in its own SQLite database beside other Companion application data. It is independent of the
 /// remote transport and of C03, so checkpoints never enter canonical history and history never depends on them.
-/// Every transition is a single SQLite transaction; callers hold <see cref="SyncStateLock"/> for exclusive use.
+/// Every transition is a single SQLite transaction; callers hold <see cref="SynchronizationStateLock"/> for exclusive use.
 /// </summary>
 internal sealed class SyncStateStore : IDisposable
 {

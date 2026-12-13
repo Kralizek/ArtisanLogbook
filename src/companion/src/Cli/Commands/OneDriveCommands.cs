@@ -2,39 +2,36 @@ using System.ComponentModel;
 
 using ArtisanLogbook.RemoteStorage.OneDrive;
 using ArtisanLogbook.Runtime;
+using ArtisanLogbook.Synchronization;
 
 using Spectre.Console;
 using Spectre.Console.Cli;
 
 namespace ArtisanLogbook.Cli.Commands;
 
-/// <summary>Creates the C05 OneDrive services; tests replace the secure cache, identity endpoint and Graph transport.</summary>
-public sealed class OneDriveEnvironment
+/// <summary>
+/// The connection boundary: every command that reads the OneDrive connection to authenticate, or changes credentials,
+/// the account, the authorization mode or the connection itself, first takes the installation's synchronization lock
+/// and holds it to the end. Synchronization cycles (manual, or automatic in 'serve') read the connection under the
+/// same lock, so they never start with a connection that is being replaced, and no change works from a stale
+/// snapshot. The lock is a file lock separate from the history database: imports and queries continue meanwhile.
+/// </summary>
+internal static class OneDriveConnectionChange
 {
-    public Func<string, IOneDriveTokenCache> TokenCache { get; init; } = directory => new OneDriveTokenCache(directory);
-
-    public OneDriveAuthenticationOptions AuthenticationOptions { get; init; } = new();
-
-    public Func<HttpClient> HttpClient { get; init; } = OneDriveStorage.CreateHttpClient;
-
-    public Func<OneDriveStorageOptions, OneDriveStorageOptions> ConfigureStorage { get; init; } = options => options;
-
-    internal OneDriveConnectionStore Connections(ApplicationPaths paths) => new(paths.OneDriveDirectory);
-
-    internal Task<OneDriveAuthentication> AuthenticateAsync(ApplicationPaths paths, string clientId, CancellationToken cancellationToken) =>
-        OneDriveAuthentication.CreateAsync(clientId, TokenCache(paths.OneDriveDirectory), AuthenticationOptions, cancellationToken);
-
-    internal OneDriveStorage Storage(HttpClient http, IOneDriveAccessTokenSource tokens, ApplicationPaths paths,
-        OneDriveConnection? connection, Action<OneDriveRequestDiagnostics>? diagnostics = null, string? collection = null) =>
-        new(http, tokens, ConfigureStorage(new OneDriveStorageOptions
+    public static SynchronizationStateLock? TryAcquire(ApplicationPaths paths, IAnsiConsole console, string action)
+    {
+        try
         {
-            ExpectedDriveId = connection?.DriveId,
-            ExpectedAppFolderId = connection?.AppFolderId,
-            Collection = collection ?? connection?.Collection ?? OneDriveConnection.DefaultCollection,
-            StagingDirectory = Path.Combine(paths.OneDriveDirectory, "staging"),
-            AccessMode = connection?.AccessMode,
-            Diagnostics = diagnostics
-        }));
+            return SynchronizationService.AcquireStateLock(paths.SynchronizationDirectory);
+        }
+        catch (SynchronizationBusyException)
+        {
+            console.WriteLine("A synchronization cycle is running for this installation (manual, or automatic in " +
+                $"'artisanlogbook serve'), or another OneDrive command is in progress, so {action}. Retry in a moment: " +
+                "a running serve releases the lock between cycles.");
+            return null;
+        }
+    }
 }
 
 /// <summary>Keeps the most recent sanitized request diagnostics for printing; a failure detail replaces its header entry.</summary>
@@ -99,11 +96,22 @@ public sealed class OneDriveLoginSettings : CommandSettings
     }
 }
 
-public sealed class OneDriveLoginCommand(ApplicationPaths paths, IAnsiConsole console, OneDriveEnvironment environment)
+/// <summary>
+/// Connects OneDrive, or signs in again to refresh credentials or change the authorization mode. Connecting supplies
+/// the automatic synchronization default; it never writes Companion settings, so an explicit saved choice (disabled,
+/// or another destination) is preserved. See <see cref="EffectiveSynchronizationSettings"/>.
+/// </summary>
+public sealed class OneDriveLoginCommand(
+    ApplicationPaths paths, CompanionSettingsStore settingsStore, IAnsiConsole console, OneDriveEnvironment environment)
     : AsyncCommand<OneDriveLoginSettings>
 {
     public override async Task<int> ExecuteAsync(CommandContext context, OneDriveLoginSettings settings)
     {
+        // Taken before anything is read or any sign-in starts, and held until the connection is saved.
+        using SynchronizationStateLock? exclusive = OneDriveConnectionChange.TryAcquire(paths, console,
+            "no sign-in was started and nothing was changed");
+        if (exclusive is null)
+            return ExitCodes.Failed;
         OneDriveConnectionStore store = environment.Connections(paths);
         OneDriveConnection? existing = store.Load();
         // An existing connection keeps its application unless another is named explicitly; it never switches silently.
@@ -174,16 +182,56 @@ public sealed class OneDriveLoginCommand(ApplicationPaths paths, IAnsiConsole co
         };
         store.Save(connection);
         console.WriteLine($"Signed in as {account.Username ?? account.AccountId} ({mode} mode); app folder {folder.AppFolderId} on drive {folder.DriveId}.");
-        console.WriteLine("Synchronization is not enabled automatically. Run 'sync onedrive run' to synchronize.");
+        DescribeAutomatic(firstConnection: existing is null);
         return ExitCodes.Success;
+    }
+
+    private void DescribeAutomatic(bool firstConnection)
+    {
+        SettingsLoadResult loaded = settingsStore.Load();
+        if (!loaded.CanSave)
+        {
+            console.WriteLine($"Automatic synchronization could not be determined: {loaded.Diagnostic} Fix the settings file; " +
+                "'serve' does not start until it is valid.");
+            return;
+        }
+        EffectiveSynchronizationSettings automatic = EffectiveSynchronizationSettings.Resolve(loaded.Settings?.Synchronization, true);
+        if (automatic.Enabled && automatic.Provider == SynchronizationProvider.OneDrive)
+        {
+            console.WriteLine($"Automatic synchronization: on (OneDrive, every {automatic.IntervalSeconds} seconds" +
+                (automatic.Source == SynchronizationPreferenceSource.Saved ? ", saved preference)." : ")."));
+            console.WriteLine("'artisanlogbook serve' synchronizes automatically; nothing was synchronized now. Turn it off " +
+                "with 'sync disable', or run 'serve --sync false' for one run.");
+            console.WriteLine("A serve that is already synchronizing with OneDrive uses this connection from its next " +
+                "cycle; one started before OneDrive was connected must be restarted.");
+        }
+        else if (automatic.Provider == SynchronizationProvider.Directory)
+            console.WriteLine($"Automatic synchronization {(automatic.Enabled ? "keeps using" : "remains off; its destination is")} " +
+                $"the shared directory {automatic.Directory}. Run 'sync onedrive enable' to switch to OneDrive, or " +
+                "'sync onedrive run' to synchronize with OneDrive once.");
+        else
+            console.WriteLine("Automatic synchronization remains off because it was explicitly disabled" +
+                (firstConnection ? "" : "; signing in again does not change that") + ". Run 'sync onedrive enable' to " +
+                "turn it on, or 'sync onedrive run' to synchronize once.");
     }
 }
 
-public sealed class OneDriveLogoutCommand(ApplicationPaths paths, IAnsiConsole console, OneDriveEnvironment environment)
+/// <summary>
+/// Disconnects OneDrive. Automatic OneDrive synchronization stops with it: an explicitly enabled OneDrive preference is
+/// reset to "no explicit choice" first, so a later fresh sign-in enables it again like a first connection, while an
+/// explicit "disabled" or a directory destination is kept. History, checkpoints, prepared publications and remote
+/// batches are never touched.
+/// </summary>
+public sealed class OneDriveLogoutCommand(
+    ApplicationPaths paths, CompanionSettingsStore settingsStore, IAnsiConsole console, OneDriveEnvironment environment)
     : AsyncCommand<EmptyCommandSettings>
 {
     public override async Task<int> ExecuteAsync(CommandContext context, EmptyCommandSettings settings)
     {
+        using SynchronizationStateLock? exclusive = OneDriveConnectionChange.TryAcquire(paths, console,
+            "the OneDrive connection was not changed");
+        if (exclusive is null)
+            return ExitCodes.Failed;
         OneDriveConnectionStore store = environment.Connections(paths);
         OneDriveConnection? connection = store.Load();
         if (connection is null)
@@ -191,14 +239,50 @@ public sealed class OneDriveLogoutCommand(ApplicationPaths paths, IAnsiConsole c
             console.WriteLine("This installation is not connected to OneDrive.");
             return ExitCodes.Success;
         }
+        // Settings first: if they cannot be saved nothing is changed, so the result is never "disconnected but enabled".
+        if (!ReleaseAutomaticPreference())
+            return ExitCodes.Failed;
         using HistoryTransferCancellation cancellation = new();
         OneDriveAuthentication authentication = await environment.AuthenticateAsync(paths, connection.ClientId, cancellation.Token)
             .ConfigureAwait(false);
         int removed = await authentication.SignOutAsync().ConfigureAwait(false);
         store.Delete();
         console.WriteLine($"Signed out; removed {removed} cached account(s) and the OneDrive connection.");
-        console.WriteLine("Remote history in OneDrive and local synchronization checkpoints were kept.");
+        console.WriteLine("Remote history in OneDrive, local history, synchronization checkpoints and prepared publications were kept.");
         return ExitCodes.Success;
+    }
+
+    private bool ReleaseAutomaticPreference()
+    {
+        SettingsLoadResult loaded = settingsStore.Load();
+        if (!loaded.CanSave)
+        {
+            console.WriteLine($"Warning: the settings file could not be read ({loaded.Diagnostic}); automatic " +
+                "synchronization preferences were left unchanged. Without a connection, serve cannot synchronize with OneDrive.");
+            return true;
+        }
+        SynchronizationSettings? saved = loaded.Settings?.Synchronization;
+        if (saved is { Provider: SynchronizationProvider.OneDrive, Enabled: true })
+        {
+            try
+            {
+                settingsStore.Save(loaded.Settings! with { Synchronization = saved with { Enabled = null } }, expected: loaded);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
+                or CompanionSettingsException)
+            {
+                console.WriteLine($"Not signed out: automatic OneDrive synchronization could not be turned off " +
+                    $"({exception.Message}). The connection and credentials were not changed; fix the problem and retry.");
+                return false;
+            }
+        }
+        if (saved is { Provider: SynchronizationProvider.Directory })
+            console.WriteLine($"Automatic synchronization with the shared directory {saved.Directory} is unchanged.");
+        else
+            console.WriteLine("Automatic OneDrive synchronization is off; a running serve stops synchronizing from its next " +
+                "cycle and reports that configuration is required. Signing in again turns it back on" +
+                (saved?.Enabled == false ? " only after 'sync onedrive enable', because it was explicitly disabled." : "."));
+        return true;
     }
 }
 
@@ -207,6 +291,11 @@ public sealed class OneDriveStatusCommand(ApplicationPaths paths, IAnsiConsole c
 {
     public override async Task<int> ExecuteAsync(CommandContext context, EmptyCommandSettings settings)
     {
+        // The silent check may refresh cached credentials, so it runs inside the connection boundary.
+        using SynchronizationStateLock? exclusive = OneDriveConnectionChange.TryAcquire(paths, console,
+            "the connection was not checked");
+        if (exclusive is null)
+            return ExitCodes.Failed;
         OneDriveConnection? connection = environment.Connections(paths).Load();
         if (connection is null)
         {
@@ -256,6 +345,10 @@ public sealed class OneDriveDiagnoseCommand(ApplicationPaths paths, IAnsiConsole
 {
     public override async Task<int> ExecuteAsync(CommandContext context, OneDriveDiagnoseSettings settings)
     {
+        using SynchronizationStateLock? exclusive = OneDriveConnectionChange.TryAcquire(paths, console,
+            "diagnostics did not start");
+        if (exclusive is null)
+            return ExitCodes.Failed;
         OneDriveConnection? connection = environment.Connections(paths).Load();
         if (connection is null)
         {

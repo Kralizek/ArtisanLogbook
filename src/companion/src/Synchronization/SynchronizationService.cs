@@ -48,6 +48,18 @@ public sealed class SynchronizationService
     // Test hook at crash-relevant boundaries; throwing simulates a process failure at that point.
     internal Func<string, CancellationToken, Task>? FaultPoint { get; init; }
 
+    /// <summary>
+    /// Takes the installation's exclusive synchronization lock without waiting. Callers hold it while they read,
+    /// authenticate, change or remove a storage connection, and may then run a cycle under it with
+    /// <see cref="SynchronizeAsync(SynchronizationStateLock, CancellationToken)"/>. Throws
+    /// <see cref="SynchronizationBusyException"/> when a cycle or connection change (in any process) holds it.
+    /// </summary>
+    public static SynchronizationStateLock AcquireStateLock(string stateDirectory)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(stateDirectory);
+        return SynchronizationStateLock.Acquire(Path.GetFullPath(stateDirectory));
+    }
+
     /// <summary>Reads durable synchronization state without touching history or storage.</summary>
     public static SyncStatus ReadStatus(string stateDirectory)
     {
@@ -66,7 +78,26 @@ public sealed class SynchronizationService
     public async Task<SyncSummary> SynchronizeAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        using SyncStateLock _ = SyncStateLock.Acquire(_stateDirectory);
+        using SynchronizationStateLock held = SynchronizationStateLock.Acquire(_stateDirectory);
+        return await RunAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Runs one cycle under a lock the caller already holds (see <see cref="AcquireStateLock"/>), so the connection the
+    /// storage was built from cannot change between reading it and synchronizing. The caller keeps ownership of the lock.
+    /// </summary>
+    public async Task<SyncSummary> SynchronizeAsync(SynchronizationStateLock held, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(held);
+        StringComparison comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!held.IsHeld || !string.Equals(held.Directory, _stateDirectory, comparison))
+            throw new ArgumentException("The synchronization state lock of this installation must be held.", nameof(held));
+        cancellationToken.ThrowIfCancellationRequested();
+        return await RunAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<SyncSummary> RunAsync(CancellationToken cancellationToken)
+    {
         using SyncStateStore state = SyncStateStore.Open(_stateDirectory);
         return await new Cycle(this, state, cancellationToken).RunAsync().ConfigureAwait(false);
     }
@@ -110,6 +141,7 @@ public sealed class SynchronizationService
         private int _conflicts;
         private int _gaps;
         private int _incomplete;
+        private bool _namespaceMissing;
 
         public async Task<SyncSummary> RunAsync()
         {
@@ -123,11 +155,12 @@ public sealed class SynchronizationService
             }
             catch (StorageUnavailableException exception)
             {
-                return Summary(SyncOutcome.StorageUnavailable, exception.Message, localRevision);
+                return Summary(SyncOutcome.StorageUnavailable, exception.Message, localRevision, Failure(exception));
             }
 
             _stream = ResolveStream();
             string? error = null;
+            SyncFailure? failure = null;
             try
             {
                 await ConsumeAsync().ConfigureAwait(false);
@@ -136,16 +169,34 @@ public sealed class SynchronizationService
             catch (StorageUnavailableException exception)
             {
                 error = exception.Message;
+                failure = Failure(exception);
                 state.SetPublicationError(_stream.StreamId, error);
             }
             IReadOnlyList<SyncIssue> issues = state.GetIssues(_namespace, _database);
             SyncOutcome outcome = error is not null ? SyncOutcome.StorageUnavailable
                 : issues.Count > 0 ? SyncOutcome.CompletedWithIssues
                 : SyncOutcome.Completed;
-            return Summary(outcome, error, _history.GetCurrentRevision(token));
+            return Summary(outcome, error, _history.GetCurrentRevision(token), failure);
         }
 
-        private SyncSummary Summary(SyncOutcome outcome, string? error, long localRevision)
+        private SyncFailure Failure(StorageUnavailableException exception) => new(
+            _namespaceMissing ? SyncFailureKind.NamespaceUnavailable : exception.Kind switch
+            {
+                StorageFailureKind.Network => SyncFailureKind.Network,
+                StorageFailureKind.Throttled => SyncFailureKind.Throttled,
+                StorageFailureKind.Server => SyncFailureKind.Server,
+                StorageFailureKind.AuthenticationRequired => SyncFailureKind.AuthenticationRequired,
+                StorageFailureKind.PermissionDenied => SyncFailureKind.PermissionDenied,
+                StorageFailureKind.QuotaExceeded => SyncFailureKind.QuotaExceeded,
+                StorageFailureKind.RootUnavailable => SyncFailureKind.RootUnavailable,
+                StorageFailureKind.Integrity => SyncFailureKind.Integrity,
+                StorageFailureKind.ConfigurationChanged => SyncFailureKind.ConfigurationChanged,
+                StorageFailureKind.Rejected => SyncFailureKind.Rejected,
+                _ => SyncFailureKind.Unavailable
+            },
+            exception.RetryAfter);
+
+        private SyncSummary Summary(SyncOutcome outcome, string? error, long localRevision, SyncFailure? failure = null)
         {
             bool resolved = _namespace != Guid.Empty;
             LocalStream? stream = resolved ? state.GetActiveStream(_namespace, _database) : null;
@@ -153,6 +204,7 @@ public sealed class SynchronizationService
             {
                 Outcome = outcome,
                 Error = error,
+                Failure = failure,
                 DeviceId = state.ReadDevice() ?? _device,
                 NamespaceId = _namespace,
                 DatabaseId = _database,
@@ -193,9 +245,12 @@ public sealed class SynchronizationService
             if (existing is null)
             {
                 if (bound is not null && !_options.ReinitializeStorage)
+                {
+                    _namespaceMissing = true;
                     throw new StorageUnavailableException(
                         "The synchronization directory was used before but its namespace marker is missing; it may be " +
                         "unmounted or still syncing. Retry later, or reinitialize it explicitly if it was reset.");
+                }
                 using MemoryStream marker = new(SyncProtocol.EncodeMarker(Guid.NewGuid()));
                 await _storage.PublishIfAbsentAsync(SyncProtocol.MarkerKey, marker, token).ConfigureAwait(false);
                 existing = await ReadMarkerAsync().ConfigureAwait(false)
@@ -598,7 +653,8 @@ public sealed class SynchronizationService
                     if (!await RemotePayloadMatchesAsync(payloadKey, pending).ConfigureAwait(false))
                         throw new StorageUnavailableException(
                             "A pending batch descriptor exists remotely, but its payload is missing or fails integrity verification; " +
-                            "the publication checkpoint was not advanced.");
+                            "the publication checkpoint was not advanced.")
+                        { Kind = StorageFailureKind.Integrity };
                     return PublishResult.Published;
                 }
                 if (!await RemotePayloadExistsAsync(payloadKey).ConfigureAwait(false))
@@ -664,7 +720,8 @@ public sealed class SynchronizationService
             }
             throw new StorageUnavailableException(
                 $"The prepared outbox payload for stream {pending.StreamId}, batch {pending.Sequence} failed integrity verification; " +
-                "the publication checkpoint was not advanced.");
+                "the publication checkpoint was not advanced.")
+            { Kind = StorageFailureKind.Integrity };
         }
 
         private async Task<bool> RemotePayloadExistsAsync(StorageKey key)

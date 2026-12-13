@@ -286,7 +286,53 @@ cancellation and release leases; an uncooperative worker's own StopAsync can
 still delay reaching the database-shutdown phase, and forced termination
 still relies on DuckDB transactional safety.
 Always run/stop the host before disposal; DI disposal alone is not worker
-shutdown. C06 adds no ingestion queue or per-flavor worker.
+shutdown. C06 adds no ingestion queue or per-flavor worker. The C10 synchronization worker
+follows these rules (see below).
+
+### Automatic synchronization worker
+
+`SynchronizationWorker` is registered last, so it stops first. It is the C10
+host for C08: scheduling, configuration, admission and status only.
+Publication, consumption, checkpoints and conflicts stay in
+`SynchronizationService`, and transports stay in C05. Destinations are built
+by `SynchronizationDestinations`, which the CLI's manual `sync` commands also
+use for path and OneDrive validation. Runtime has no dependency on Spectre.Console.
+
+- It waits for ApplicationStarted. Each cycle takes a
+  `CompanionWorkAdmission.Admit()` lease, resolves the singleton
+  `HistoryStore` (never a second writer, and it never disposes it), takes the
+  C08 interprocess state lock **before** it reads the connection or creates the
+  credential cache, and passes the held lock to `SynchronizeAsync` (the lock is
+  not reentrant). CLI sign-in, sign-out, status and standalone runs take the
+  same lock, so connection and credential changes never interleave with a
+  cycle. The lease and lock are released in `finally`.
+- No application-wide database gate is held. C08 uses C03's short
+  serialized operations and holds no transaction across remote requests, so
+  C06/C07 imports and analytical queries interleave with a cycle.
+- `CompanionRuntimeImports` raises `HistoryChangeSignal` after a C07 import
+  that changed history, once its lease has been released. Imports made by C08
+  do not raise it, which prevents feedback loops.
+- `SynchronizationSchedule` coalesces triggers into one pending cycle, keeps the
+  periodic deadline, and applies backoff and holds that triggers cannot
+  bypass. Waits use the injectable `SynchronizationClock`.
+- `SynchronizationRuntimeStatus` is internal state for later C11/C12 mapping.
+  It is not an HTTP contract.
+- An exception that escapes the scheduler loop (outside a classified cycle)
+  is terminal. The worker closes trigger admission, unsubscribes from
+  `HistoryChangeSignal`, logs only the exception type, and reports `Faulted` /
+  `Unexpected` with no next attempt. It is never restarted automatically. The
+  host keeps importing and serving.
+- `EffectiveSynchronizationSettings.Resolve` applies **invocation overrides >
+  explicit saved preference (`Enabled` is `bool?`) > an existing OneDrive
+  connection > disabled**, and records the winning `Source`. The connection
+  default is derived, never written, so older settings files are not
+  rewritten.
+- StopAsync stops triggers, cancels waits and remote requests through the
+  shutdown token, and awaits the loop within the host shutdown budget, before
+  Runtime's StoppedAsync disposes C03.
+
+Preferences are startup-only; see
+[automatic synchronization](../../../../docs/companion/synchronization.md#automatic-synchronization-c10).
 
 ### Host and DI disposal ownership
 

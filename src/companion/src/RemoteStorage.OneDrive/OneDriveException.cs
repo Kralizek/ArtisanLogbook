@@ -33,7 +33,13 @@ public enum OneDriveFailure
     UploadSessionInvalid,
 
     /// <summary>The service returned a response the provider does not understand.</summary>
-    Protocol
+    Protocol,
+
+    /// <summary>
+    /// The service refused a request it understood (for example HTTP 400). Repeating the same request cannot succeed,
+    /// so it needs a fix or user intervention rather than a retry.
+    /// </summary>
+    RequestRejected
 }
 
 /// <summary>
@@ -48,6 +54,9 @@ public sealed class OneDriveException(OneDriveFailure failure, string message, E
 
     /// <summary>The Graph or identity error code when one was returned, for diagnostics.</summary>
     public string? ErrorCode { get; init; }
+
+    /// <summary>The delay Microsoft Graph required before another request (Retry-After), when it stated one.</summary>
+    public TimeSpan? RetryAfter { get; init; }
 
     /// <summary>The sanitized failed request, when the failure came from a Microsoft Graph response.</summary>
     public OneDriveRequestDiagnostics? Diagnostics { get; init; }
