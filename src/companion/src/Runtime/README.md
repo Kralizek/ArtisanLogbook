@@ -301,8 +301,11 @@ use for path and OneDrive validation. Runtime has no dependency on Spectre.Conso
 - It waits for ApplicationStarted. Each cycle takes a
   `CompanionWorkAdmission.Admit()` lease, resolves the singleton
   `HistoryStore` (never a second writer, and it never disposes it), takes the
-  C08 interprocess state lock, and calls `SynchronizeAsync` once. The lease is
-  released in `finally`.
+  C08 interprocess state lock **before** it reads the connection or creates the
+  credential cache, and passes the held lock to `SynchronizeAsync` (the lock is
+  not reentrant). CLI sign-in, sign-out, status and standalone runs take the
+  same lock, so connection and credential changes never interleave with a
+  cycle. The lease and lock are released in `finally`.
 - No application-wide database gate is held. C08 uses C03's short
   serialized operations and holds no transaction across remote requests, so
   C06/C07 imports and analytical queries interleave with a cycle.
@@ -314,6 +317,16 @@ use for path and OneDrive validation. Runtime has no dependency on Spectre.Conso
   bypass. Waits use the injectable `SynchronizationClock`.
 - `SynchronizationRuntimeStatus` is internal state for later C11/C12 mapping.
   It is not an HTTP contract.
+- An exception that escapes the scheduler loop (outside a classified cycle)
+  is terminal. The worker closes trigger admission, unsubscribes from
+  `HistoryChangeSignal`, logs only the exception type, and reports `Faulted` /
+  `Unexpected` with no next attempt. It is never restarted automatically. The
+  host keeps importing and serving.
+- `EffectiveSynchronizationSettings.Resolve` applies **invocation overrides >
+  explicit saved preference (`Enabled` is `bool?`) > an existing OneDrive
+  connection > disabled**, and records the winning `Source`. The connection
+  default is derived, never written, so older settings files are not
+  rewritten.
 - StopAsync stops triggers, cancels waits and remote requests through the
   shutdown token, and awaits the loop within the host shutdown budget, before
   Runtime's StoppedAsync disposes C03.

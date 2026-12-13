@@ -124,7 +124,9 @@ built-in defaults**. `--database` continues selecting the database independently
 of settings. `--monitoring <BOOL>`, `--reconciliation-interval <SECONDS>`, and
 `--port <PORT>` override only the current invocation and never persist, as do
 `--sync <BOOL>` and `--sync-interval <SECONDS>` (60–86400) for
-[automatic synchronization](#automatic-synchronization). Invalid
+[automatic synchronization](#automatic-synchronization). For automatic
+synchronization only, an existing OneDrive connection supplies the default
+between persisted settings and the built-in "off". Invalid
 CLI options return 1. Invalid, unreadable, or unsupported persisted settings
 return 3 even if overrides would otherwise mask their invalid values. With no
 settings file, serve uses defaults and no installation roots without creating
@@ -581,8 +583,12 @@ artisanlogbook sync onedrive logout
 
 - `login` signs in interactively with a device code (or, with `--browser`, the
   system browser with PKCE), resolves the app folder and stores the nonsecret
-  connection. It never enables automatic synchronization; use `sync onedrive enable`. Changing the
-  application or account requires `logout` first. It fails when secure
+  connection. A first connection turns on
+  [automatic synchronization](#automatic-synchronization), so `serve` synchronizes without another
+  command. It does not synchronize now. Signing in again (for example after credentials expired)
+  keeps any saved choice, and it never replaces a chosen directory. `login` takes the
+  synchronization lock before signing in. While a cycle runs it is rejected with nothing changed;
+  retry a moment later. Changing the application or account requires `logout` first. It fails when secure
   credential storage is unavailable rather than storing tokens in plain text.
 - `login` requests only the app-folder permission (`Files.ReadWrite.AppFolder`)
   by default. `--full-drive` explicitly selects the FullDrive authorization
@@ -620,8 +626,10 @@ artisanlogbook sync onedrive logout
   kept as a labelled probe and reported as `[EXPECTED FAILURE]`. Exit code 0
   means the production request and path worked; see
   [live acceptance diagnostics](onedrive.md#live-acceptance-diagnostics).
-- `logout` removes locally cached credentials and the connection. Remote
-  history and local synchronization checkpoints are kept. It does not revoke
+- `logout` removes locally cached credentials and the connection, and stops automatic OneDrive
+  synchronization (a directory destination is unaffected). Local and remote history, checkpoints
+  and prepared publications are kept. If the settings file cannot be updated, nothing is signed
+  out and it reports the error. It does not revoke
   the consent granted on Microsoft's side; see
   [revoking access](onedrive.md#revoking-access).
 
@@ -652,10 +660,19 @@ automatic synchronization is on and its destination.
 
 ### Automatic synchronization
 
-`serve` synchronizes in the background only after it has been explicitly
-enabled for one destination. Signing in to OneDrive alone never enables it.
+`serve` synchronizes in the background with one destination. For OneDrive,
+connecting is enough:
 
 ```sh
+artisanlogbook sync onedrive login
+artisanlogbook serve
+```
+
+These commands are optional controls:
+
+```sh
+artisanlogbook serve --sync false        # this run only; saved preferences are unchanged
+artisanlogbook serve --sync true         # this run only; needs a configured destination
 artisanlogbook sync onedrive enable [--interval <SECONDS>] [--target-batch-mib <MIB>]
 artisanlogbook sync directory enable <PATH> [--interval <SECONDS>] [--target-batch-mib <MIB>]
 artisanlogbook sync disable
@@ -663,14 +680,22 @@ artisanlogbook sync disable
 
 - `--interval` is 60–86400 seconds (default 300). `--target-batch-mib` is
   1–1024 (default 8).
+- Precedence: `serve` options > a saved `enable` or `disable` > an existing
+  OneDrive connection > off. Without a connection or a saved destination,
+  nothing is contacted. Installations that were connected before upgrading
+  and have no saved choice synchronize without another command.
 - `enable` and `disable` only save preferences in the settings file; they do
   not contact the destination. Enabling another provider replaces the previous
-  destination. `sync onedrive enable` warns when not connected yet.
-  `sync directory enable` requires an existing directory outside the data
-  directory, like `sync directory run`.
-- `disable` keeps credentials, checkpoints and remote history.
-- Restart `serve` to apply a change. `serve --sync false` skips
-  synchronization for one run, and `--sync-interval` overrides the interval.
+  destination. `sync onedrive enable` re-enables after `disable` and warns
+  when not connected yet. `sync directory enable` requires an existing
+  directory outside the data directory, like `sync directory run`.
+- `disable` keeps credentials, checkpoints and remote history, and stays in
+  effect across restarts, upgrades and later `login`s until `enable`.
+- `sync onedrive run` synchronizes once regardless of these preferences.
+- Restart a running `serve` after `enable`, `disable` or a first `login` made
+  while it had no destination. Signing in again and `logout` are picked up by
+  a running `serve` without a restart. `--sync-interval` overrides the
+  interval for one run.
 - While `serve` owns the database, a manual `sync ... run` fails with the
   database lock message; rely on the automatic cycle instead.
 - `sync onedrive login` and `logout` are rejected while a cycle is running;

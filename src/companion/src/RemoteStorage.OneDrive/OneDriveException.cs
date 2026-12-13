@@ -33,7 +33,13 @@ public enum OneDriveFailure
     UploadSessionInvalid,
 
     /// <summary>The service returned a response the provider does not understand.</summary>
-    Protocol
+    Protocol,
+
+    /// <summary>
+    /// The service refused a request it understood (for example HTTP 400). Repeating the same request cannot succeed,
+    /// so it needs a fix or user intervention rather than a retry.
+    /// </summary>
+    RequestRejected
 }
 
 /// <summary>

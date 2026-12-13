@@ -28,8 +28,9 @@ public sealed class ServeSettings : DatabaseSettings
     public int? Port { get; init; }
 
     [CommandOption("--sync <BOOL>")]
-    [Description("Override the automatic synchronization preference for this invocation (default false). Enabling " +
-        "requires a destination configured with 'sync onedrive enable' or 'sync directory enable <PATH>'.")]
+    [Description("Override automatic synchronization for this invocation only; nothing is saved. Without it, the saved " +
+        "preference applies, else a OneDrive connection turns it on, else it is off. Enabling needs a destination: " +
+        "'sync onedrive login' or 'sync directory enable <PATH>'.")]
     public bool? Synchronization { get; init; }
 
     [CommandOption("--sync-interval <SECONDS>")]

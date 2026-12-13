@@ -33,7 +33,10 @@ public sealed record HttpSettings
     public int PreferredPort { get; init; } = 48721;
 }
 
-/// <summary>The one automatic synchronization destination of a serving host. Never contains credentials.</summary>
+/// <summary>
+/// Saved automatic synchronization preferences: the one destination of a serving host. Never contains credentials.
+/// See <see cref="EffectiveSynchronizationSettings"/> for how they combine with a OneDrive connection and overrides.
+/// </summary>
 public sealed record SynchronizationSettings
 {
     public const int DefaultIntervalSeconds = 300;
@@ -42,7 +45,14 @@ public sealed record SynchronizationSettings
     public const int DefaultTargetBatchMebibytes = 8;
     public const int MaximumTargetBatchMebibytes = 1024;
 
-    public bool Enabled { get; init; }
+    /// <summary>
+    /// The explicit choice; <see langword="null"/> means none was made, so a OneDrive connection implies synchronization.
+    /// An explicit <see langword="false"/> is never overridden by a connection or a sign-in.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? Enabled { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public SynchronizationProvider? Provider { get; init; }
 
     /// <summary>Absolute trusted shared directory; only for <see cref="SynchronizationProvider.Directory"/>.</summary>

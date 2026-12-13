@@ -28,6 +28,12 @@ public enum SynchronizationState
     /// <summary>The last cycle failed in a way retrying cannot fix (permissions, quota, missing namespace, integrity).</summary>
     InterventionRequired,
 
+    /// <summary>
+    /// The scheduler stopped after an unexpected internal failure; no further attempt happens until serve restarts.
+    /// Local imports and queries are unaffected.
+    /// </summary>
+    Faulted,
+
     Stopping
 }
 
@@ -54,6 +60,9 @@ public enum SynchronizationProblem
     /// <summary>The remote location is not a supported synchronization location.</summary>
     RemoteRejected,
 
+    /// <summary>The storage service permanently refused a request it understood (for example HTTP 400).</summary>
+    RequestRejected,
+
     Unexpected
 }
 
@@ -66,6 +75,7 @@ public sealed record SynchronizationRuntimeSnapshot
     public SynchronizationState State { get; init; } = SynchronizationState.Disabled;
     public bool Enabled { get; init; }
     public SynchronizationProvider? Provider { get; init; }
+    public SynchronizationPreferenceSource Source { get; init; } = SynchronizationPreferenceSource.Default;
     public TimeSpan Interval { get; init; } = TimeSpan.FromSeconds(SynchronizationSettings.DefaultIntervalSeconds);
     public DateTimeOffset? LastAttemptAt { get; init; }
     public DateTimeOffset? LastSuccessAt { get; init; }

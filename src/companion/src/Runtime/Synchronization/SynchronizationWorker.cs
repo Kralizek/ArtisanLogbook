@@ -12,6 +12,9 @@ namespace ArtisanLogbook.Runtime;
 /// C10 hosted scheduler for automatic synchronization. It owns timing, admission, retry and status only; each cycle is
 /// one C08 <see cref="SynchronizationService.SynchronizeAsync"/> call against the host-owned C03 store, holding an
 /// admission lease for the whole attempt. C08 keeps checkpoints, prepared publications and conflict handling.
+/// Each cycle takes the C08 state lock before it reads the connection or authenticates, so a sign-in or sign-out
+/// (which holds the same lock) can never interleave with it. An unexpected failure outside a cycle stops the worker
+/// permanently and visibly (<see cref="SynchronizationState.Faulted"/>); it is never restarted in a loop.
 /// </summary>
 internal sealed class SynchronizationWorker(
     CompanionRuntimeConfiguration configuration,
@@ -28,7 +31,7 @@ internal sealed class SynchronizationWorker(
 {
     private readonly object _gate = new();
     private readonly CancellationTokenSource _stopping = new();
-    private readonly SynchronizationSettings? _settings = configuration.EffectiveSettings.Synchronization;
+    private readonly EffectiveSynchronizationSettings _settings = configuration.Synchronization;
     private SynchronizationSchedule? _schedule;
     private TaskCompletionSource _wake = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private CancellationTokenRegistration _started;
@@ -39,16 +42,20 @@ internal sealed class SynchronizationWorker(
     private SynchronizationProblem _reported;
     private int _reportedIssues;
 
-    private bool Enabled => _settings is { Enabled: true };
+    private bool Enabled => _settings.Enabled;
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
         status.Update(_ => new SynchronizationRuntimeSnapshot
         {
-            State = Enabled ? SynchronizationState.Waiting : SynchronizationState.Disabled,
+            State = !Enabled ? SynchronizationState.Disabled
+                : _settings.Provider is null ? SynchronizationState.ConfigurationRequired
+                : SynchronizationState.Waiting,
             Enabled = Enabled,
-            Provider = _settings?.Provider,
-            Interval = TimeSpan.FromSeconds(_settings?.IntervalSeconds ?? SynchronizationSettings.DefaultIntervalSeconds)
+            Provider = _settings.Provider,
+            Source = _settings.Source,
+            Interval = TimeSpan.FromSeconds(_settings.IntervalSeconds),
+            Problem = Enabled && _settings.Provider is null ? SynchronizationProblem.ConfigurationRequired : SynchronizationProblem.None
         });
         _started = lifetime.ApplicationStarted.Register(Begin);
         _stoppingRegistration = lifetime.ApplicationStopping.Register(BeginStopping);
@@ -76,7 +83,15 @@ internal sealed class SynchronizationWorker(
             logger.LogInformation(CompanionEvents.SynchronizationPreference, "Automatic synchronization: off");
             return;
         }
-        SynchronizationSettings settings = _settings!;
+        EffectiveSynchronizationSettings settings = _settings;
+        if (settings.Provider is null)
+        {
+            // Startup-only configuration: a destination chosen later needs a restart, so nothing is scheduled.
+            logger.LogWarning(CompanionEvents.SynchronizationProblem,
+                "Automatic synchronization is enabled without a destination. Run 'artisanlogbook sync onedrive login' " +
+                "or 'artisanlogbook sync directory enable <PATH>', then restart serve.");
+            return;
+        }
         logger.LogInformation(CompanionEvents.SynchronizationPreference,
             "Automatic synchronization: on ({SynchronizationProvider}, every {SynchronizationIntervalSeconds} seconds)",
             ProviderName(settings.Provider), settings.IntervalSeconds);
@@ -120,7 +135,7 @@ internal sealed class SynchronizationWorker(
         logger.LogDebug("Local history changed; a synchronization cycle is pending.");
     }
 
-    private async Task RunAsync(SynchronizationSettings settings, CancellationToken token)
+    private async Task RunAsync(EffectiveSynchronizationSettings settings, CancellationToken token)
     {
         try
         {
@@ -147,8 +162,11 @@ internal sealed class SynchronizationWorker(
                         Task delay = clock.WaitUntilAsync(until, wait.Token);
                         await Task.WhenAny(delay, wake).ConfigureAwait(false);
                         await wait.CancelAsync().ConfigureAwait(false);
+                        token.ThrowIfCancellationRequested();
+                        // A failed wait faults the worker rather than spinning the loop.
+                        if (delay.IsFaulted)
+                            await delay.ConfigureAwait(false);
                     }
-                    token.ThrowIfCancellationRequested();
                     if (held && !string.Equals(destinations.Stamp(settings), _heldStamp, StringComparison.Ordinal))
                     {
                         lock (_gate)
@@ -165,11 +183,35 @@ internal sealed class SynchronizationWorker(
         }
         catch (Exception exception)
         {
-            logger.LogError(exception, "Automatic synchronization stopped unexpectedly; local history is unaffected.");
+            Fault(exception, token);
         }
     }
 
-    private async Task CycleAsync(SynchronizationSettings settings, CancellationToken token)
+    /// <summary>
+    /// The scheduler itself failed. Stop accepting triggers, release the history-change subscription and report a
+    /// terminal state with no next attempt; local imports and queries continue. Only the exception type is logged,
+    /// because messages may carry paths or request details.
+    /// </summary>
+    private void Fault(Exception exception, CancellationToken token)
+    {
+        lock (_gate)
+        {
+            _accepting = false;
+            changes.Changed -= OnHistoryChanged;
+        }
+        logger.LogError(CompanionEvents.SynchronizationProblem,
+            "Automatic synchronization stopped unexpectedly ({ExceptionType}) and will not run again until serve is " +
+            "restarted. Local imports and queries continue; restart serve, and report the problem if it recurs.",
+            exception.GetType().Name);
+        status.Update(current => current with
+        {
+            State = token.IsCancellationRequested ? SynchronizationState.Stopping : SynchronizationState.Faulted,
+            Problem = SynchronizationProblem.Unexpected,
+            NextAttemptAt = null
+        });
+    }
+
+    private async Task CycleAsync(EffectiveSynchronizationSettings settings, CancellationToken token)
     {
         lock (_gate)
             _schedule!.Begin();
@@ -180,7 +222,6 @@ internal sealed class SynchronizationWorker(
             LastAttemptAt = started,
             NextAttemptAt = null
         });
-        string stamp = destinations.Stamp(settings);
         token.ThrowIfCancellationRequested();
         IDisposable lease;
         try
@@ -193,45 +234,63 @@ internal sealed class SynchronizationWorker(
         }
 
         Attempt attempt;
+        string stamp;
         using (lease)
         {
+            SynchronizationStateLock? held = null;
             try
             {
-                using SynchronizationDestination destination = await destinations
-                    .OpenAsync(settings, configuration.DatabasePath, token).ConfigureAwait(false);
-                SyncSummary summary = await new SynchronizationService(services.GetRequiredService<Store>(), destination.Storage, destination.Location,
-                    paths.SynchronizationDirectory, new SynchronizationOptions
-                    {
-                        TargetBatchBytes = settings.TargetBatchMebibytes * 1024L * 1024L
-                    }).SynchronizeAsync(token).ConfigureAwait(false);
-                attempt = summary.Outcome == SyncOutcome.StorageUnavailable
-                    ? new(ProblemOf(summary.Failure?.Kind), summary.Failure?.RetryAfter, summary.Error, summary)
-                    : new(SynchronizationProblem.None, null, null, summary);
+                // The connection is read, authenticated and used under the lock that sign-in and sign-out also hold.
+                held = SynchronizationService.AcquireStateLock(paths.SynchronizationDirectory);
             }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            catch (SynchronizationBusyException)
             {
-                throw;
             }
-            catch (SynchronizationDestinationException exception)
-            {
-                attempt = new(exception.Problem, null, exception.Message);
-            }
-            catch (SynchronizationBusyException exception)
-            {
-                attempt = new(SynchronizationProblem.Busy, null, exception.Message);
-            }
-            catch (InvalidDataException exception)
-            {
-                attempt = new(SynchronizationProblem.RemoteRejected, null, exception.Message);
-            }
-            catch (Exception exception)
-            {
-                logger.LogDebug("Synchronization cycle failed with {ExceptionType}.", exception.GetType().FullName);
-                attempt = new(SynchronizationProblem.Unexpected, null, exception.GetType().Name,
-                    Permanent: exception is InvalidOperationException);
-            }
+            stamp = destinations.Stamp(settings);
+            if (held is null)
+                attempt = new(SynchronizationProblem.Busy, null,
+                    "Another synchronization or connection change holds the synchronization lock.");
+            else
+                using (held)
+                    attempt = await AttemptAsync(settings, held, token).ConfigureAwait(false);
         }
         Complete(attempt, stamp);
+    }
+
+    private async Task<Attempt> AttemptAsync(EffectiveSynchronizationSettings settings, SynchronizationStateLock held,
+        CancellationToken token)
+    {
+        try
+        {
+            using SynchronizationDestination destination = await destinations
+                .OpenAsync(settings, configuration.DatabasePath, token).ConfigureAwait(false);
+            SyncSummary summary = await new SynchronizationService(services.GetRequiredService<Store>(), destination.Storage,
+                destination.Location, paths.SynchronizationDirectory, new SynchronizationOptions
+                {
+                    TargetBatchBytes = settings.TargetBatchMebibytes * 1024L * 1024L
+                }).SynchronizeAsync(held, token).ConfigureAwait(false);
+            return summary.Outcome == SyncOutcome.StorageUnavailable
+                ? new(ProblemOf(summary.Failure?.Kind), summary.Failure?.RetryAfter, summary.Error, summary)
+                : new(SynchronizationProblem.None, null, null, summary);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (SynchronizationDestinationException exception)
+        {
+            return new(exception.Problem, null, exception.Message);
+        }
+        catch (InvalidDataException exception)
+        {
+            return new(SynchronizationProblem.RemoteRejected, null, exception.Message);
+        }
+        catch (Exception exception)
+        {
+            logger.LogDebug("Synchronization cycle failed with {ExceptionType}.", exception.GetType().FullName);
+            return new(SynchronizationProblem.Unexpected, null, exception.GetType().Name,
+                Permanent: exception is InvalidOperationException);
+        }
     }
 
     private void Complete(Attempt attempt, string stamp)
@@ -300,6 +359,7 @@ internal sealed class SynchronizationWorker(
         SyncFailureKind.Integrity => SynchronizationProblem.Integrity,
         SyncFailureKind.ConfigurationChanged => SynchronizationProblem.ConfigurationChanged,
         SyncFailureKind.NamespaceUnavailable => SynchronizationProblem.NamespaceUnavailable,
+        SyncFailureKind.Rejected => SynchronizationProblem.RequestRejected,
         _ => SynchronizationProblem.Unavailable
     };
 
@@ -364,6 +424,10 @@ internal sealed class SynchronizationWorker(
         SynchronizationProblem.Integrity =>
             "stored synchronization content failed integrity verification. See 'artisanlogbook sync status'.",
         SynchronizationProblem.RemoteRejected => "the location is not a supported synchronization location.",
+        SynchronizationProblem.RequestRejected =>
+            "the storage service permanently rejected a synchronization request; repeating it will not help. Run " +
+            "'artisanlogbook sync onedrive diagnose' and report the result. The next attempt is in an hour, or after " +
+            "signing in again.",
         _ => "an unexpected error occurred; run serve with --verbose for details. The next attempt is in an hour."
     };
 
@@ -376,6 +440,7 @@ internal sealed class SynchronizationWorker(
         SynchronizationProblem.RootUnavailable => "root-unavailable",
         SynchronizationProblem.NamespaceUnavailable => "namespace-unavailable",
         SynchronizationProblem.RemoteRejected => "remote-rejected",
+        SynchronizationProblem.RequestRejected => "request-rejected",
         SynchronizationProblem.ConfigurationChanged => "configuration-changed",
         _ => problem.ToString().ToLowerInvariant()
     };

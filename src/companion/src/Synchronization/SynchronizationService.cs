@@ -49,14 +49,15 @@ public sealed class SynchronizationService
     internal Func<string, CancellationToken, Task>? FaultPoint { get; init; }
 
     /// <summary>
-    /// Takes the installation's exclusive synchronization lock without synchronizing, so a connection or credential
-    /// change cannot interleave with a running cycle. Throws <see cref="SynchronizationBusyException"/> when a cycle
-    /// (manual or automatic) holds it.
+    /// Takes the installation's exclusive synchronization lock without waiting. Callers hold it while they read,
+    /// authenticate, change or remove a storage connection, and may then run a cycle under it with
+    /// <see cref="SynchronizeAsync(SynchronizationStateLock, CancellationToken)"/>. Throws
+    /// <see cref="SynchronizationBusyException"/> when a cycle or connection change (in any process) holds it.
     /// </summary>
-    public static IDisposable AcquireStateLock(string stateDirectory)
+    public static SynchronizationStateLock AcquireStateLock(string stateDirectory)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(stateDirectory);
-        return SyncStateLock.Acquire(Path.GetFullPath(stateDirectory));
+        return SynchronizationStateLock.Acquire(Path.GetFullPath(stateDirectory));
     }
 
     /// <summary>Reads durable synchronization state without touching history or storage.</summary>
@@ -77,7 +78,26 @@ public sealed class SynchronizationService
     public async Task<SyncSummary> SynchronizeAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        using SyncStateLock _ = SyncStateLock.Acquire(_stateDirectory);
+        using SynchronizationStateLock held = SynchronizationStateLock.Acquire(_stateDirectory);
+        return await RunAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Runs one cycle under a lock the caller already holds (see <see cref="AcquireStateLock"/>), so the connection the
+    /// storage was built from cannot change between reading it and synchronizing. The caller keeps ownership of the lock.
+    /// </summary>
+    public async Task<SyncSummary> SynchronizeAsync(SynchronizationStateLock held, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(held);
+        StringComparison comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!held.IsHeld || !string.Equals(held.Directory, _stateDirectory, comparison))
+            throw new ArgumentException("The synchronization state lock of this installation must be held.", nameof(held));
+        cancellationToken.ThrowIfCancellationRequested();
+        return await RunAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<SyncSummary> RunAsync(CancellationToken cancellationToken)
+    {
         using SyncStateStore state = SyncStateStore.Open(_stateDirectory);
         return await new Cycle(this, state, cancellationToken).RunAsync().ConfigureAwait(false);
     }
@@ -171,6 +191,7 @@ public sealed class SynchronizationService
                 StorageFailureKind.RootUnavailable => SyncFailureKind.RootUnavailable,
                 StorageFailureKind.Integrity => SyncFailureKind.Integrity,
                 StorageFailureKind.ConfigurationChanged => SyncFailureKind.ConfigurationChanged,
+                StorageFailureKind.Rejected => SyncFailureKind.Rejected,
                 _ => SyncFailureKind.Unavailable
             },
             exception.RetryAfter);

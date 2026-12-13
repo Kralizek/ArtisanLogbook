@@ -62,9 +62,11 @@ public static class CompanionCommandApp
             {
                 sync.SetDescription("Synchronize history with other installations through a storage provider. Each " +
                     "provider's 'run' action performs one manual cycle: import other installations' batches, then publish " +
-                    "local changes. A provider's 'enable' action makes 'serve' synchronize automatically.");
+                    "local changes. Connecting OneDrive with 'sync onedrive login' makes 'serve' synchronize " +
+                    "automatically unless 'sync disable' was saved; 'enable' actions choose or re-enable a destination.");
                 sync.AddExample("sync", "onedrive", "login");
                 sync.AddExample("sync", "onedrive", "run");
+                sync.AddExample("sync", "disable");
                 sync.AddExample("sync", "onedrive", "enable");
                 sync.AddExample("sync", "directory", "run", "shared");
                 sync.AddExample("sync", "status");
@@ -73,13 +75,13 @@ public static class CompanionCommandApp
                         "checkpoints and issues for all providers, without contacting remote storage.")
                     .WithExample(["sync", "status"]);
                 sync.AddCommand<SyncDisableCommand>("disable")
-                    .WithDescription("Stop automatic synchronization in 'serve' (takes effect when serve restarts). " +
-                        "Credentials, checkpoints and the configured destination are kept.")
+                    .WithDescription("Save a choice to stop automatic synchronization in 'serve' (takes effect when serve " +
+                        "restarts); signing in again does not undo it. Credentials, checkpoints and the destination are kept.")
                     .WithExample(["sync", "disable"]);
                 sync.AddBranch("onedrive", onedrive =>
                 {
                     onedrive.SetDescription("Synchronize through the app folder of a personal OneDrive (Microsoft Graph). " +
-                        "Sign in once with 'login', then synchronize with 'run'.");
+                        "Sign in once with 'login'; 'serve' then synchronizes automatically, and 'run' synchronizes once.");
                     onedrive.AddExample("sync", "onedrive", "login");
                     onedrive.AddExample("sync", "onedrive", "run");
                     onedrive.AddExample("sync", "onedrive", "run", "--diagnostics");
@@ -94,7 +96,9 @@ public static class CompanionCommandApp
                         .WithExample(["sync", "onedrive", "run", "--database", "history.duckdb", "--target-batch-mib", "16"]);
                     onedrive.AddCommand<OneDriveLoginCommand>("login")
                         .WithDescription("Sign in with a personal Microsoft account (device code, or --browser) and bind its " +
-                            "app folder. Uses the official Artisan Logbook application unless --client-id overrides it.")
+                            "app folder; 'serve' then synchronizes automatically unless another destination or 'sync disable' " +
+                            "was saved. Signing in again refreshes credentials and keeps those choices. Uses the official " +
+                            "Artisan Logbook application unless --client-id overrides it.")
                         .WithExample(["sync", "onedrive", "login"])
                         .WithExample(["sync", "onedrive", "login", "--browser"])
                         .WithExample(["sync", "onedrive", "login", "--full-drive"]);
@@ -109,13 +113,14 @@ public static class CompanionCommandApp
                         .WithExample(["sync", "onedrive", "diagnose"])
                         .WithExample(["sync", "onedrive", "diagnose", "--keep"]);
                     onedrive.AddCommand<OneDriveEnableCommand>("enable")
-                        .WithDescription("Make 'serve' synchronize automatically through the connected OneDrive, silently " +
-                            "and without interactive sign-in (takes effect when serve restarts).")
+                        .WithDescription("Optional: choose OneDrive for automatic synchronization in 'serve' (silently, " +
+                            "without interactive sign-in), re-enable it after 'sync disable', or set its interval and batch " +
+                            "size. Takes effect when serve restarts.")
                         .WithExample(["sync", "onedrive", "enable"])
                         .WithExample(["sync", "onedrive", "enable", "--interval", "600"]);
                     onedrive.AddCommand<OneDriveLogoutCommand>("logout")
-                        .WithDescription("Remove cached credentials and the connection; remote history and local " +
-                            "checkpoints are kept.")
+                        .WithDescription("Remove cached credentials and the connection and stop automatic OneDrive " +
+                            "synchronization; history, checkpoints and remote batches are kept.")
                         .WithExample(["sync", "onedrive", "logout"]);
                 });
                 sync.AddBranch("directory", directory =>

@@ -63,7 +63,13 @@ public enum StorageFailureKind
     Integrity,
 
     /// <summary>The location's configuration or credentials changed during the operation; retry with the new one.</summary>
-    ConfigurationChanged
+    ConfigurationChanged,
+
+    /// <summary>
+    /// The service understood and permanently refused the request (for example HTTP 400). Repeating the same request
+    /// cannot succeed; it needs a fix or user intervention.
+    /// </summary>
+    Rejected
 }
 
 /// <summary>The storage location is unavailable, inaccessible or failed transiently. Retrying later is safe.</summary>

@@ -887,6 +887,14 @@ public sealed partial class OneDriveStorage : ISyncStorage
         status is HttpStatusCode.TooManyRequests or HttpStatusCode.InternalServerError or HttpStatusCode.BadGateway
             or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout;
 
+    /// <summary>
+    /// Statuses meaning the service understood and refused this request; repeating the same request cannot succeed.
+    /// </summary>
+    private static bool IsRejected(HttpStatusCode status) =>
+        status is HttpStatusCode.BadRequest or HttpStatusCode.MethodNotAllowed or HttpStatusCode.NotAcceptable
+            or HttpStatusCode.LengthRequired or HttpStatusCode.RequestEntityTooLarge or HttpStatusCode.RequestUriTooLong
+            or HttpStatusCode.UnsupportedMediaType or HttpStatusCode.UnprocessableEntity;
+
     private static bool IsTransport(Exception exception, CancellationToken cancellationToken) =>
         exception is HttpRequestException or IOException
         || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested);
@@ -1013,6 +1021,7 @@ public sealed partial class OneDriveStorage : ISyncStorage
             HttpStatusCode.InsufficientStorage => OneDriveFailure.QuotaExceeded,
             HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable => OneDriveFailure.Throttled,
             _ when status >= 500 => OneDriveFailure.Server,
+            _ when IsRejected(response.StatusCode) => OneDriveFailure.RequestRejected,
             _ => OneDriveFailure.Protocol
         };
         string message = failure switch
@@ -1026,17 +1035,20 @@ public sealed partial class OneDriveStorage : ISyncStorage
             OneDriveFailure.QuotaExceeded => $"The OneDrive storage quota is exhausted ({detail}); free space and retry.",
             OneDriveFailure.Throttled => $"Microsoft Graph throttled the request to {operation} ({detail}); retry later.",
             OneDriveFailure.Server => $"Microsoft Graph failed to {operation} ({detail}); retry later.",
+            OneDriveFailure.RequestRejected =>
+                $"Microsoft Graph rejected the request to {operation} ({detail}); repeating it will not help.",
             _ => $"Microsoft Graph could not {operation} ({detail})."
         };
         if (diagnostics.RequestId is { } requestId)
             message += $" Microsoft request-id: {requestId}.";
-        if (failure is OneDriveFailure.Protocol or OneDriveFailure.PermissionDenied)
+        if (failure is OneDriveFailure.Protocol or OneDriveFailure.RequestRejected or OneDriveFailure.PermissionDenied)
             message += " Run 'artisanlogbook sync onedrive run --diagnostics' for sanitized request details.";
         return new(failure, message)
         {
             ErrorCode = code,
             Diagnostics = diagnostics,
-            RetryAfter = failure == OneDriveFailure.Throttled ? RequestedDelay(response) : null
+            // Every retryable status keeps its requested delay, including a final 502/504 whose retries are exhausted.
+            RetryAfter = IsRetryable(response.StatusCode) ? RequestedDelay(response) : null
         };
     }
 
@@ -1123,6 +1135,7 @@ public sealed partial class OneDriveStorage : ISyncStorage
         OneDriveFailure.Network => StorageFailureKind.Network,
         OneDriveFailure.Server or OneDriveFailure.UploadSessionInvalid => StorageFailureKind.Server,
         OneDriveFailure.QuotaExceeded => StorageFailureKind.QuotaExceeded,
+        OneDriveFailure.RequestRejected => StorageFailureKind.Rejected,
         _ => StorageFailureKind.Unavailable
     };
 

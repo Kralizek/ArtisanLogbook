@@ -139,7 +139,7 @@ public sealed class SyncCommandTests
 
         (exit, output) = await Run(a, "sync", "directory", "enable", _shared, "--interval", "600");
         Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
-        Assert.That(output, Does.Contain("every 600 seconds").And.Contain("Restart 'artisanlogbook serve'"));
+        Assert.That(output, Does.Contain("every 600 seconds").And.Contain("Restart a running 'artisanlogbook serve'"));
         SynchronizationSettings saved = new CompanionSettingsStore(a).Load().Settings!.Synchronization!;
         Assert.That(saved, Is.EqualTo(new SynchronizationSettings
         {
@@ -151,7 +151,7 @@ public sealed class SyncCommandTests
         Assert.That(Directory.Exists(a.SynchronizationDirectory), Is.False, "Enabling never synchronizes.");
         Assert.That(Directory.EnumerateFileSystemEntries(_shared), Is.Empty);
         (exit, output) = await Run(a, "sync", "status");
-        Assert.That(output, Does.Contain($"Automatic synchronization: on (directory {_shared}, every 600 seconds, target batch 8 MiB)"));
+        Assert.That(output, Does.Contain($"Automatic synchronization: on (directory {_shared}, every 600 seconds, target batch 8 MiB; saved preference)"));
 
         (exit, output) = await Run(a, "sync", "onedrive", "enable", "--target-batch-mib", "16");
         Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
@@ -163,7 +163,7 @@ public sealed class SyncCommandTests
         (exit, output) = await Run(a, "sync", "disable");
         Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
         Assert.That(new CompanionSettingsStore(a).Load().Settings!.Synchronization!.Enabled, Is.False);
-        Assert.That((await Run(a, "sync", "status")).Output, Does.Contain("Automatic synchronization: off (last destination: OneDrive)"));
+        Assert.That((await Run(a, "sync", "status")).Output, Does.Contain("Automatic synchronization: off (saved preference; destination: OneDrive)"));
         Assert.That((await Run(a, "sync", "disable")).Output, Does.Contain("already disabled"));
 
         (exit, output) = await Run(a, "serve", "--help");

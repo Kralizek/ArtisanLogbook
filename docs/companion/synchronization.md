@@ -353,11 +353,17 @@ remote history.
 
 ### Configuration
 
-Automatic synchronization is off until it is explicitly enabled. Signing in to
-OneDrive does not enable it.
+Connecting OneDrive is the normal way to turn it on:
 
 ```sh
-artisanlogbook sync onedrive enable                    # OneDrive, using the existing connection
+artisanlogbook sync onedrive login    # connect; automatic synchronization is now on
+artisanlogbook serve                  # synchronizes while it runs
+```
+
+The other commands are optional controls:
+
+```sh
+artisanlogbook sync onedrive enable                    # OneDrive: re-enable, or switch from a directory
 artisanlogbook sync directory enable <PATH>            # a trusted shared directory
 artisanlogbook sync onedrive enable --interval 900 --target-batch-mib 16
 artisanlogbook sync disable                            # keeps credentials, checkpoints and remote history
@@ -368,7 +374,7 @@ artisanlogbook serve --sync-interval 120               # this run only: another 
 
 | Preference | Default | Range |
 | --- | --- | --- |
-| Enabled | off | |
+| Enabled | off, or on when OneDrive is connected and nothing was saved | |
 | Destination | none | `onedrive`, or `directory` with an absolute path |
 | Interval | 300 seconds | 60–86400 seconds |
 | Target batch size | 8 MiB (the C08 default) | 1–1024 MiB |
@@ -379,16 +385,42 @@ artisanlogbook serve --sync-interval 120               # this run only: another 
   existing connection file and platform credential store.
 - Only one destination is active. Enabling another provider replaces the
   previous destination and keeps the interval and batch size.
-- Precedence is `serve` options > saved preferences > defaults. `--sync true`
-  only applies a saved destination; without one, `serve` refuses to start and
-  names the `enable` commands.
-- Preferences are read when `serve` starts. Restart `serve` after `enable`,
-  `disable` or a preference change. A OneDrive sign-in while serving is picked
-  up without a restart (see below).
-- Settings files written before C10 load with synchronization off and are not
-  rewritten. The `synchronization` section is only written once it has been
-  configured. Older Companion versions reject a settings file that contains
-  it, so run `sync disable` and remove the section before downgrading.
+- Precedence, resolved once when `serve` starts:
+
+  | Source | Example | Effect |
+  | --- | --- | --- |
+  | Invocation | `serve --sync false`, `--sync true`, `--sync-interval` | This run only; never saved |
+  | Explicit saved choice | `sync onedrive enable`, `sync directory enable`, `sync disable` | Kept across restarts, upgrades and every `login` |
+  | OneDrive connection | `sync onedrive login` with nothing saved | On, with OneDrive |
+  | Default | nothing connected or saved | Off; no remote requests |
+
+  The saved `enabled` value is optional. "Not saved" (absent or `null`) is
+  different from an explicit `false`, so a default value read from an older
+  file is never treated as a decision. A connection never overrides a saved
+  destination or a saved `false`. `--sync true` with no usable destination
+  starts `serve` in `ConfigurationRequired` and never picks a connection
+  arbitrarily. `sync status` prints the effective value and its source.
+- `login` writes no settings. A first connection turns synchronization on
+  through the precedence above. Reauthentication and mode changes keep the
+  saved choice, and `login` never replaces a chosen directory. `logout` turns
+  OneDrive synchronization off: it resets a saved "on" for OneDrive to "not
+  saved", leaves a saved `false` or a directory alone, and keeps checkpoints,
+  prepared publications and all history. The per-command table, and recovery
+  from failures between the connection and settings stores, are in
+  [OneDrive](onedrive.md#connection-and-automatic-synchronization).
+- Preferences are read when `serve` starts. Restart a running `serve` after
+  `sync disable`, `sync onedrive enable`, `sync directory enable`, another
+  preference change, or a first OneDrive `login` made while it was running
+  without a destination. These changes are picked up without a restart:
+  re-signing in to the same connection, an authorization-mode change, and
+  `logout`, which leads to `ConfigurationRequired`.
+- Settings files written before C10 load without a saved choice and are not
+  rewritten. They synchronize only if OneDrive is already connected, so an
+  upgraded connected installation needs no extra command. The
+  `synchronization` section is only written once it has been configured.
+  Older Companion versions reject a settings file that contains it, so remove
+  the section before downgrading (and keep the OneDrive connection only if
+  you want the older version to synchronize manually).
 - 300 seconds keeps remote discovery reasonably current without listing the
   destination more than 12 times an hour. Each cycle lists every stream, so
   shorter intervals cost more requests.
@@ -424,14 +456,42 @@ through `StorageUnavailableException`. Human-readable messages are not parsed.
 | No destination, no OneDrive connection, unreadable connection | `ConfigurationRequired` | Waits; checks the configuration every 30 seconds |
 | Silent token acquisition fails (expired, revoked, interaction required) | `AuthenticationRequired` | No browser, device code, account switch or escalation. Resumes after `artisanlogbook sync onedrive login` |
 | Network, server errors, temporarily unavailable location, busy state lock | `Backoff` | Exponential backoff from 30 seconds to 30 minutes |
-| Throttling | `Backoff` | The same backoff, but never shorter than the provider's `Retry-After` |
+| Throttling, or a retryable server error that carries `Retry-After` | `Backoff` | The same backoff, but never shorter than the provider's required delay, even beyond the 30-minute cap |
 | Permission denied, quota exceeded, location missing or replaced | `InterventionRequired` | Retries once an hour, or sooner after a configuration change |
+| Request rejected as invalid (for example a non-retryable `400`) | `InterventionRequired` (`request-rejected`) | Not repeated by import triggers; retries once an hour, or sooner after a connection change. Run `sync onedrive diagnose` and report it |
+| Unexpected failure of the worker itself (outside a cycle) | `Faulted` | Synchronization stops until `serve` restarts; see below |
 | Namespace marker missing at a known location | `InterventionRequired` | Never reinitialized automatically; run `sync ... run --reinitialize` manually only after checking the location (see the [CLI](cli.md#synchronization)) |
 | Conflicts, rejected or incomplete batches | `CompletedWithIssues` | C08 semantics: the stream is blocked, the rest continues |
 | Shutdown | `Stopping` | Remote requests are cancelled; durable progress is kept |
 
 - Import triggers never bypass a backoff deadline or an intervention hold.
 - A completed cycle resets the backoff.
+- The required delay is part of the provider-independent failure
+  (`StorageUnavailableException.RetryAfter`, then `SyncSummary.Failure`), so
+  C08 and C10 never depend on Microsoft Graph. OneDrive keeps it even when its
+  own final retry attempt fails with `Server` (for example `502` or `504`).
+- `SyncFailureKind.Rejected` means the destination refused the request itself.
+  Sending it again cannot succeed, unlike `Unavailable` (for example a
+  malformed response), `Network`, `Server` or an expired upload session, which
+  keep bounded backoff. The manual CLI reports all of these as "incomplete"
+  with exit code 1.
+
+#### Unexpected worker termination
+
+A cycle's own failures are always classified as above. If the worker loop
+itself fails (for example its clock or trigger handling), the worker:
+
+1. stops accepting triggers and releases its history-change subscription;
+2. logs `Automatic synchronization stopped unexpectedly (<exception type>)`
+   at error level, without the exception message, paths, credentials or
+   request details;
+3. reports `Faulted` with problem `unexpected`, no running cycle and no next
+   attempt.
+
+It is not restarted automatically, to avoid a restart loop. Monitoring,
+imports, analytics and the web UI continue. Restart `serve` to resume
+synchronization, and report the problem if it recurs. Stopping the host
+afterwards is safe and idempotent.
 - Prepared publications survive failures and are retried unchanged.
 - Local monitoring, imports and analytics continue throughout. A failure never
   stops the host.
@@ -441,7 +501,10 @@ through `StorageUnavailableException`. Human-readable messages are not parsed.
 - The worker resolves the host-owned C03 `HistoryStore` singleton. There is no
   second writable connection and no new ownership mechanism.
 - Each cycle holds a `CompanionWorkAdmission` lease for its whole duration, so
-  shutdown waits for it, and it takes the existing C08 interprocess state lock.
+  shutdown waits for it. It takes the existing C08 interprocess state lock
+  **before** it reads the connection or creates the credential cache, and
+  passes the held lock to `SynchronizeAsync`, which would otherwise acquire
+  it again (the lock is not reentrant).
 - C03 serializes writes per operation. C08 writes in short transactions and
   never holds one across a network request, so C07 imports and REST/GraphQL
   queries interleave with a running cycle. No application-wide database gate
@@ -451,12 +514,22 @@ through `StorageUnavailableException`. Human-readable messages are not parsed.
 
 ### Credential lifecycle while serving
 
-- The connection is reloaded for each cycle. If it changes during a cycle, the
-  storage aborts before its next request and the cycle is retried against the
-  new connection, so stale credentials are never used after a change.
-- `sync onedrive login` and `logout` take the C08 state lock. While a cycle is
-  running they are rejected with a retry instruction. Between cycles they are
-  allowed. Changing accounts still requires `logout` first.
+- The C08 state lock is also the connection and credential boundary. `login`,
+  `logout`, `onedrive status`, `onedrive diagnose`, standalone `run` and every
+  hosted cycle hold it while they read the connection, authenticate, change
+  the credential cache, account or mode, or save or remove the connection. All
+  of these are therefore serialized: a cycle never starts remote work with a
+  superseded connection, and a `logout` cannot be undone by a `login` that
+  read the connection earlier.
+- `login` takes the lock before any sign-in. While a cycle is running, it is
+  rejected before authentication starts, so no consent is requested, including
+  for `--full-drive`, and no credential changes. Between cycles it is allowed.
+  Changing accounts still requires `logout` first.
+- The connection is also reloaded and stamped for each cycle. If it changes
+  anyway (for example by editing the file), the storage aborts before its
+  next request.
+- The lock does not involve DuckDB, so ingestion and queries continue during
+  an interactive sign-in.
 - After an authentication or configuration problem, a new connection resumes
   synchronization within about 30 seconds without restarting `serve`.
 

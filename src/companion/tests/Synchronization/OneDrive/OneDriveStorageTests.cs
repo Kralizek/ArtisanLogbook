@@ -678,6 +678,49 @@ public sealed class OneDriveStorageTests
         Assert.That(_graph.Requests, Has.Count.EqualTo(4), "One throttled request plus three bounded attempts.");
     }
 
+    [Test]
+    public void FinalServerFailuresKeepTheirRequiredDelayInBothFormats()
+    {
+        DateTimeOffset now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        _graph.Intercept = _ => FakeGraph.Error(HttpStatusCode.BadGateway, "generalException", TimeSpan.FromHours(2));
+        StorageUnavailableException gateway = Assert.ThrowsAsync<StorageUnavailableException>(
+            () => _graph.Storage(options: new() { TimeProvider = new FixedTime(now), MaxAttempts = 1 }).ListAsync(null, CancellationToken.None))!;
+        Assert.That((FailureOf(gateway), gateway.Kind, gateway.RetryAfter),
+            Is.EqualTo((OneDriveFailure.Server, StorageFailureKind.Server, (TimeSpan?)TimeSpan.FromHours(2))),
+            "A final 502 keeps a delay beyond any retry budget.");
+
+        _graph.Intercept = _ => FakeGraph.Error(HttpStatusCode.BadGateway, "generalException", TimeSpan.FromSeconds(20));
+        StorageUnavailableException exhausted = Assert.ThrowsAsync<StorageUnavailableException>(
+            () => _graph.Storage(options: new() { MaxAttempts = 3 }).ListAsync(null, CancellationToken.None))!;
+        Assert.That((exhausted.Kind, exhausted.RetryAfter), Is.EqualTo((StorageFailureKind.Server, (TimeSpan?)TimeSpan.FromSeconds(20))));
+        Assert.That(_graph.Delays, Is.EqualTo(new[] { TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(20) }));
+
+        _graph.Intercept = _ =>
+        {
+            HttpResponseMessage response = FakeGraph.Error(HttpStatusCode.GatewayTimeout, "gatewayTimeout");
+            response.Headers.RetryAfter = new RetryConditionHeaderValue(now.AddSeconds(45));
+            return response;
+        };
+        StorageUnavailableException timeout = Assert.ThrowsAsync<StorageUnavailableException>(
+            () => _graph.Storage(options: new() { TimeProvider = new FixedTime(now), MaxAttempts = 2 })
+                .ListAsync(null, CancellationToken.None))!;
+        Assert.That((timeout.Kind, timeout.RetryAfter), Is.EqualTo((StorageFailureKind.Server, (TimeSpan?)TimeSpan.FromSeconds(45))),
+            "The HTTP-date form survives the exhausted retry budget.");
+    }
+
+    [Test]
+    public void PermanentlyRejectedRequestsAreNotRetried()
+    {
+        _graph.Intercept = _ => FakeGraph.Error(HttpStatusCode.BadRequest, "invalidRequest", TimeSpan.FromMinutes(5));
+        StorageUnavailableException rejected = Assert.ThrowsAsync<StorageUnavailableException>(
+            () => _graph.Storage().ListAsync(null, CancellationToken.None))!;
+        Assert.That((FailureOf(rejected), rejected.Kind, rejected.RetryAfter),
+            Is.EqualTo((OneDriveFailure.RequestRejected, StorageFailureKind.Rejected, (TimeSpan?)null)));
+        Assert.That(rejected.Message, Does.Contain("HTTP 400, invalidRequest").And.Contain("repeating it will not help"));
+        Assert.That(_graph.Requests, Has.Count.EqualTo(1));
+        Assert.That(_graph.Delays, Is.Empty);
+    }
+
     // ---- Upload retry budget and progress validation -------------------------------------------------------------
 
     private static HttpResponseMessage Accepted(params string[] ranges) =>

@@ -144,7 +144,7 @@ public sealed class CompanionSettingsStore(ApplicationPaths paths)
                 $"synchronization.targetBatchMebibytes must be between 1 and {SynchronizationSettings.MaximumTargetBatchMebibytes}.");
         if (settings.Provider is { } provider && !Enum.IsDefined(provider))
             throw new ArgumentException("synchronization.provider must be \"onedrive\" or \"directory\".");
-        if (settings.Enabled && settings.Provider is null)
+        if (settings.Enabled == true && settings.Provider is null)
             throw new ArgumentException(
                 "Automatic synchronization is enabled without a destination. Run 'artisanlogbook sync onedrive enable' or " +
                 "'artisanlogbook sync directory enable <PATH>'.");

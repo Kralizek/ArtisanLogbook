@@ -69,6 +69,10 @@ public sealed class OneDriveSyncCommand(ApplicationPaths paths, IAnsiConsole con
         OneDriveAccessMode mode = OneDriveAccessMode.AppFolder;
         return await SyncRun.RunAsync(console, async token =>
         {
+            using Store store = new(database);
+            // The connection is read and authenticated under the lock that sign-in and sign-out hold, and the cycle
+            // runs under the same acquisition, so it never uses a connection that is being replaced.
+            using SynchronizationStateLock held = SynchronizationService.AcquireStateLock(paths.SynchronizationDirectory);
             OneDriveConnection connection = oneDrive.Connections(paths).Load()
                 ?? throw new IOException("This installation is not connected to OneDrive. Run 'sync onedrive login' first.");
             mode = connection.AccessMode;
@@ -78,9 +82,8 @@ public sealed class OneDriveSyncCommand(ApplicationPaths paths, IAnsiConsole con
             using HttpClient http = oneDrive.HttpClient();
             OneDriveStorage storage = oneDrive.Storage(http, authentication.ForAccount(connection.AccountId, connection.AccessMode),
                 paths, connection, trace is null ? null : trace.Add);
-            using Store store = new(database);
             return await new SynchronizationService(store, storage, connection.LocationIdentity, paths.SynchronizationDirectory,
-                SyncRun.Options(settings)).SynchronizeAsync(token).ConfigureAwait(false);
+                SyncRun.Options(settings)).SynchronizeAsync(held, token).ConfigureAwait(false);
         }, () => trace?.Print(console, mode)).ConfigureAwait(false);
     }
 }
@@ -191,7 +194,8 @@ internal static class SyncRun
                 $"stream {issue.Issue.RemoteStream}: {issue.Issue.Message}");
     }
 
-    public static void PrintAutomatic(IAnsiConsole console, CompanionSettingsStore store)
+    /// <summary>Prints what the next 'serve' (without --sync) does, from saved preferences and the OneDrive connection.</summary>
+    public static void PrintAutomatic(IAnsiConsole console, ApplicationPaths paths, CompanionSettingsStore store)
     {
         SettingsLoadResult loaded = store.Load();
         if (!loaded.CanSave)
@@ -199,19 +203,31 @@ internal static class SyncRun
             console.WriteLine($"Automatic synchronization: unknown. {loaded.Diagnostic}");
             return;
         }
-        SynchronizationSettings? automatic = loaded.Settings?.Synchronization;
-        string destination = automatic?.Provider switch
+        bool connected = CompanionRuntimeConfiguration.HasOneDriveConnection(paths);
+        EffectiveSynchronizationSettings automatic = EffectiveSynchronizationSettings.Resolve(loaded.Settings?.Synchronization, connected);
+        string destination = automatic.Provider switch
         {
             SynchronizationProvider.OneDrive => "OneDrive",
             SynchronizationProvider.Directory => $"directory {automatic.Directory}",
             _ => "no destination"
         };
-        console.WriteLine(automatic is { Enabled: true }
-            ? $"Automatic synchronization: on ({destination}, every {automatic.IntervalSeconds} seconds, target batch " +
-                $"{automatic.TargetBatchMebibytes} MiB). 'serve' applies changes when it starts."
-            : automatic?.Provider is null
-                ? "Automatic synchronization: off. Enable it with 'sync onedrive enable' or 'sync directory enable <PATH>'."
-                : $"Automatic synchronization: off (last destination: {destination}).");
+        string source = automatic.Source switch
+        {
+            SynchronizationPreferenceSource.Saved => "saved preference",
+            SynchronizationPreferenceSource.OneDriveConnection => "OneDrive is connected and no preference was saved",
+            _ => "default"
+        };
+        if (automatic.Enabled)
+            console.WriteLine($"Automatic synchronization: on ({destination}, every {automatic.IntervalSeconds} seconds, target " +
+                $"batch {automatic.TargetBatchMebibytes} MiB; {source}). 'serve' applies preference changes when it starts.");
+        else if (automatic.Provider is null || automatic.Source == SynchronizationPreferenceSource.Default)
+            console.WriteLine("Automatic synchronization: off. Run 'sync onedrive login' to connect OneDrive, or " +
+                "'sync directory enable <PATH>' for a shared directory.");
+        else
+            console.WriteLine($"Automatic synchronization: off ({source}; destination: {destination}). Turn it on with " +
+                (automatic.Provider == SynchronizationProvider.Directory ? "'sync directory enable <PATH>'." : "'sync onedrive enable'."));
+        if (automatic.Enabled && automatic.Provider == SynchronizationProvider.OneDrive && !connected)
+            console.WriteLine("OneDrive is not connected: serve reports that configuration is required. Run 'sync onedrive login'.");
     }
 }
 
@@ -220,7 +236,7 @@ public sealed class SyncStatusCommand(ApplicationPaths paths, CompanionSettingsS
 {
     public override int Execute(CommandContext context, EmptyCommandSettings settings)
     {
-        SyncRun.PrintAutomatic(console, settingsStore);
+        SyncRun.PrintAutomatic(console, paths, settingsStore);
         SyncStatus status = SynchronizationService.ReadStatus(paths.SynchronizationDirectory);
         if (status.DeviceId is null)
             console.WriteLine("This installation has not synchronized yet.");
@@ -309,7 +325,7 @@ internal static class AutomaticSync
         store.Save(current with { Synchronization = next }, expected: loaded);
         console.WriteLine($"Automatic synchronization enabled: {destination}, every {next.IntervalSeconds} seconds, target batch " +
             $"{next.TargetBatchMebibytes} MiB.");
-        console.WriteLine("Restart 'artisanlogbook serve' to apply it. Manual 'sync ... run' needs serve to be stopped.");
+        console.WriteLine("Restart a running 'artisanlogbook serve' to apply it. Manual 'sync ... run' needs serve to be stopped.");
         return ExitCodes.Success;
     }
 }
@@ -343,21 +359,32 @@ public sealed class DirectoryEnableCommand(ApplicationPaths paths, CompanionSett
     }
 }
 
-public sealed class SyncDisableCommand(CompanionSettingsStore settingsStore, IAnsiConsole console) : Command<EmptyCommandSettings>
+/// <summary>
+/// Saves an explicit "disabled" choice, which a OneDrive connection or a later sign-in never overrides. Nothing is
+/// disconnected: credentials, checkpoints, prepared publications and remote history are kept.
+/// </summary>
+public sealed class SyncDisableCommand(ApplicationPaths paths, CompanionSettingsStore settingsStore, IAnsiConsole console)
+    : Command<EmptyCommandSettings>
 {
     public override int Execute(CommandContext context, EmptyCommandSettings settings)
     {
         SettingsLoadResult loaded = settingsStore.Load();
         if (!loaded.CanSave)
             throw new CompanionSettingsException(loaded.Diagnostic!);
-        if (loaded.Settings?.Synchronization is not { Enabled: true } current)
+        SynchronizationSettings? saved = loaded.Settings?.Synchronization;
+        if (saved?.Enabled == false)
         {
             console.WriteLine("Automatic synchronization is already disabled.");
             return ExitCodes.Success;
         }
-        settingsStore.Save(loaded.Settings with { Synchronization = current with { Enabled = false } }, expected: loaded);
-        console.WriteLine("Automatic synchronization disabled. Restart 'artisanlogbook serve' to apply it; credentials, " +
-            "checkpoints and remote history were kept.");
+        bool wasEnabled = EffectiveSynchronizationSettings
+            .Resolve(saved, CompanionRuntimeConfiguration.HasOneDriveConnection(paths)).Enabled;
+        CompanionSettings current = loaded.Settings ?? CompanionSettings.ForRoots();
+        settingsStore.Save(current with { Synchronization = (saved ?? new()) with { Enabled = false } }, expected: loaded);
+        console.WriteLine((wasEnabled ? "Automatic synchronization disabled." : "Automatic synchronization stays disabled, " +
+            "now as a saved choice that signing in to OneDrive does not change.") + " Restart a running 'artisanlogbook serve' " +
+            "to apply it; credentials, checkpoints and remote history were kept. Re-enable it with 'sync onedrive enable' " +
+            "or 'sync directory enable <PATH>'.");
         return ExitCodes.Success;
     }
 }

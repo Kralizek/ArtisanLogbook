@@ -48,6 +48,9 @@ public enum SyncFailureKind
     /// <summary>The location's configuration or credentials changed during the cycle.</summary>
     ConfigurationChanged,
 
+    /// <summary>The location permanently refused a request it understood; retrying the same request cannot succeed.</summary>
+    Rejected,
+
     /// <summary>
     /// A previously used location has no namespace marker. Only an explicit reinitialization recovers it; it may also
     /// be an unmounted share or an incomplete cloud download.

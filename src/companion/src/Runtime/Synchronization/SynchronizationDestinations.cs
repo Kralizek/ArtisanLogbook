@@ -57,6 +57,7 @@ internal sealed class SynchronizationDestination(ISyncStorage storage, string lo
 /// <summary>
 /// C10 composition of the configured C05 provider for automatic synchronization. Every cycle reloads the persisted
 /// connection and authenticates silently, so credential or connection changes are picked up without a restart.
+/// Callers hold the C08 synchronization state lock, which sign-in and sign-out also hold, while opening and using it.
 /// </summary>
 internal sealed class SynchronizationDestinations(ApplicationPaths paths, OneDriveEnvironment oneDrive)
 {
@@ -64,7 +65,7 @@ internal sealed class SynchronizationDestinations(ApplicationPaths paths, OneDri
     /// A fingerprint of the destination configuration outside Companion settings (the OneDrive connection). A change
     /// aborts a running cycle's storage access and lifts an intervention hold.
     /// </summary>
-    public string Stamp(SynchronizationSettings settings)
+    public string Stamp(EffectiveSynchronizationSettings settings)
     {
         if (settings.Provider != SynchronizationProvider.OneDrive)
             return "directory";
@@ -85,7 +86,7 @@ internal sealed class SynchronizationDestinations(ApplicationPaths paths, OneDri
         }
     }
 
-    public async Task<SynchronizationDestination> OpenAsync(SynchronizationSettings settings, string database,
+    public async Task<SynchronizationDestination> OpenAsync(EffectiveSynchronizationSettings settings, string database,
         CancellationToken cancellationToken)
     {
         try
@@ -118,7 +119,7 @@ internal sealed class SynchronizationDestinations(ApplicationPaths paths, OneDri
         return new(new LocalDirectoryStorage(directory), directory);
     }
 
-    private async Task<SynchronizationDestination> OpenOneDriveAsync(SynchronizationSettings settings, CancellationToken cancellationToken)
+    private async Task<SynchronizationDestination> OpenOneDriveAsync(EffectiveSynchronizationSettings settings, CancellationToken cancellationToken)
     {
         string stamp = Stamp(settings);
         OneDriveConnection? connection;
