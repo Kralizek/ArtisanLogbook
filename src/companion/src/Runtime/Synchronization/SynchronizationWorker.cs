@@ -570,6 +570,9 @@ internal sealed class SynchronizationWorker(
             next = schedule.NextAttempt;
             bool succeeded = attempt.Problem == SynchronizationProblem.None;
             SyncSummary? summary = attempt.Summary;
+            // Operator messages are written before the outcome becomes observable, so a reader that sees the outcome
+            // also sees its report.
+            Report(attempt, delay, next);
             Publish(current => current with
             {
                 LastSuccessAt = succeeded ? now : current.LastSuccessAt,
@@ -582,7 +585,6 @@ internal sealed class SynchronizationWorker(
                 Attempts = current.Attempts + 1
             });
         }
-        Report(attempt, delay, next);
     }
 
     private static bool IsTransient(Attempt attempt) => !attempt.Permanent && attempt.Problem is SynchronizationProblem.Network
