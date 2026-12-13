@@ -124,9 +124,29 @@ public sealed partial class AutomaticSynchronizationTests
         Assert.That(code, Is.EqualTo(HttpStatusCode.OK));
         Assert.That((switched.GetProperty("provider").GetString(), switched.GetProperty("progress").ValueKind),
             Is.EqualTo(("OneDrive", JsonValueKind.Null)));
-        Assert.That(Saved(a)!.Directory, Is.Null);
+        Assert.That(Saved(a)!.Directory, Is.EqualTo(_shared), "The API never discards a directory it cannot re-enter.");
         SynchronizationRuntimeSnapshot published = await CycleAsync(app);
         Assert.That((published.State, published.LastSummary!.PublishedBatches), Is.EqualTo((SynchronizationState.Waiting, 1)));
+
+        // Following the connection (no provider) still keeps the path, so the directory can be selected again over HTTP.
+        string following = (await Send(http, HttpMethod.Get, StatusPath)).Json.GetProperty("revision").GetString()!;
+        (code, _, JsonElement connection) = await Send(http, HttpMethod.Put, StatusPath, Preferences(following, null, null, 120, 64));
+        Assert.That(code, Is.EqualTo(HttpStatusCode.OK));
+        Assert.That((connection.GetProperty("provider").GetString(), connection.GetProperty("source").GetString()),
+            Is.EqualTo(("OneDrive", "OneDriveConnection")));
+        Assert.That((Saved(a)!.Provider, Saved(a)!.Directory), Is.EqualTo(((SynchronizationProvider?)null, _shared)));
+        (code, _, JsonElement back) = await Send(http, HttpMethod.Put, StatusPath,
+            Preferences(connection.GetProperty("revision").GetString()!, true, "Directory", 120, 64));
+        Assert.That(code, Is.EqualTo(HttpStatusCode.OK));
+        Assert.That(back.GetProperty("provider").GetString(), Is.EqualTo("Directory"));
+        Assert.That(Saved(a), Is.EqualTo(new SynchronizationSettings
+        {
+            Enabled = true,
+            Provider = SynchronizationProvider.Directory,
+            Directory = _shared,
+            IntervalSeconds = 120,
+            TargetBatchMebibytes = 64
+        }));
     }
 
     [Test]

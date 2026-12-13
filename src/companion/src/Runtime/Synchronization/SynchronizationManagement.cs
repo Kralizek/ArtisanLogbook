@@ -78,15 +78,11 @@ internal sealed class SynchronizationManagement(
             if (!loaded.CanSave || revision != Revision(loaded))
                 throw SettingsConflict();
             SynchronizationSettings? saved = loaded.Settings?.Synchronization;
-            // A directory destination is a trusted CLI operation: the API can only keep the path already saved.
-            string? directory = null;
-            if (provider == SynchronizationProvider.Directory)
-            {
-                if (saved is not { Provider: SynchronizationProvider.Directory, Directory: { } existing })
-                    throw new SynchronizationRequestException(SynchronizationRequestFailure.Conflict, "directory-not-configured",
-                        "No shared directory is configured. Run 'artisanlogbook sync directory enable <PATH>' on this computer.");
-                directory = existing;
-            }
+            // A directory destination is a trusted CLI operation: the API only keeps, and may select, the path already saved.
+            string? directory = saved?.Directory;
+            if (provider == SynchronizationProvider.Directory && directory is null)
+                throw new SynchronizationRequestException(SynchronizationRequestFailure.Conflict, "directory-not-configured",
+                    "No shared directory is configured. Run 'artisanlogbook sync directory enable <PATH>' on this computer.");
             SynchronizationSettings next = new()
             {
                 Enabled = enabled,

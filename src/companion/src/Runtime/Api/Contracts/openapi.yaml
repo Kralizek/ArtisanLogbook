@@ -307,7 +307,8 @@ paths:
         Replaces the saved synchronization preferences using the revision from the last status read. Invocation
         overrides remain authoritative. A null `enabled` means no explicit choice, so a OneDrive connection enables
         synchronization; `false` is an explicit disable that a connection never overrides. The directory provider can
-        be selected only when a shared directory is already saved through the CLI; no path is accepted. Changing
+        be selected only when a shared directory is already saved through the CLI; no path is accepted, and a saved path
+        is kept when another provider or none is chosen. Changing
         whether or where synchronization runs cancels an active cycle, which is reported as superseded; interval and
         batch changes let it finish.
       tags: [Synchronization]

@@ -317,7 +317,9 @@ settings file) or `directory-not-configured`; 503 `settings-save-failed` or
   overrides.
 - `Directory` can only be selected when a shared directory is already saved;
   the path is kept but never accepted or returned over HTTP. Configure it with
-  `artisanlogbook sync directory enable <PATH>` on that computer.
+  `artisanlogbook sync directory enable <PATH>` on that computer. Choosing
+  `OneDrive` or no provider keeps the saved path, so the directory can be
+  selected again later without the CLI.
 - `serve --sync`/`--sync-interval` remain authoritative for the running host;
   the saved value is reported in `preferences` and `overrides`.
 
