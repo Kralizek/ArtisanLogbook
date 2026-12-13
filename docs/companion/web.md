@@ -158,7 +158,7 @@ directory is generated correctly on both Windows and Linux.
 
 The authored OpenAPI YAML is also embedded in Runtime and streamed at its
 existing `/openapi/v1.yaml` route with the existing `text/yaml` type.
-MinimalOpenAPI 1.1.0's schema publisher reads a sidecar from AppContext.BaseDirectory;
+MinimalOpenAPI's schema publisher reads a sidecar from AppContext.BaseDirectory;
 the executable-only smoke exposed a 500 when that file was absent. Only document
 publication is adapted; generated endpoints, DTOs and the OpenAPI contract are
 unchanged. No extraction/extra distributed file is needed.
