@@ -67,15 +67,24 @@ remain shared. No separate checkout or manual dependency repair is needed for
 sequential switching.
 
 To deploy another branch without checking it out, pass `-Branch <name>` or
-`-PullRequest <number>`. Instead of building locally, the script downloads the
-`ArtisanLogbook-companion-win-x64` build of that head commit from a manually
-dispatched **CI Companion** run. It reuses a completed run for the same commit
-or dispatches one on the branch and waits for it (about five minutes). The
-Windows job uploads the build only after its tests and deployment smoke pass,
-and the script checks that the run built the expected commit. Only the GitHub
-CLI is needed on the host, nothing touches the checkout, and Aspire may keep
-running. Fork pull requests and branches created before the upload step existed
-cannot be deployed this way; `-Configuration` applies only to local builds.
+`-PullRequest <number>`. The script first looks for a verified Windows artifact
+(`ArtisanLogbook-companion-win-x64-<commit-sha>`) for the exact head commit
+from a manually dispatched **Build Companion for deployment** run.
+
+If no artifact is available, the script dispatches that workflow
+(`build-companion.yml`), a Windows-only production publish and executable smoke
+test without the full test suite. This is a development build, not a release or
+a substitute for CI. On-demand executable artifacts are retained for 3 days.
+Ordinary CI on PRs and master does not upload deployable executables; it still
+runs the full validation suite and retains test results. The deployment workflow
+runs only on manual dispatch. Official release assets are distributed through GitHub Releases
+(and the .NET tool through NuGet) as before.
+
+The new workflow must exist on the default branch and on the target branch for
+dispatch. Only the GitHub CLI is needed on the host; nothing touches the checkout,
+and Aspire may keep running. Fork pull requests are not supported;
+`-Configuration` applies only to local builds.
+
 Leave `web` waiting for `web-installer`; do not force Start during installation.
 Aspire's dashboard **Start** command overrides dependency waiting. A Running
 `web-installer` is still installing packages, not ready for Vite. Wait for its

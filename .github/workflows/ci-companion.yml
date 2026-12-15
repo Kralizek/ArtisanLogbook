@@ -7,6 +7,7 @@ on:
       - "scripts/Deploy-Companion.ps1"
       - "scripts/tests/Deploy-Companion.Tests.ps1"
       - ".github/workflows/ci-companion.yml"
+      - ".github/workflows/build-companion.yml"
       - ".github/workflows/release-companion.yml"
       - ".github/workflows/scripts/release-companion.sh"
   push:
@@ -17,6 +18,7 @@ on:
       - "scripts/Deploy-Companion.ps1"
       - "scripts/tests/Deploy-Companion.Tests.ps1"
       - ".github/workflows/ci-companion.yml"
+      - ".github/workflows/build-companion.yml"
       - ".github/workflows/release-companion.yml"
       - ".github/workflows/scripts/release-companion.sh"
   workflow_dispatch:
@@ -97,15 +99,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Alias smoke test failed' }
           node tools/smoke-publish.mjs (Join-Path $install 'artisanlogbook.exe') ../addon/tests/fixtures/legacy/v1-outcome1.lua --skip-browser
           if ($LASTEXITCODE -ne 0) { throw 'Windows executable-only smoke failed' }
-      # Consumed by scripts/Deploy-Companion.ps1 -Branch/-PullRequest; uploaded only after the
-      # Windows build, tests and deployment smoke have passed.
-      - uses: actions/upload-artifact@v6
-        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch'
-        with:
-          name: ArtisanLogbook-companion-win-x64
-          path: ${{ runner.temp }}/ArtisanLogbookCompanion/artisanlogbook.exe
-          if-no-files-found: error
-          retention-days: 14
+      - name: Verify remote deployment selection
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & ../../scripts/tests/Deploy-Companion.Tests.ps1 -PublishedExecutable (Join-Path '${{ runner.temp }}' 'ArtisanLogbookCompanion/artisanlogbook.exe')
       - name: Verify independent publish guards
         if: runner.os == 'Linux'
         run: |
