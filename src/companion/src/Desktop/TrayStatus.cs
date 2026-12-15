@@ -17,7 +17,8 @@ internal sealed record TrayStatus(string Runtime, string Collection, string Sync
         },
         monitoring switch
         {
-            MonitoringPhase.Active or MonitoringPhase.Starting or MonitoringPhase.Reconciling when !hasRoots => "No game installation configured",
+            MonitoringPhase.Active or MonitoringPhase.Starting or MonitoringPhase.Reconciling or MonitoringPhase.Degraded
+                when !hasRoots => "No game installation configured",
             MonitoringPhase.Active => "Watching for local history",
             MonitoringPhase.Reconciling => "Collecting local history",
             MonitoringPhase.Disabled => "Local monitoring off",

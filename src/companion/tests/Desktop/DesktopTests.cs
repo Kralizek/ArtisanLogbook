@@ -70,12 +70,15 @@ public sealed class DesktopTests
 
         string destination = Path.Combine(_root, "synthetic-remote");
         Directory.CreateDirectory(destination);
-        store.Save(settings with { Synchronization = new SynchronizationSettings
+        store.Save(settings with
         {
-            Enabled = true,
-            Provider = SynchronizationProvider.Directory,
-            Directory = destination
-        } });
+            Synchronization = new SynchronizationSettings
+            {
+                Enabled = true,
+                Provider = SynchronizationProvider.Directory,
+                Directory = destination
+            }
+        });
         using var restarted = new DesktopSession(_paths, _log, verbose: false);
         try
         {
