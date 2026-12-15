@@ -79,18 +79,18 @@ internal sealed partial class TrayApplication : ApplicationContext
         try
         {
             await session.Completion;
-            if (!_changing) DisplayLifecycle("Stopped");
+            if (!_changing && _session == session) DisplayLifecycle("Stopped");
         }
         catch (CompanionHostInUseException exception)
         {
-            if (_changing) return;
+            if (_changing || _session != session) return;
             ExitCode = 1;
             Notice(exception.Message, MessageBoxIcon.Information);
             ExitThread();
         }
         catch (Exception exception)
         {
-            if (_changing) return;
+            if (_changing || _session != session) return;
             ShowRuntimeFailure(exception);
         }
     }
@@ -101,7 +101,7 @@ internal sealed partial class TrayApplication : ApplicationContext
         _changing = true;
         _refresh.Stop();
         DesktopSession? session = _session;
-        if (session is not null && !session.Completion.IsCompleted)
+        if (session is not null && !session.Completion.IsCompletedSuccessfully && ExitCode == 0)
         {
             DisplayLifecycle("Stopping");
             try { await session.StopAsync(); }
@@ -223,6 +223,7 @@ internal sealed partial class TrayApplication : ApplicationContext
 
     private void ShowRuntimeFailure(Exception exception)
     {
+        if (ExitCode != 0) return;
         ExitCode = 1;
         DisplayLifecycle("Runtime failed");
         _refresh.Stop();

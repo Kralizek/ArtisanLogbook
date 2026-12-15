@@ -71,7 +71,8 @@ tray status without stopping the host. CLI logging is unchanged.
 
 ## Deployment and validation
 
-From the repository root in Windows PowerShell, with `gh` authenticated:
+From the C13 worktree root in Windows PowerShell, with `gh` authenticated
+(older deployment scripts expect a CLI-only artifact):
 
 ```powershell
 gh pr list --search "C13 Windows Companion desktop shell" --state open

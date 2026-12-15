@@ -18,7 +18,7 @@ try {
         & $deploy -InstallDirectory $install -NoPathUpdate
         $exe = Join-Path $install 'artisanlogbook.exe'
         $originalHash = (Get-FileHash $exe).Hash
-        $dotnetDirectory = Split-Path (Get-Command dotnet -CommandType Application).Source
+        $dotnetDirectory = Split-Path (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
         try {
             $env:PATH = $dotnetDirectory
             try {
@@ -32,7 +32,7 @@ try {
 
         $nodeOnly = Join-Path $temporary 'node-only'
         New-Item -ItemType Directory -Path $nodeOnly | Out-Null
-        Copy-Item (Get-Command node -CommandType Application).Source (Join-Path $nodeOnly 'node.exe')
+        Copy-Item (Get-Command node -CommandType Application | Select-Object -First 1).Source (Join-Path $nodeOnly 'node.exe')
         try {
             $env:PATH = "$dotnetDirectory;$nodeOnly"
             try {
@@ -151,7 +151,7 @@ try {
     $remoteDesktop = Join-Path $remoteInstall 'ArtisanLogbook.Desktop.exe'
     try {
         # Remote deployments need only gh: no .NET or Node on PATH.
-        $env:PATH = Split-Path (Get-Command gh -CommandType Application).Source
+        $env:PATH = Split-Path (Get-Command gh -CommandType Application | Select-Object -First 1).Source
         & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote
         if ($remote.dispatches -ne 1 -or $remote.workflow -ne 'build-companion.yml' -or $remote.ref -ne 'master' -or $remote.requestedSha -ne $remote.sha -or -not (Test-Path $remoteExe)) { throw 'Branch deployment failed' }
 
