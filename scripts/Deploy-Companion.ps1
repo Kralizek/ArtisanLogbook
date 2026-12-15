@@ -5,16 +5,15 @@ param(
     [string]$Configuration = 'Release',
     [string]$InstallDirectory = (Join-Path $env:LOCALAPPDATA 'Programs\ArtisanLogbook\Companion'),
     [switch]$NoPathUpdate,
-    # Deploy the CI build of this remote branch's head instead of building the local checkout.
+    # Deploy the on-demand build of this remote branch's head instead of building the local checkout.
     [string]$Branch,
-    # Deploy the CI build of this pull request's head instead of building the local checkout.
+    # Deploy the on-demand build of this pull request's head instead of building the local checkout.
     [int]$PullRequest
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $Repository = 'Kralizek/ArtisanLogbook'
-$CiWorkflow = 'ci-companion.yml'
 $Workflow = 'build-companion.yml'
 $ArtifactPrefix = 'ArtisanLogbook-companion-win-x64'
 
@@ -55,12 +54,11 @@ function Invoke-GhWithRetry {
 }
 
 function Get-CompanionRuns {
-    param([string]$Sha, [string]$WorkflowName, [switch]$DispatchedOnly)
-    $arguments = @('run', 'list', '--repo', $Repository, '--workflow', $WorkflowName, '--commit', $Sha,
-        '--limit', '20', '--json', 'databaseId,headSha,createdAt,status,conclusion')
-    if ($DispatchedOnly) { $arguments += @('--event', 'workflow_dispatch') }
+    param([string]$Sha)
+    $arguments = @('run', 'list', '--repo', $Repository, '--workflow', $Workflow, '--commit', $Sha,
+        '--event', 'workflow_dispatch', '--limit', '20', '--json', 'databaseId,headSha,createdAt,status,conclusion')
     $json = Invoke-GhWithRetry { gh @arguments }
-    if ($null -eq $json) { throw "Unable to list $WorkflowName runs for $Sha." }
+    if ($null -eq $json) { throw "Unable to list $Workflow runs for $Sha." }
     return @(($json -join "`n") | ConvertFrom-Json | Where-Object { $_.headSha -eq $Sha } |
         Sort-Object { ConvertTo-RunTime $_.createdAt } -Descending)
 }
@@ -77,13 +75,11 @@ function Test-RunArtifact {
 function Find-CompanionRun {
     param([Parameter(Mandatory)]$Source)
 
-    # A verified executable may already be available while unrelated CI jobs are running.
-    # A legacy, expired or merge-commit artifact cannot satisfy the exact-head request.
-    foreach ($workflowName in @($CiWorkflow, $Workflow)) {
-        foreach ($run in Get-CompanionRuns -Sha $Source.Sha -WorkflowName $workflowName) {
-            if ($run.status -in @('completed', 'in_progress') -and (Test-RunArtifact $run.databaseId $Source.Sha)) {
-                return $run.databaseId
-            }
+    # Only explicit deployment builds may supply executable artifacts.
+    # An expired or wrong-commit artifact cannot satisfy the exact-head request.
+    foreach ($run in Get-CompanionRuns -Sha $Source.Sha) {
+        if ($run.status -in @('completed', 'in_progress') -and (Test-RunArtifact $run.databaseId $Source.Sha)) {
+            return $run.databaseId
         }
     }
     return $null
@@ -103,7 +99,7 @@ function Start-CompanionRun {
     while (-not $runId) {
         if ([DateTimeOffset]::UtcNow -gt $deadline) { throw "Timed out waiting for the dispatched $Workflow run." }
         Start-Sleep -Seconds 2
-        $run = Get-CompanionRuns -Sha $Source.Sha -WorkflowName $Workflow -DispatchedOnly | Where-Object {
+        $run = Get-CompanionRuns -Sha $Source.Sha | Where-Object {
             (ConvertTo-RunTime $_.createdAt) -ge $dispatchTime.AddSeconds(-5)
         } | Select-Object -First 1
         if ($run) { $runId = $run.databaseId }

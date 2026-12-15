@@ -2,7 +2,7 @@ name: Build Companion for deployment
 
 on:
   workflow_dispatch:
-  # Exercise changes to the deployment workflow itself before it reaches master.
+  # Smoke-test changes to this workflow without uploading an executable.
   pull_request:
     paths:
       - ".github/workflows/build-companion.yml"
@@ -57,8 +57,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Cannot identify the checked-out commit' }
           "sha=$sha" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@v6
+        if: github.event_name == 'workflow_dispatch'
         with:
           name: ArtisanLogbook-companion-win-x64-${{ steps.publish.outputs.sha }}
           path: ${{ runner.temp }}/companion-publish/artisanlogbook.exe
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 3

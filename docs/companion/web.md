@@ -69,15 +69,18 @@ sequential switching.
 To deploy another branch without checking it out, pass `-Branch <name>` or
 `-PullRequest <number>`. The script first looks for a verified Windows artifact
 (`ArtisanLogbook-companion-win-x64-<commit-sha>`) for the exact head commit
-in **CI Companion** or **Build Companion for deployment** runs, even if unrelated
-CI jobs are still running. Windows CI validates same-repository PR heads directly;
-Linux retains merge-commit validation. The artifact name identifies the actual
-checked-out commit, not merely GitHub's PR run metadata.
+from a manually dispatched **Build Companion for deployment** run.
 
-If no artifact is available, the script dispatches **Build Companion for deployment**
+If no artifact is available, the script dispatches that workflow
 (`build-companion.yml`), a Windows-only production publish and executable smoke
 test without the full test suite. This is a development build, not a release or
-a substitute for CI. Both workflows retain verified artifacts for 14 days.
+a substitute for CI. On-demand executable artifacts are retained for 3 days.
+Ordinary CI on PRs and master does not upload deployable executables; it still
+runs the full validation suite and retains test results. Changes to the
+deployment workflow itself also trigger a PR smoke test without uploading
+the executable. Official release assets are distributed through GitHub Releases
+(and the .NET tool through NuGet) as before.
+
 The new workflow must exist on the default branch and on the target branch for
 dispatch. Only the GitHub CLI is needed on the host; nothing touches the checkout,
 and Aspire may keep running. Fork pull requests are not supported;

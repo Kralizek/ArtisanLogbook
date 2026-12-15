@@ -76,8 +76,8 @@ try {
         if ((Get-FileHash $exe).Hash -ne $originalHash) { throw 'Failed dependency install changed the installation' }
     }
 
-    # Remote deployments: GitHub is mocked; the "CI artifact" is the executable built above.
-    $remote = @{ sha = 'abc123'; runSha = 'abc123'; ciRuns = '[]'; buildRuns = '[]'; artifact = $true; artifactSha = 'abc123'; expired = $false; crossRepo = $false; dispatches = 0; workflow = $null; ref = $null; downloads = 0; extra = $false }
+    # Remote deployments: GitHub is mocked; the deployment artifact is the executable built above.
+    $remote = @{ sha = 'abc123'; runSha = 'abc123'; buildRuns = '[]'; artifact = $true; artifactSha = 'abc123'; expired = $false; crossRepo = $false; dispatches = 0; workflow = $null; ref = $null; downloads = 0; extra = $false }
     function gh {
         $global:LASTEXITCODE = 0
         $a = @($args)
@@ -98,8 +98,8 @@ try {
         }
         if ($a[0] -eq 'run' -and $a[1] -eq 'list') {
             $workflowName = $a[[array]::IndexOf($a, '--workflow') + 1]
-            if ($workflowName -eq 'ci-companion.yml') { return $remote.ciRuns }
-            if ($workflowName -eq 'build-companion.yml') { return $remote.buildRuns }
+            $event = $a[[array]::IndexOf($a, '--event') + 1]
+            if ($workflowName -eq 'build-companion.yml' -and $event -eq 'workflow_dispatch') { return $remote.buildRuns }
             throw "Unexpected workflow: $workflowName"
         }
         if ($a[0] -eq 'workflow' -and $a[1] -eq 'run') {
@@ -133,25 +133,24 @@ try {
         & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote
         if ($remote.dispatches -ne 1 -or $remote.workflow -ne 'build-companion.yml' -or $remote.ref -ne 'feature/remote' -or -not (Test-Path $remoteExe)) { throw 'Branch deployment failed' }
 
-        $remote.ciRuns = '[{"databaseId":7,"headSha":"abc123","createdAt":"2026-01-01T00:00:00Z","status":"completed","conclusion":"failure"}]'
+        $remote.buildRuns = '[{"databaseId":7,"headSha":"abc123","createdAt":"2026-01-01T00:00:00Z","status":"completed","conclusion":"failure"}]'
         & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42
         if ($remote.dispatches -ne 1 -or $remote.downloads -ne 2) { throw 'A completed run with a build was not reused' }
-        # Reuse a CI artifact even if the Linux job is still running.
-        $remote.ciRuns = $remote.ciRuns.Replace('"completed"', '"in_progress"')
+        # Reuse an uploaded artifact even while the deployment run is finalizing.
+        $remote.buildRuns = $remote.buildRuns.Replace('"completed"', '"in_progress"')
         & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42
-        if ($remote.dispatches -ne 1 -or $remote.downloads -ne 3) { throw 'Available CI artifact was not reused' }
+        if ($remote.dispatches -ne 1 -or $remote.downloads -ne 3) { throw 'Available deployment artifact was not reused' }
 
-        # PR run metadata alone is insufficient: reject a merge-commit executable.
+        # Run metadata alone is insufficient: reject a wrong-commit executable.
         $remote.artifactSha = 'merge456'
         & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42
-        if ($remote.dispatches -ne 2 -or $remote.downloads -ne 4) { throw 'Wrong-commit CI artifact was not rejected' }
+        if ($remote.dispatches -ne 2 -or $remote.downloads -ne 4) { throw 'Wrong-commit deployment artifact was not rejected' }
         $remote.artifactSha = 'abc123'
         $remote.expired = $true
         & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42
-        if ($remote.dispatches -ne 3 -or $remote.downloads -ne 5) { throw 'Expired CI artifact was not rejected' }
+        if ($remote.dispatches -ne 3 -or $remote.downloads -ne 5) { throw 'Expired deployment artifact was not rejected' }
         $remote.expired = $false
-        $remote.buildRuns = $remote.ciRuns.Replace('"in_progress"', '"completed"')
-        $remote.ciRuns = '[]'
+        $remote.buildRuns = $remote.buildRuns.Replace('"in_progress"', '"completed"')
         & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote
         if ($remote.dispatches -ne 3 -or $remote.downloads -ne 6) { throw 'Existing lightweight build was not reused' }
         $remote.buildRuns = '[]'

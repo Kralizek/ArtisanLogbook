@@ -40,10 +40,6 @@ jobs:
         working-directory: src/companion
     steps:
       - uses: actions/checkout@v7
-        with:
-          # Linux validates the PR merge commit. Windows validates the exact trusted
-          # PR head so its verified executable can be reused by local deployment.
-          ref: ${{ runner.os == 'Windows' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: src/companion/global.json
@@ -108,21 +104,6 @@ jobs:
         shell: pwsh
         run: |
           & ../../scripts/tests/Deploy-Companion.Tests.ps1 -PublishedExecutable (Join-Path '${{ runner.temp }}' 'ArtisanLogbookCompanion/artisanlogbook.exe')
-      - name: Identify Windows build commit
-        if: runner.os == 'Windows'
-        id: windows-build
-        shell: pwsh
-        run: |
-          $sha = git rev-parse HEAD
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot identify the checked-out commit' }
-          "sha=$sha" >> $env:GITHUB_OUTPUT
-      - uses: actions/upload-artifact@v6
-        if: runner.os == 'Windows' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        with:
-          name: ArtisanLogbook-companion-win-x64-${{ steps.windows-build.outputs.sha }}
-          path: ${{ runner.temp }}/ArtisanLogbookCompanion/artisanlogbook.exe
-          if-no-files-found: error
-          retention-days: 14
       - name: Verify independent publish guards
         if: runner.os == 'Linux'
         run: |
