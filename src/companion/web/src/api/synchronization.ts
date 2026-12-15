@@ -26,10 +26,12 @@ export type SynchronizationController = {
   connectionError?: Error;
   operationError?: Error;
   pendingAction?: PendingAction;
+  clearOperationError: () => void;
   refresh: () => void;
   savePreferences: (
     preferences: SynchronizationPreferences,
-  ) => Promise<boolean>;
+    revision: string,
+  ) => Promise<SynchronizationStatus | undefined>;
   requestCycle: () => Promise<boolean>;
   startSignIn: () => Promise<boolean>;
   cancelSignIn: () => Promise<boolean>;
@@ -173,8 +175,8 @@ export function useSynchronization(): SynchronizationController {
     request: () => Promise<ApiResult<T>>,
     update: (value: T) => void,
     message: string,
-  ): Promise<boolean> {
-    if (mutationPending.current) return false;
+  ): Promise<T | undefined> {
+    if (mutationPending.current) return undefined;
     mutationPending.current = true;
     mutationGeneration.current += 1;
     setPendingAction(action);
@@ -182,14 +184,14 @@ export function useSynchronization(): SynchronizationController {
     try {
       const value = requireData(await request(), message);
       update(value);
-      return true;
+      return value;
     } catch (failure) {
       const error = requestError(
         failure,
         "The synchronization request failed.",
       );
       setOperationError(error);
-      return false;
+      return undefined;
     } finally {
       mutationPending.current = false;
       setPendingAction(undefined);
@@ -204,23 +206,23 @@ export function useSynchronization(): SynchronizationController {
     connectionError,
     operationError,
     pendingAction,
+    clearOperationError: () => setOperationError(undefined),
     refresh: () => setRevision((value) => value + 1),
-    savePreferences: (preferences) => {
-      const currentRevision = status?.revision;
-      if (currentRevision === undefined || currentRevision === null) {
+    savePreferences: (preferences, draftRevision) => {
+      if (!draftRevision) {
         setOperationError(
           new Error(
-            "Synchronization preferences cannot be saved without the current settings revision.",
+            "Synchronization preferences cannot be saved without the draft settings revision.",
           ),
         );
-        return Promise.resolve(false);
+        return Promise.resolve(undefined);
       }
       return perform(
         "save-preferences",
         () =>
           operationsClient.PUT("/api/v1/synchronization", {
             body: {
-              revision: currentRevision,
+              revision: draftRevision,
               enabled: preferences.enabled,
               provider: preferences.provider,
               intervalSeconds: preferences.intervalSeconds,
@@ -235,8 +237,8 @@ export function useSynchronization(): SynchronizationController {
         "Updated synchronization preferences were not returned.",
       );
     },
-    requestCycle: () =>
-      perform(
+    requestCycle: async () =>
+      (await perform(
         "run",
         () =>
           operationsClient.POST("/api/v1/synchronization/run", {
@@ -248,9 +250,9 @@ export function useSynchronization(): SynchronizationController {
           setStatusError(undefined);
         },
         "The synchronization request was not accepted.",
-      ),
-    startSignIn: () =>
-      perform(
+      )) !== undefined,
+    startSignIn: async () =>
+      (await perform(
         "sign-in",
         () =>
           operationsClient.POST("/api/v1/synchronization/onedrive/sign-in", {
@@ -262,9 +264,9 @@ export function useSynchronization(): SynchronizationController {
           setConnectionError(undefined);
         },
         "The sign-in request was not accepted.",
-      ),
-    cancelSignIn: () =>
-      perform(
+      )) !== undefined,
+    cancelSignIn: async () =>
+      (await perform(
         "cancel-sign-in",
         () =>
           operationsClient.DELETE("/api/v1/synchronization/onedrive/sign-in"),
@@ -274,9 +276,9 @@ export function useSynchronization(): SynchronizationController {
           setConnectionError(undefined);
         },
         "The sign-in cancellation was not accepted.",
-      ),
-    disconnect: () =>
-      perform(
+      )) !== undefined,
+    disconnect: async () =>
+      (await perform(
         "disconnect",
         () => operationsClient.DELETE("/api/v1/synchronization/onedrive"),
         (value) => {
@@ -285,6 +287,6 @@ export function useSynchronization(): SynchronizationController {
           setConnectionError(undefined);
         },
         "The disconnect request did not complete.",
-      ),
+      )) !== undefined,
   };
 }

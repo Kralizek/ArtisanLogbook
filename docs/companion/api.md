@@ -279,13 +279,15 @@ curl -si -X POST $BASE/api/v1/synchronization/run \
 | `overrides` | `enabled`/`intervalSeconds` are true when a `serve` option overrides the saved value |
 | `revision` | Opaque settings revision required by PUT; null when settings cannot be read |
 | `configurationGeneration` | Increases whenever the running configuration changes |
-| `lastAttemptAt`, `lastSuccessAt`, `nextAttemptAt` | Schedule; `nextAttemptAt` is the earliest start allowed by spacing, backoff, Retry-After and holds, and null while disabled, unconfigured, running, faulted or stopping |
+| `lastAttemptAt`, `lastSuccessAt`, `nextAttemptAt` | Schedule; while `Running`, `lastAttemptAt` is the current cycle's start and `lastAttempt` still describes the previous finished cycle. Otherwise it is the most recent attempt start. `nextAttemptAt` is the earliest start allowed by spacing, backoff, Retry-After and holds, and null while disabled, unconfigured, running, faulted or stopping |
 | `consecutiveFailures`, `attempts` | Failures since the last success; attempts finished since the host started |
 | `lastAttempt` | The most recent finished attempt only: `outcome` (`Completed`, `CompletedWithIssues`, `Failed`, `Superseded`) and that attempt's counts (`publishedBatches`, `publishedChanges`, `importedBatches`, `importedChanges`, `blockedStreams`). Counts are null when the attempt ended before synchronization reported them |
 | `progress` | Local backlog (`pendingPublications`, `unpublishedChanges`, `observedAt`) observed by the last completed cycle against the current destination; null until one completes. Later imports are not included |
 
-Unknown values are null, never zero. `lastAttempt` describes one attempt, not
-durable progress: a superseded or failed attempt leaves `progress` unchanged.
+Unknown values are null, never zero. `lastAttempt` describes the most recent
+finished attempt, not necessarily the cycle named by `lastAttemptAt` while
+running, and never represents durable progress: a superseded or failed attempt
+leaves `progress` unchanged.
 
 | State | Meaning | Next step for a client |
 |---|---|---|

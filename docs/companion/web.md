@@ -18,17 +18,23 @@ collection. Its synchronization card reads the existing C11 status and
 OneDrive endpoints, shows the scheduler, last attempt, last success, next
 allowed attempt and last observed backlog, and edits the complete saved
 preference set with its revision. `enabled: null` remains distinct from an
-explicit off choice. HTTP preference saves apply to the running scheduler;
-changes made through the CLI are visible on polling but need a restart or a
-successful web save to apply. Invocation options remain authoritative.
+explicit off choice. A dirty draft keeps the revision it was based on; an
+external edit requires an explicit merge or discard, and a stale HTTP save
+preserves the draft rather than retrying it against newer settings. HTTP
+preference saves apply to the running scheduler. CLI preference edits appear in
+polled saved settings but become effective only after a restart or a successful
+web save; invocation options remain authoritative. Directory paths and
+advanced OneDrive options remain CLI-only.
 
 Status reads never authenticate or contact OneDrive. Connecting or signing in
-is explicit and opens the system browser on the Companion host; sign-in can be
-cancelled. Disconnect requires confirmation, keeps both histories and local
-synchronization checkpoints, and does not revoke Microsoft consent. Polling is
-serialized, pauses while the tab is hidden and refreshes when it becomes
-visible. Errors in synchronization status do not block collection controls or
-analytical pages.
+is explicit and opens the system browser on the Companion host; an existing
+connection can only be reauthenticated for the same Microsoft account, and
+sign-in can be cancelled without disconnecting it. Disconnect requires
+confirmation, keeps both histories and local synchronization checkpoints, and
+does not revoke Microsoft consent. Polling is serialized, pauses while the tab
+is hidden and refreshes when it becomes visible. Failed reads are identified as
+unavailable rather than healthy; errors in synchronization status do not block
+collection controls or analytical pages.
 
 ## Daily development: VS Code Dev Containers
 

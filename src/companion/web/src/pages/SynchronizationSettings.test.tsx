@@ -62,8 +62,9 @@ function controller(
     connectionError: undefined,
     operationError: undefined,
     pendingAction: undefined,
+    clearOperationError: vi.fn(),
     refresh: vi.fn(),
-    savePreferences: options.savePreferences ?? vi.fn(async () => false),
+    savePreferences: options.savePreferences ?? vi.fn(async () => undefined),
     requestCycle: options.requestCycle ?? vi.fn(async () => false),
     startSignIn: options.startSignIn ?? vi.fn(async () => false),
     cancelSignIn: vi.fn(async () => false),
@@ -120,9 +121,40 @@ describe("SynchronizationSettings", () => {
     ).toBeInTheDocument();
   });
 
+  it("separates a running cycle start from the previous completed outcome", () => {
+    renderSettings(
+      controller({
+        status: syncStatus({
+          state: "Running",
+          lastAttemptAt: "2026-11-15T12:00:00Z",
+          lastAttempt: {
+            outcome: "Failed",
+            publishedBatches: 1,
+            publishedChanges: 4,
+            importedBatches: 0,
+            importedChanges: 0,
+            blockedStreams: 1,
+          },
+        }),
+      }),
+    );
+
+    expect(
+      screen.getByText(/Current cycle started:/).parentElement,
+    ).not.toHaveTextContent("Failed");
+    expect(
+      screen.getByText(/Last completed attempt:/).parentElement,
+    ).toHaveTextContent("Last completed attempt: Failed");
+    expect(
+      screen.getByText(/Last completed attempt counts: published batches 1/),
+    ).toBeInTheDocument();
+  });
+
   it("preserves nullable defaults and saves a complete explicit preference draft", async () => {
     const user = userEvent.setup();
-    const savePreferences = vi.fn(async () => true);
+    const savePreferences = vi.fn(async () =>
+      syncStatus({ revision: "revision-2" }),
+    );
     renderSettings(
       controller({
         status: syncStatus({
@@ -158,19 +190,24 @@ describe("SynchronizationSettings", () => {
     await user.click(save);
 
     await waitFor(() =>
-      expect(savePreferences).toHaveBeenCalledWith({
-        enabled: true,
-        provider: "OneDrive",
-        intervalSeconds: 300,
-        targetBatchMebibytes: 8,
-      }),
+      expect(savePreferences).toHaveBeenCalledWith(
+        {
+          enabled: true,
+          provider: "OneDrive",
+          intervalSeconds: 300,
+          targetBatchMebibytes: 8,
+        },
+        "revision-1",
+      ),
     );
     expect(await screen.findByText(/Preferences saved/)).toBeInTheDocument();
   });
 
   it("preserves a dirty field and adopts untouched fields from an external revision", async () => {
     const user = userEvent.setup();
-    const savePreferences = vi.fn(async () => true);
+    const savePreferences = vi.fn(async () =>
+      syncStatus({ revision: "revision-3" }),
+    );
     const initial = controller({
       status: syncStatus({
         preferences: {
@@ -216,17 +253,27 @@ describe("SynchronizationSettings", () => {
     expect(
       await screen.findByText(/Your draft is preserved/),
     ).toBeInTheDocument();
+    const save = screen.getByRole("button", {
+      name: "Save synchronization preferences",
+    });
+    expect(save).toBeDisabled();
+    expect(
+      screen.getByRole("combobox", { name: "Synchronization interval" }),
+    ).toHaveValue("Every 15 minutes");
+    expect(savePreferences).not.toHaveBeenCalled();
+
     await user.click(screen.getByRole("button", { name: "Keep my changes" }));
-    await user.click(
-      screen.getByRole("button", { name: "Save synchronization preferences" }),
-    );
+    await user.click(save);
     await waitFor(() =>
-      expect(savePreferences).toHaveBeenCalledWith({
-        enabled: true,
-        provider: "OneDrive",
-        intervalSeconds: 900,
-        targetBatchMebibytes: 16,
-      }),
+      expect(savePreferences).toHaveBeenCalledWith(
+        {
+          enabled: true,
+          provider: "OneDrive",
+          intervalSeconds: 900,
+          targetBatchMebibytes: 16,
+        },
+        "revision-2",
+      ),
     );
   });
 });

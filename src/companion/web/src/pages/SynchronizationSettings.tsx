@@ -125,7 +125,7 @@ function count(value: number | null): string {
 function actionError(error: Error): string {
   if (error instanceof OperationalError) {
     if (error.problem.code === "settings-conflict")
-      return "Preferences changed elsewhere. The latest settings were loaded; review the conflict before saving again.";
+      return "Preferences changed elsewhere. Your draft was kept and was not retried. Refresh the latest settings, then explicitly keep your changes or use the current settings.";
     if (error.problem.code === "directory-not-configured")
       return "Configure the shared directory with the Companion CLI before selecting it here.";
     if (error.problem.code === "sign-in-running")
@@ -149,6 +149,7 @@ export function SynchronizationSettings({
     connectionError,
     operationError,
     pendingAction,
+    clearOperationError,
   } = synchronization;
   const [edit, setEdit] = useState<{
     draft: Draft;
@@ -161,8 +162,18 @@ export function SynchronizationSettings({
   const [customInterval, setCustomInterval] = useState(false);
   const draft = edit?.draft;
   const baseDraft = edit?.baseDraft;
-  const conflict = edit?.conflict ?? false;
   const isDirty = Boolean(draft && baseDraft && !sameDraft(draft, baseDraft));
+  const serverConflict =
+    operationError instanceof OperationalError &&
+    operationError.problem.code === "settings-conflict";
+  const conflict = Boolean(edit?.conflict || (serverConflict && isDirty));
+  const canReconcile = Boolean(
+    status &&
+    status.revision !== null &&
+    edit &&
+    edit.revision !== status.revision &&
+    statusError === undefined,
+  );
 
   if (status && pendingAction !== "save-preferences") {
     const latest = draftFrom(status);
@@ -227,7 +238,14 @@ export function SynchronizationSettings({
     ].includes(status.state);
 
   async function savePreferences() {
-    if (!draft || !status || status.revision === null || !preferencesValid)
+    if (
+      !draft ||
+      !edit ||
+      !status ||
+      edit.revision === null ||
+      conflict ||
+      !preferencesValid
+    )
       return;
     const preferences: SynchronizationPreferences = {
       enabled: draft.enabled,
@@ -235,12 +253,16 @@ export function SynchronizationSettings({
       intervalSeconds: Number(draft.intervalSeconds),
       targetBatchMebibytes: Number(draft.targetBatchMebibytes),
     };
-    if (await synchronization.savePreferences(preferences)) {
+    const updatedStatus = await synchronization.savePreferences(
+      preferences,
+      edit.revision,
+    );
+    if (updatedStatus) {
       const savedDraft: Draft = { ...preferences };
       setEdit({
         draft: savedDraft,
         baseDraft: savedDraft,
-        revision: status.revision,
+        revision: updatedStatus.revision,
         conflict: false,
       });
       setNotice(
@@ -250,7 +272,8 @@ export function SynchronizationSettings({
   }
 
   function applyCurrentSettings() {
-    if (!status) return;
+    if (!status || !canReconcile) return;
+    clearOperationError();
     const current = draftFrom(status);
     setEdit({
       draft: current,
@@ -262,7 +285,8 @@ export function SynchronizationSettings({
   }
 
   function keepMyChanges() {
-    if (!status || !draft || status.revision === null) return;
+    if (!status || !draft || !canReconcile || status.revision === null) return;
+    clearOperationError();
     const latest = draftFrom(status);
     const merged = { ...latest };
     if (baseDraft) {
@@ -400,10 +424,14 @@ export function SynchronizationSettings({
                 : "Not scheduled in the current state"}
             </Text>
             <Text size="sm">
-              <strong>Last attempt:</strong>{" "}
+              <strong>
+                {status.state === "Running"
+                  ? "Current cycle started:"
+                  : "Last attempt started:"}
+              </strong>{" "}
               {status.lastAttemptAt
-                ? `${dateTime(status.lastAttemptAt)} · ${status.lastAttempt?.outcome ?? "Outcome unavailable"}`
-                : "No attempt recorded"}
+                ? dateTime(status.lastAttemptAt)
+                : "Not recorded"}
             </Text>
             <Text size="sm">
               <strong>Last observed backlog:</strong>{" "}
@@ -413,9 +441,13 @@ export function SynchronizationSettings({
             </Text>
           </SimpleGrid>
 
+          <Text mt="xs" size="sm" c="dimmed">
+            <strong>Last completed attempt:</strong>{" "}
+            {status.lastAttempt?.outcome ?? "No completed attempt recorded"}
+          </Text>
           {status.lastAttempt && (
             <Text mt="xs" size="sm" c="dimmed">
-              Last attempt counts: published batches{" "}
+              Last completed attempt counts: published batches{" "}
               {count(status.lastAttempt.publishedBatches)}, published changes{" "}
               {count(status.lastAttempt.publishedChanges)}, imported batches{" "}
               {count(status.lastAttempt.importedBatches)}, imported changes{" "}
@@ -425,7 +457,11 @@ export function SynchronizationSettings({
             </Text>
           )}
           {status.lastAttempt?.outcome === "CompletedWithIssues" && (
-            <Alert mt="sm" color="yellow" title="Cycle completed with issues">
+            <Alert
+              mt="sm"
+              color="yellow"
+              title="Most recent completed cycle had issues"
+            >
               Some remote streams remain blocked. Review the Companion CLI
               synchronization status before treating the histories as fully
               synchronized.
@@ -505,6 +541,13 @@ export function SynchronizationSettings({
               ? "Full drive (previously granted)"
               : "Not reported"}
           . The web interface cannot broaden this permission.
+        </Text>
+      )}
+      {connection?.connection === "Connected" && !connectionError && (
+        <Text mt="xs" size="sm" c="dimmed">
+          Reauthentication is limited to the currently connected Microsoft
+          account. Disconnect first if you intend to connect a different
+          account.
         </Text>
       )}
       {connection?.signIn && (
@@ -618,8 +661,9 @@ export function SynchronizationSettings({
         </Alert>
       ) : (
         <Text mt="xs" size="sm" c="dimmed">
-          CLI preference edits appear here but apply to the running scheduler
-          only after restart or a successful save from this page.
+          External CLI preference changes appear here but affect the running
+          scheduler after restart. Saving the current preferences from this page
+          applies them immediately unless a launch option overrides them.
         </Text>
       )}
       {conflict && (
@@ -633,18 +677,14 @@ export function SynchronizationSettings({
           <Group mt="sm">
             <Button
               variant="default"
-              disabled={
-                !status || statusError !== undefined || status.revision === null
-              }
+              disabled={!canReconcile}
               onClick={applyCurrentSettings}
             >
               Use current settings
             </Button>
             <Button
               variant="light"
-              disabled={
-                !status || statusError !== undefined || status.revision === null
-              }
+              disabled={!canReconcile}
               onClick={() => void keepMyChanges()}
             >
               Keep my changes
@@ -673,7 +713,10 @@ export function SynchronizationSettings({
               }))
             }
             disabled={
-              busy || statusError !== undefined || status.revision === null
+              busy ||
+              conflict ||
+              statusError !== undefined ||
+              status.revision === null
             }
           />
           <Select
@@ -706,9 +749,17 @@ export function SynchronizationSettings({
               }))
             }
             disabled={
-              busy || statusError !== undefined || status.revision === null
+              busy ||
+              conflict ||
+              statusError !== undefined ||
+              status.revision === null
             }
           />
+          <Text size="xs" c="dimmed">
+            Shared-directory setup and advanced OneDrive options are managed
+            with the Companion CLI. No local paths or account details are
+            exposed here.
+          </Text>
           {draft.enabled === true && draft.provider === null && (
             <Text size="sm" c="red">
               Choose a destination before enabling synchronization.
@@ -733,7 +784,10 @@ export function SynchronizationSettings({
               }
             }}
             disabled={
-              busy || statusError !== undefined || status.revision === null
+              busy ||
+              conflict ||
+              statusError !== undefined ||
+              status.revision === null
             }
           />
           {selectedInterval === "custom" && (
@@ -752,7 +806,10 @@ export function SynchronizationSettings({
                 }))
               }
               disabled={
-                busy || statusError !== undefined || status.revision === null
+                busy ||
+                conflict ||
+                statusError !== undefined ||
+                status.revision === null
               }
             />
           )}
@@ -815,8 +872,9 @@ export function SynchronizationSettings({
                 busy ||
                 statusError !== undefined ||
                 !isDirty ||
+                conflict ||
                 !preferencesValid ||
-                status.revision === null
+                edit?.revision === null
               }
               onClick={() => {
                 setNotice("");
@@ -828,17 +886,21 @@ export function SynchronizationSettings({
             {isDirty && (
               <Button
                 variant="default"
-                disabled={busy}
+                disabled={busy || (conflict && !canReconcile)}
                 onClick={() => {
-                  setEdit((current) =>
-                    current
-                      ? {
-                          ...current,
-                          draft: current.baseDraft,
-                          conflict: false,
-                        }
-                      : current,
-                  );
+                  if (conflict) {
+                    applyCurrentSettings();
+                  } else {
+                    setEdit((current) =>
+                      current
+                        ? {
+                            ...current,
+                            draft: current.baseDraft,
+                            conflict: false,
+                          }
+                        : current,
+                    );
+                  }
                   setNotice("");
                   setCustomInterval(false);
                 }}
