@@ -9,5 +9,6 @@ Thumbs.db
 *.suo
 
 .env
+.devcontainer/.gh-token
 # Playwright CLI output (may contain credentials)
 .playwright-cli/

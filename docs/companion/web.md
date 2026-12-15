@@ -41,6 +41,15 @@ the `vscode` user owns it, it survives container rebuilds, and the host's
 `node_modules` remains separate. Rebuild the container once to apply this mount.
 Dependency changes are installed on the next Aspire start.
 
+Before starting the container, sign in to GitHub CLI on the host with
+`gh auth login`. Each container start reads the host token into an ignored
+temporary file in `.devcontainer`, uses it to sign in to GitHub CLI inside the
+container, and removes the handoff file. If startup is interrupted before
+sign-in, the ignored file can remain in the workspace; remove it manually.
+Anyone with workspace access can read it, and container-side `gh` may also
+store the token in plaintext if no credential store is available. Startup fails
+if the host cannot provide a token or container sign-in fails.
+
 For Windows host deployment from this same checkout, stop Aspire, then run
 `.\scripts\Deploy-Companion.ps1` in Windows PowerShell at the repository root.
 Install the .NET 10 SDK and Node.js 26.13.1 (or a later 26.x release) with npm
