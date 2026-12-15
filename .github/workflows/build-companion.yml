@@ -2,6 +2,10 @@ name: Build Companion for deployment
 
 on:
   workflow_dispatch:
+  # Exercise changes to the deployment workflow itself before it reaches master.
+  pull_request:
+    paths:
+      - ".github/workflows/build-companion.yml"
 
 permissions:
   contents: read
@@ -13,6 +17,7 @@ concurrency:
 jobs:
   windows:
     name: Publish Windows executable
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: windows-latest
     env:
       CompanionWebDevelopment: "false"
@@ -22,6 +27,8 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: src/companion/global.json
