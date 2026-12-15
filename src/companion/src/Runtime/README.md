@@ -2,7 +2,8 @@
 
 This library composes C03/C07 and the ASP.NET Core shared framework for C10.
 Settings, paths, and discovery remain independent of host execution and Spectre.
-The existing CLI is the sole application entry point: only `serve` builds a host.
+The CLI's `serve` command and [Windows desktop shell](../../../../docs/companion/desktop.md)
+build the same host. Other CLI commands remain standalone.
 
 - `ApplicationPaths`: one shared per-user data directory, default history path,
   settings path, application-state path, and working-directory-relative explicit
@@ -48,7 +49,7 @@ inspection; it never replaces discovery with a recursive ledger scan.
 
 ## Host composition and ownership
 
-`serve` resolves `CompanionRuntimeConfiguration`, constructs a
+Both entry points resolve `CompanionRuntimeConfiguration`, construct a
 `WebApplication.CreateEmptyBuilder`, calls `ConfigureCompanionHost(configuration)`
 and `AddArtisanLogbookCompanion(paths, configuration)`, builds the application,
 and awaits `RunCompanionAsync()`. Empty-builder configuration deliberately avoids

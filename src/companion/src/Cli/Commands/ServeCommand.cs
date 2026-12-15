@@ -4,8 +4,6 @@ using ArtisanLogbook.Cli.Logging;
 using ArtisanLogbook.Runtime;
 
 using Microsoft.AspNetCore.Builder;
-using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 using Spectre.Console;
@@ -67,14 +65,9 @@ public sealed class ServeCommand(
         CompanionRuntimeConfiguration configuration = CompanionRuntimeConfiguration.Resolve(
             paths, settingsStore, settings.Database, settings.Monitoring, settings.ReconciliationIntervalSeconds, settings.Port,
             settings.Synchronization, settings.SynchronizationIntervalSeconds);
-        WebApplicationBuilder builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions
-        {
-            Args = [],
-            ApplicationName = typeof(ServeCommand).Assembly.GetName().Name
-        });
-        builder.ConfigureCompanionHost(configuration, settings.RequirePort);
-        builder.Configuration.AddEnvironmentVariables();
-        builder.Logging.AddConfiguration(builder.Configuration.GetSection("Logging"));
+        using FileStream ownership = CompanionHost.AcquireOwnership(paths);
+        WebApplicationBuilder builder = CompanionHost.CreateBuilder(paths, configuration,
+            typeof(ServeCommand).Assembly.GetName().Name!, settings.RequirePort, oneDrive);
         if (settings.Verbose) builder.Logging.SetMinimumLevel(LogLevel.Debug);
         builder.Logging.AddSpectreConsole(console, options =>
         {
@@ -84,8 +77,6 @@ public sealed class ServeCommand(
                 options.IncludeScopes = true;
             }
         });
-        builder.Services.AddSingleton(oneDrive);
-        builder.Services.AddArtisanLogbookCompanion(paths, configuration);
         await using WebApplication app = builder.Build();
         console.WriteLine("ARTISAN LOGBOOK  /  COMPANION");
         await app.RunCompanionAsync();

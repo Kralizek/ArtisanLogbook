@@ -2,7 +2,7 @@
 
 The [Artisan Logbook Companion](../../src/companion/README.md) is a .NET CLI that
 imports addon SavedVariables into a local DuckDB history database and owns the
-long-running local application through `serve`.
+long-running local application through `serve` or the Windows tray app.
 
 ## Getting started
 
@@ -10,6 +10,7 @@ long-running local application through `serve`.
 - [Local HTTP API](api.md) — endpoints, port selection, curl examples and the local security model.
 - [Canonical history GraphQL API](graphql.md) — schema, queries, identity, pagination and resource limits.
 - [Browser application foundation](web.md) — embedded SPA, Aspire, typed clients, fixture data and single-executable verification.
+- [Windows desktop shell](desktop.md) — tray, startup, diagnostics, deployment and owner acceptance.
 - [CLI and configuration reference](cli.md) — initialization, database paths, importing, status, discovery and exit codes.
 - [History exchange format](history-exchange.md) — offline transfer, wire contract and compatibility limits.
 - [Incremental synchronization](synchronization.md) — C08 shared-directory protocol, identities, checkpoints, recovery and security.

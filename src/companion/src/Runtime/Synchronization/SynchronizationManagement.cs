@@ -125,18 +125,28 @@ internal sealed class SynchronizationManagement(
         return Read();
     }
 
-    public SynchronizationStatusView Run() => worker.RequestRun() switch
+    public SynchronizationStatusView Run()
     {
-        SynchronizationRunOutcome.Accepted => Read(),
-        SynchronizationRunOutcome.Disabled => throw new SynchronizationRequestException(SynchronizationRequestFailure.Conflict,
-            "synchronization-disabled", "Automatic synchronization is disabled. Enable it to synchronize."),
-        SynchronizationRunOutcome.ConfigurationRequired => throw new SynchronizationRequestException(
-            SynchronizationRequestFailure.Conflict, "configuration-required",
-            "Automatic synchronization has no usable destination. Connect OneDrive or configure a destination."),
-        SynchronizationRunOutcome.Faulted => throw new SynchronizationRequestException(SynchronizationRequestFailure.Conflict,
-            "synchronization-faulted", "Automatic synchronization stopped unexpectedly. Restart the Companion."),
-        _ => throw Stopping()
-    };
+        SubmitRun();
+        return Read();
+    }
+
+    public void SubmitRun()
+    {
+        SynchronizationRequestException? rejection = worker.RequestRun() switch
+        {
+            SynchronizationRunOutcome.Accepted => null,
+            SynchronizationRunOutcome.Disabled => new SynchronizationRequestException(SynchronizationRequestFailure.Conflict,
+                "synchronization-disabled", "Automatic synchronization is disabled. Enable it to synchronize."),
+            SynchronizationRunOutcome.ConfigurationRequired => new SynchronizationRequestException(
+                SynchronizationRequestFailure.Conflict, "configuration-required",
+                "Automatic synchronization has no usable destination. Connect OneDrive or configure a destination."),
+            SynchronizationRunOutcome.Faulted => new SynchronizationRequestException(SynchronizationRequestFailure.Conflict,
+                "synchronization-faulted", "Automatic synchronization stopped unexpectedly. Restart the Companion."),
+            _ => Stopping()
+        };
+        if (rejection is not null) throw rejection;
+    }
 
     public OneDriveConnectionView ReadConnection()
     {

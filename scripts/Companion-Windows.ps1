@@ -1,0 +1,71 @@
+function Publish-CompanionWindows {
+    param([string]$CompanionRoot, [string]$Configuration, [string]$OutputDirectory)
+    $intermediate = Join-Path $OutputDirectory ('.publish-' + [guid]::NewGuid().ToString('N'))
+    Push-Location $CompanionRoot
+    try {
+        foreach ($project in 'src\Cli\Cli.csproj', 'src\Desktop\Desktop.csproj') {
+            & dotnet publish $project -c $Configuration -r win-x64 --self-contained true `
+                -p:CompanionWebDevelopment=false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+                -p:PublishTrimmed=false -p:DebugType=embedded "-p:RestoreConfigFile=$(Join-Path $CompanionRoot 'NuGet.Config')" `
+                -warnaserror -o $intermediate
+            if ($LASTEXITCODE -ne 0) {
+                throw "dotnet publish failed for $project (exit $LASTEXITCODE). Existing installation is unchanged."
+            }
+        }
+        # The executable embeds the API contract; the generated OpenAPI publish sidecar is not part of this distribution.
+        foreach ($name in 'artisanlogbook.exe', 'ArtisanLogbook.Desktop.exe') {
+            Move-Item -LiteralPath (Join-Path $intermediate $name) -Destination (Join-Path $OutputDirectory $name) -Force
+        }
+    } finally {
+        Pop-Location
+        if (Test-Path -LiteralPath $intermediate) { Remove-Item -LiteralPath $intermediate -Recurse -Force }
+    }
+}
+
+function Confirm-CompanionWindowsPayload {
+    param([string]$Directory)
+    $files = @{
+        'artisanlogbook.exe' = 3 # Windows console subsystem
+        'ArtisanLogbook.Desktop.exe' = 2 # Windows GUI subsystem
+    }
+    $unexpected = @(Get-ChildItem -LiteralPath $Directory -Force | Where-Object { $_.PSIsContainer -or $_.Name -notin $files.Keys })
+    if ($unexpected.Count) {
+        throw "Unexpected files in the Companion build: $(($unexpected | ForEach-Object Name) -join ', '). Existing installation is unchanged."
+    }
+    foreach ($name in $files.Keys) {
+        $path = Join-Path $Directory $name
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            throw "Missing published executable: $name. The build was produced by a workflow or source revision without the desktop shell; deploy a local build or a revision that includes it. Existing installation is unchanged."
+        }
+        $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($path))
+        try {
+            if ($reader.ReadUInt16() -ne 0x5A4D) { throw "Not a Windows executable: $name" }
+            $reader.BaseStream.Position = 0x3c
+            $header = $reader.ReadInt32()
+            $reader.BaseStream.Position = $header
+            if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
+                throw "Not a Windows x64 executable: $name"
+            }
+            $reader.BaseStream.Position = $header + 24 + 68
+            if ($reader.ReadUInt16() -ne $files[$name]) { throw "Unexpected Windows subsystem for $name" }
+        } finally { $reader.Dispose() }
+    }
+}
+
+function Test-CompanionDesktopPackage {
+    param([string]$Directory)
+    $data = Join-Path ([IO.Path]::GetTempPath()) "artisan-desktop-smoke-$([guid]::NewGuid().ToString('N'))"
+    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $Directory 'ArtisanLogbook.Desktop.exe'), '--verify-package')
+    $start.UseShellExecute = $false
+    $start.EnvironmentVariables['ARTISAN_LOGBOOK_DATA_DIRECTORY'] = $data
+    # Verify the bundled program independently of the SDK and Node on the build machine.
+    $start.EnvironmentVariables['Path'] = Join-Path $env:SystemRoot 'System32'
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        if (-not $process.WaitForExit(90000)) {
+            throw "Desktop package smoke timed out. Isolated diagnostics: $data"
+        }
+        if ($process.ExitCode -ne 0) { throw "Desktop package smoke failed (exit $($process.ExitCode)). Isolated diagnostics: $data" }
+        if (Test-Path -LiteralPath $data) { Remove-Item -LiteralPath $data -Recurse -Force }
+    } finally { $process.Dispose() }
+}

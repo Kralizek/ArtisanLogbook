@@ -83,8 +83,9 @@ For Windows host deployment from this same checkout, stop Aspire, then run
 `.\scripts\Deploy-Companion.ps1` in Windows PowerShell at the repository root.
 Install the .NET 10 SDK and Node.js 26.13.1 (or a later 26.x release) with npm
 11 on Windows; container tooling is not available to the host. The script
-publishes production assets to a staging directory before replacing an existing
-installation. Return to the container and run `aspire run` again. Do not run
+publishes the CLI and the [Windows desktop shell](desktop.md) with embedded production
+assets to staging before replacing an existing installation. Exit a running
+installed Companion before upgrading. Return to the container and run `aspire run` again. Do not run
 host and container builds simultaneously: generated frontend files and `dist`
 remain shared. No separate checkout or manual dependency repair is needed for
 sequential switching.
@@ -95,7 +96,7 @@ To deploy another branch without checking it out, pass `-Branch <name>` or
 from a manually dispatched **Build Companion for deployment** run.
 
 If no artifact is available, the script dispatches that workflow
-(`build-companion.yml`), a Windows-only production publish and executable smoke
+(`build-companion.yml`), a Windows-only production publish of both executables and smoke
 test without the full test suite. This is a development build, not a release or
 a substitute for CI. On-demand executable artifacts are retained for 3 days.
 Ordinary CI on PRs and master does not upload deployable executables; it still
@@ -110,7 +111,9 @@ to a branch after dispatch cannot silently change the build. Run names record
 the requested commit and a unique request identifier; artifact names record
 the actual checked-out commit. Only the GitHub CLI is needed on the host;
 nothing touches the checkout, and Aspire may keep running. Fork pull requests
-are not supported; `-Configuration` applies only to local builds.
+are not supported; `-Configuration` applies only to local builds. Because the
+master definition publishes both Windows executables, it rejects source commits
+that predate the desktop shell; rebase such branches before remote deployment.
 
 Leave `web` waiting for `web-installer`; do not force Start during installation.
 Aspire's dashboard **Start** command overrides dependency waiting. A Running
@@ -556,11 +559,15 @@ The browser harness is developer/CI tooling, not part of the distribution.
 The application needs no Node, npm, Aspire, Docker, network, `wwwroot` or
 separate frontend files. DuckDB native-library extraction and external writable
 history/settings/checkpoints remain the existing single-file behavior.
-The Windows local deployment script still publishes the CLI, not AppHost.
+The Windows local deployment script publishes separate CLI and WinForms
+executables, not AppHost. It validates both binaries, including the console/GUI
+subsystems, then starts and stops the desktop host using disposable data and
+checks the embedded Settings page. This is not an interactive tray check; use
+the [owner Windows checklist](desktop.md#owner-windows-acceptance) for that.
 Normal CI runs the full .NET suite and one executable-only smoke on each OS,
 plus Linux frontend checks, browser smoke, NuGet tool packaging and independent
 publish guards. Windows uses the deployment script and checks its `al.cmd`
-alias. Component tests cover pagination, freshness, cancellation and errors;
+alias, the desktop lifecycle, and upgrade rollback. Component tests cover pagination, freshness, cancellation and errors;
 backend tests cover persistence, contracts, security and lifecycle.
 
 When changing Windows deployment failure handling, run

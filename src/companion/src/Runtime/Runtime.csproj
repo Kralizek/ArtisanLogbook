@@ -11,6 +11,8 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Tests.Cli" />
+    <InternalsVisibleTo Include="ArtisanLogbook.Desktop" />
+    <InternalsVisibleTo Include="Tests.Desktop" />
     <Using Include="Microsoft.AspNetCore.Builder" />
     <Using Include="Microsoft.AspNetCore.Http" />
     <Using Include="Microsoft.AspNetCore.Routing" />

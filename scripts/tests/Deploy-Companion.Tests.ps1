@@ -1,6 +1,7 @@
 param([string]$PublishedExecutable)
 
 $ErrorActionPreference = 'Stop'
+$PSDefaultParameterValues = @{ '*:NoStartMenuShortcut' = $true }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $temporary = Join-Path ([IO.Path]::GetTempPath()) "artisan-deploy-test-$([guid]::NewGuid())"
 $install = Join-Path $temporary 'installation'
@@ -76,8 +77,9 @@ try {
         if ((Get-FileHash $exe).Hash -ne $originalHash) { throw 'Failed dependency install changed the installation' }
     }
 
-    # Remote deployments: GitHub is mocked; the deployment artifact is the executable built above.
-    $remote = @{ sha = 'abc123'; runSha = 'master456'; runBranch = 'master'; runEvent = 'workflow_dispatch'; runTitle = $null; dispatchedArtifactSha = 'abc123'; requestId = $null; requestedSha = $null; dispatchError = $false; noRunUrl = $false; buildRuns = '[]'; artifact = $true; artifactSha = 'abc123'; expired = $false; crossRepo = $false; dispatches = 0; workflow = $null; ref = $null; downloads = 0; extra = $false }
+    # Remote deployments: GitHub is mocked; the deployment artifact is the pair built above.
+    $desktopExe = Join-Path (Split-Path $exe) 'ArtisanLogbook.Desktop.exe'
+    $remote = @{ sha = 'abc123'; runSha = 'master456'; runBranch = 'master'; runEvent = 'workflow_dispatch'; runTitle = $null; dispatchedArtifactSha = 'abc123'; requestId = $null; requestedSha = $null; dispatchError = $false; noRunUrl = $false; buildRuns = '[]'; artifact = $true; artifactSha = 'abc123'; expired = $false; crossRepo = $false; dispatches = 0; workflow = $null; ref = $null; downloads = 0; extra = $false; missingDesktop = $false; wrongDesktop = $false }
     function gh {
         $global:LASTEXITCODE = 0
         $a = @($args)
@@ -131,6 +133,10 @@ try {
             $remote.downloads++
             $directory = $a[[array]::IndexOf($a, '--dir') + 1]
             Copy-Item $exe (Join-Path $directory 'artisanlogbook.exe')
+            if (-not $remote.missingDesktop) {
+                $desktopSource = if ($remote.wrongDesktop) { $exe } else { $desktopExe }
+                Copy-Item $desktopSource (Join-Path $directory 'ArtisanLogbook.Desktop.exe')
+            }
             if ($remote.extra) { Set-Content (Join-Path $directory 'payload.dll') 'unexpected' }
             return
         }
@@ -142,6 +148,7 @@ try {
     }
     $remoteInstall = Join-Path $temporary 'remote-installation'
     $remoteExe = Join-Path $remoteInstall 'artisanlogbook.exe'
+    $remoteDesktop = Join-Path $remoteInstall 'ArtisanLogbook.Desktop.exe'
     try {
         # Remote deployments need only gh: no .NET or Node on PATH.
         $env:PATH = Split-Path (Get-Command gh -CommandType Application).Source
@@ -178,6 +185,7 @@ try {
         $remote.noRunUrl = $false
     } finally { $env:PATH = $originalPath }
     $remoteHash = (Get-FileHash $remoteExe).Hash
+    $desktopHash = (Get-FileHash $remoteDesktop).Hash
     Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch master -PullRequest 1 } 'not both'
     Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote -Configuration Debug } 'local builds'
     Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch missing } 'Unable to find branch'
@@ -199,7 +207,28 @@ try {
     $remote.artifact = $true; $remote.extra = $true
     Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote } 'Unexpected files'
     $remote.extra = $false
-    if ((Get-FileHash $remoteExe).Hash -ne $remoteHash -or @(Get-ChildItem $remoteInstall -Force).Count -ne 3 -or
+    $remote.missingDesktop = $true
+    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42 } 'Missing published executable: ArtisanLogbook.Desktop.exe'
+    $remote.missingDesktop = $false; $remote.wrongDesktop = $true
+    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42 } 'Unexpected Windows subsystem'
+    $remote.wrongDesktop = $false
+    & {
+        function Get-Process {
+            [pscustomobject]@{ Path = $remoteDesktop } | Add-Member -MemberType ScriptMethod -Name Dispose -Value {} -PassThru
+        }
+        Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42 } 'Exit using the tray menu'
+    }
+    & {
+        function Move-Item($LiteralPath, $Destination, $ErrorAction) {
+            if ((Split-Path -Leaf $LiteralPath) -like '.artisanlogbook-stage-*') {
+                throw 'Forced staged move failure after backup'
+            }
+            Microsoft.PowerShell.Management\Move-Item -LiteralPath $LiteralPath -Destination $Destination -ErrorAction $ErrorAction
+        }
+        Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42 } 'Forced staged move failure'
+    }
+    if ((Get-FileHash $remoteExe).Hash -ne $remoteHash -or (Get-FileHash $remoteDesktop).Hash -ne $desktopHash -or
+        @(Get-ChildItem $remoteInstall -Force).Count -ne 4 -or
         @(Get-ChildItem $temporary -Force -Filter '.artisanlogbook-*').Count) {
         throw 'A rejected remote deployment changed the installation or left staging behind'
     }

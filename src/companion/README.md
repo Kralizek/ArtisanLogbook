@@ -1,6 +1,6 @@
 # Artisan Logbook Companion
 
-The **Companion** is a separate, cross-platform .NET command-line tool for preserving Artisan Logbook crafting history outside World of Warcraft. It imports explicit `ArtisanLogbook_Core.lua` SavedVariables snapshots, or snapshots discovered under a configured WoW installation, into a local DuckDB database.
+The **Companion** preserves Artisan Logbook crafting history outside World of Warcraft. Its Windows desktop app and cross-platform CLI share the same local runtime and DuckDB history. It imports explicit `ArtisanLogbook_Core.lua` SavedVariables snapshots, or snapshots discovered under a configured WoW installation.
 
 The Companion reads source files without modifying them. Importing a snapshot again is intended to be idempotent. Historical information already pruned from the addon cannot be reconstructed.
 
@@ -55,7 +55,11 @@ The Windows host needs the .NET 10 SDK and Node.js 26.13.1 or later 26.x with
 npm 11. Stop Aspire before deploying from a shared devcontainer checkout; see
 the [shared-checkout workflow](../../docs/companion/web.md#daily-development-vs-code-dev-containers).
 
-This installs a local `al` command alias; it is **not a published end-user installer**. Open a new terminal after installation and run:
+This installs **Artisan Logbook Companion** in the Start Menu and a local `al`
+alias. Launch the desktop app for background operation and open the dashboard or
+Settings from its tray icon. For exact-commit build deployment without a local
+SDK or Node, see the [Windows deployment guide](../../docs/companion/desktop.md#deployment-and-validation).
+This is not a published end-user installer. For headless operation, run:
 
 ```text
 al init
@@ -81,7 +85,7 @@ artisanlogbook import --help
 ## Scope and limitations
 
 The Companion provides initialization, importing, read-only status, and a
-long-running local host. `serve` owns the database until shutdown; other processes
+long-running local host. The desktop app or `serve` owns the database until shutdown; other processes
 cannot import or inspect it while that writer is active. Stop the host before
 using manual database commands. Monitoring defaults to enabled. Disable it with
 `serve --monitoring false` for one invocation, or persist preferences through the
@@ -97,17 +101,19 @@ browser overview and recent-crafts pages at `/` and `/history`. It
 [synchronizes automatically](../../docs/companion/synchronization.md#automatic-synchronization-c10)
 with one destination: after `sync onedrive login`, or once enabled with
 `sync onedrive enable` or `sync directory enable <PATH>`. Standalone `sync ... run`
-still needs exclusive database ownership, so stop `serve` first. Synchronization
+still needs exclusive database ownership, so exit the desktop app or stop `serve` first. Synchronization
 status, preferences, run-now and OneDrive sign-in are available through the
-[HTTP API](../../docs/companion/api.md#synchronization) (C11). It does **not**
-provide them in the web UI (C12), the complete C12 analytics dashboard, restoration into WoW (C09), or OS service
-installation and desktop integration (C13). Aggregate-only history cannot be recovered as individual crafts.
+[HTTP API](../../docs/companion/api.md#synchronization) (C11) and browser Settings
+(C12). The Windows tray (C13) also shows status and can request synchronization.
+macOS desktop integration and restoration into WoW (C09) remain outstanding.
+There is no OS service. Aggregate-only history cannot be recovered as individual crafts.
 
 Imports may include locally sensitive character/account information. Avoid sharing raw SavedVariables or diagnostic logs.
 
 ## More information
 
 - [Local HTTP API](../../docs/companion/api.md): endpoints, port selection, curl examples, and local security model.
+- [Windows desktop shell](../../docs/companion/desktop.md): tray behavior, diagnostics, deployment and acceptance.
 - [Command and configuration reference](../../docs/companion/cli.md): database paths, settings, discovery behavior, import reporting and suppression, verbose output, status details, and exit codes.
 - [Contributing](../../CONTRIBUTING.md): build, tests, and local deployment.
 - [Runtime contracts](src/Runtime/README.md): implementation-facing application services.

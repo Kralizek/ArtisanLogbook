@@ -103,6 +103,13 @@ are shown separately until then.
 
 ## Serve
 
+On Windows, the [desktop shell](desktop.md) is another way to run the same
+Companion host and browser dashboard without a console. Exit it from the tray
+before using `serve` or standalone commands needing the same history database.
+Only one serving host may own an application data directory at a time; `--database`
+does not relocate the other shared state. Use `ARTISAN_LOGBOOK_DATA_DIRECTORY`
+to isolate a separate host.
+
 ```text
 al serve
 al serve --database history.duckdb --port 48722

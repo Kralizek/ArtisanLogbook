@@ -13,8 +13,9 @@ Preserve the frozen [component catalog](../../../docs/companion/components.md):
 C10 is runtime, C11 HTTP API, C14 CLI. C11 import-worker terminology refers to
 shared coordination for the API, not a separate logical component.
 
-- The CLI is the entry point; only `serve` builds the host. Runtime composes
-  workers and one singleton HistoryStore writer. Preserve settings precedence,
+- CLI `serve` and the Windows desktop shell use the shared C10 host builder
+  and data-directory lease. Runtime composes workers and one singleton
+  HistoryStore writer. Preserve settings precedence,
   explicit errors, and isolated application data paths.
 - Discovery inspects bounded layouts; it neither imports nor proves a game save
   is complete. C06 monitoring schedules/retries, C07 imports stable snapshots,

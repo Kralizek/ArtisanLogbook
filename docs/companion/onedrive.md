@@ -1114,7 +1114,9 @@ build passes `production`, `end-to-end` and `nested-end-to-end` live (see
 - **C11 synchronization API:** implemented; live browser sign-in through the
   API, step 13 above, is pending.
 - **C12:** synchronization status, settings and sign-in web UI.
-- **C13** desktop integration and **C09** restoration remain future work.
+- The [Windows tray](desktop.md) shows synchronization status and opens browser
+  Settings for OneDrive. macOS desktop integration (**C13**) and restoration
+  (**C09**) remain future work.
 - Finish the outstanding [live acceptance](#live-acceptance) checks listed
   under [live results](#live-results), tracked in #104, including the
   two-device convergence.

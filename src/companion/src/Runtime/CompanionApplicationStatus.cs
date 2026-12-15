@@ -40,6 +40,11 @@ internal sealed class CompanionApplicationStatus(
     private bool _applicationStateAvailable;
     private CompanionFailure? _applicationStateFailure;
 
+    internal (CompanionLifecycleState State, bool ApplicationStateDegraded) ReadLifecycle()
+    {
+        lock (_gate) return (_state, _applicationStateFailure is not null);
+    }
+
     public CompanionStatus Read()
     {
         lock (_gate)
