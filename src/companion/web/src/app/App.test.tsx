@@ -53,6 +53,22 @@ vi.mock("../api/management", () => ({
     retry: vi.fn(),
   }),
 }));
+vi.mock("../api/synchronization", () => ({
+  useSynchronization: () => ({
+    status: undefined,
+    connection: undefined,
+    statusError: undefined,
+    connectionError: undefined,
+    operationError: undefined,
+    pendingAction: undefined,
+    refresh: vi.fn(),
+    savePreferences: vi.fn(async () => false),
+    requestCycle: vi.fn(async () => false),
+    startSignIn: vi.fn(async () => false),
+    cancelSignIn: vi.fn(async () => false),
+    disconnect: vi.fn(async () => false),
+  }),
+}));
 vi.mock("../pages/Companion", () => ({
   Companion: () => <div>Global collection</div>,
 }));

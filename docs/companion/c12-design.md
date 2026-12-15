@@ -14,10 +14,16 @@ remain valid. No external artwork or fonts are fetched.
 | Reagents & items | Which materials are involved? Item catalogue, including outputs and returns | Name / ID search | Separate production, gross commitment and return relationships; inherited recipe chip |
 | Characters / Professions | Whose activity am I exploring? Recorded identity shortcuts | Name search | Scoped Overview and Logbook, not leaderboards |
 | Library | What did I organize? Pins, hidden entities, saved investigations | Collection controls | Explicit updates, restoration, forks and revision conflicts |
-| Settings | Is collection working? Installations, effective monitoring, manual imports | Browser-led discovered installation choice | Import receipts/warnings and diagnostics; explicit restart boundaries |
+| Settings | Is collection and synchronization working? Separate synchronization and History collection cards | Revision-checked sync preferences, explicit OneDrive sign-in, and browser-led discovered installation choice | Last attempt versus last observed backlog; import receipts/warnings and diagnostics; explicit restart boundaries |
 
 Pinned recipes live in an independently scrolling sidebar section. Settings
-remains anchored outside it. The shell evokes the game's interface mood with
+remains anchored outside it. A compact synchronization status links to Settings
+without conflating remote synchronization with local collection. Synchronization
+reads and mutations use the existing C11 API; only an explicit sign-in opens the
+system browser on the Companion host. The Settings card preserves nullable
+preferences and dirty drafts across revision conflicts, distinguishes an
+accepted cycle request from a completed cycle, and leaves unknown backlog
+unknown. The shell evokes the game's interface mood with
 CSS alone: a dark, bronze-edged frame around parchment (light) or night-stone
 (dark) pages, gold headings, crimson gold-edged primary buttons, framed panels
 with corner rivets, status-bar activity fills, in-game-style dark tooltips in

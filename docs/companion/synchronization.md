@@ -379,6 +379,14 @@ artisanlogbook serve --sync-interval 120               # this run only: another 
 | Interval | 300 seconds | 60–86400 seconds |
 | Target batch size | 8 MiB (the C08 default) | 1–1024 MiB |
 
+The Companion web application's Settings page has a separate Synchronization
+card. It edits the full preference set with the latest settings revision, keeps
+`null` distinct from explicit off, and only offers a shared directory already
+configured through the CLI; directory paths are never entered or displayed in
+the browser. Status reads do not authenticate or contact the destination.
+OneDrive sign-in is an explicit browser action on the Companion host, and
+disconnect requires confirmation.
+
 - Preferences are stored in the `synchronization` section of the existing
   [settings file](cli.md#settings), with the same validation, revision check
   and atomic replacement. Credentials are never stored there: OneDrive uses its
@@ -618,12 +626,13 @@ exists.
 ## Limitations
 
 - One automatic destination per installation. Preferences changed through the
-  HTTP API apply immediately; CLI preference changes apply at the next start.
+  HTTP API apply immediately; CLI preference changes become effective after a
+  restart or a successful HTTP preference update.
 - The HTTP API cannot configure a shared directory path; use the CLI. API
   preference changes keep a saved path while another provider is selected.
-- Synchronization status and controls are available through the CLI and the
-  [HTTP API](api.md#synchronization). The C12 web UI is next. C13 desktop
-  integration and C09 restoration are future work.
+- Synchronization status and controls are available through the CLI, the
+  [HTTP API](api.md#synchronization), and the Companion web Settings page.
+  C13 desktop integration and C09 restoration are future work.
 - Manual `sync ... run` needs exclusive DuckDB access, so stop `serve` first or
   rely on automatic synchronization.
 - A restore of the database without the matching synchronization state

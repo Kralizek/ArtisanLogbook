@@ -25,7 +25,12 @@ import {
 } from "react-router";
 import { useStatus } from "../api/status";
 import { useManagement } from "../api/management";
+import { useSynchronization } from "../api/synchronization";
 import { Companion } from "../pages/Companion";
+import {
+  synchronizationStateColor,
+  synchronizationStateLabel,
+} from "../pages/synchronizationPresentation";
 import { ContextSearch } from "../components/ContextSearch";
 import { RequestError } from "../components/RequestError";
 import {
@@ -52,6 +57,7 @@ export function App() {
   const navigate = useNavigate();
   const state = useStatus();
   const management = useManagement();
+  const synchronization = useSynchronization();
   const [startup] = useState(rememberedGame);
   const [lastAnalysis, setLastAnalysis] = useState<string>();
   const [lastLocator, setLastLocator] = useState<string>();
@@ -170,6 +176,26 @@ export function App() {
                   ? "Unavailable"
                   : (state.status?.state ?? "Unavailable")}
             </Badge>
+            <Button
+              component={Link}
+              to="/companion"
+              size="xs"
+              variant="subtle"
+              color={synchronizationStateColor(
+                synchronization.status,
+                synchronization.statusError,
+              )}
+              aria-label={`Synchronization settings: ${synchronizationStateLabel(
+                synchronization.status,
+                synchronization.statusError,
+              )}`}
+            >
+              Sync ·{" "}
+              {synchronizationStateLabel(
+                synchronization.status,
+                synchronization.statusError,
+              )}
+            </Button>
             <Button size="xs" variant="default" onClick={toggleColorScheme}>
               Light / dark
             </Button>
@@ -314,7 +340,13 @@ export function App() {
             />
             <Route
               path="/companion"
-              element={<Companion state={management} contexts={games} />}
+              element={
+                <Companion
+                  state={management}
+                  synchronization={synchronization}
+                  contexts={games}
+                />
+              }
             />
             <Route path="/saved/:id" element={<SavedInvestigationEntry />} />
             <Route
