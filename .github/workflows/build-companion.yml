@@ -1,18 +1,30 @@
 name: Build Companion for deployment
+run-name: Build Companion ${{ inputs.commit }} (${{ inputs.request_id }})
 
 on:
   workflow_dispatch:
+    inputs:
+      commit:
+        description: Exact source commit SHA (40 hexadecimal characters)
+        required: true
+        type: string
+      request_id:
+        description: Deployment request identifier (used by the deployment script)
+        required: false
+        default: manual
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: companion-deployment-build-${{ github.ref }}
+  group: companion-deployment-build-${{ inputs.commit }}
   cancel-in-progress: false
 
 jobs:
   windows:
     name: Publish Windows executable
+    if: github.ref == 'refs/heads/master'
     runs-on: windows-latest
     env:
       CompanionWebDevelopment: "false"
@@ -21,7 +33,28 @@ jobs:
         working-directory: src/companion
         shell: pwsh
     steps:
+      - name: Validate source commit
+        working-directory: .
+        env:
+          SOURCE_COMMIT: ${{ inputs.commit }}
+        run: |
+          if ($env:SOURCE_COMMIT -cnotmatch '^[0-9a-f]{40}$') {
+            throw 'Source commit must be a full lowercase Git SHA.'
+          }
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - name: Verify checked-out source
+        id: source
+        env:
+          SOURCE_COMMIT: ${{ inputs.commit }}
+        run: |
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $sha -cne $env:SOURCE_COMMIT) {
+            throw "Checked-out commit '$sha' differs from requested commit '$env:SOURCE_COMMIT'."
+          }
+          "sha=$sha" >> $env:GITHUB_OUTPUT
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: src/companion/global.json
@@ -36,7 +69,6 @@ jobs:
           cache: npm
           cache-dependency-path: src/companion/web/package-lock.json
       - name: Publish and smoke-test production executable
-        id: publish
         run: |
           $publish = Join-Path $env:RUNNER_TEMP 'companion-publish'
           dotnet publish src/Cli/Cli.csproj -c Release -r win-x64 --self-contained true -p:CompanionWebDevelopment=false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:PublishTrimmed=false -warnaserror -o $publish
@@ -46,13 +78,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Version smoke failed' }
           node tools/smoke-publish.mjs $exe ../addon/tests/fixtures/legacy/v1-outcome1.lua --skip-browser
           if ($LASTEXITCODE -ne 0) { throw 'Executable smoke failed' }
-          $sha = git rev-parse HEAD
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot identify the checked-out commit' }
-          "sha=$sha" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@v6
         if: github.event_name == 'workflow_dispatch'
         with:
-          name: ArtisanLogbook-companion-win-x64-${{ steps.publish.outputs.sha }}
+          name: ArtisanLogbook-companion-win-x64-${{ steps.source.outputs.sha }}
           path: ${{ runner.temp }}/companion-publish/artisanlogbook.exe
           if-no-files-found: error
           retention-days: 3

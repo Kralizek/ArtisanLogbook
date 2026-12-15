@@ -80,10 +80,14 @@ runs the full validation suite and retains test results. The deployment workflow
 runs only on manual dispatch. Official release assets are distributed through GitHub Releases
 (and the .NET tool through NuGet) as before.
 
-The new workflow must exist on the default branch and on the target branch for
-dispatch. Only the GitHub CLI is needed on the host; nothing touches the checkout,
-and Aspire may keep running. Fork pull requests are not supported;
-`-Configuration` applies only to local builds.
+The workflow definition always runs from `master`, with the resolved full source
+commit SHA passed as an input. It checks out and verifies that exact commit,
+so existing feature branches do not need the deployment workflow and changes
+to a branch after dispatch cannot silently change the build. Run names record
+the requested commit and a unique request identifier; artifact names record
+the actual checked-out commit. Only the GitHub CLI is needed on the host;
+nothing touches the checkout, and Aspire may keep running. Fork pull requests
+are not supported; `-Configuration` applies only to local builds.
 
 Leave `web` waiting for `web-installer`; do not force Start during installation.
 Aspire's dashboard **Start** command overrides dependency waiting. A Running

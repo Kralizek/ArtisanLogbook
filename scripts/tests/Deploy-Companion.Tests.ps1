@@ -77,7 +77,7 @@ try {
     }
 
     # Remote deployments: GitHub is mocked; the deployment artifact is the executable built above.
-    $remote = @{ sha = 'abc123'; runSha = 'abc123'; buildRuns = '[]'; artifact = $true; artifactSha = 'abc123'; expired = $false; crossRepo = $false; dispatches = 0; workflow = $null; ref = $null; downloads = 0; extra = $false }
+    $remote = @{ sha = 'abc123'; runSha = 'master456'; runBranch = 'master'; runEvent = 'workflow_dispatch'; runTitle = $null; dispatchedArtifactSha = 'abc123'; requestId = $null; requestedSha = $null; dispatchError = $false; noRunUrl = $false; buildRuns = '[]'; artifact = $true; artifactSha = 'abc123'; expired = $false; crossRepo = $false; dispatches = 0; workflow = $null; ref = $null; downloads = 0; extra = $false }
     function gh {
         $global:LASTEXITCODE = 0
         $a = @($args)
@@ -89,23 +89,38 @@ try {
         if ($a[0] -eq 'api' -and $a[1] -match '/branches/') { $global:LASTEXITCODE = 1; return }
         if ($a[0] -eq 'api' -and $a[1] -match '/artifacts') {
             if (-not $remote.artifact) { return '{"artifacts":[]}' }
-            $artifactSha = if ($a[1] -match '/runs/7/') { $remote.artifactSha } else { $remote.sha }
+            $artifactSha = if ($a[1] -match '/runs/7/') { $remote.artifactSha } else { $remote.dispatchedArtifactSha }
             $expired = $a[1] -match '/runs/7/' -and $remote.expired
             return (@{ artifacts = @(@{ name = "ArtisanLogbook-companion-win-x64-$artifactSha"; expired = $expired }) } | ConvertTo-Json -Depth 4)
         }
         if ($a[0] -eq 'api' -and $a[1] -match '/actions/runs/\d+$') {
-            return (@{ status = 'completed'; headSha = $remote.runSha } | ConvertTo-Json)
+            $title = if ($a[1] -match '/runs/7$') { "Build Companion $($remote.sha) (existing)" } else { $remote.runTitle }
+            return (@{ status = 'completed'; headSha = $remote.runSha; headBranch = $remote.runBranch; event = $remote.runEvent; displayTitle = $title } | ConvertTo-Json)
         }
         if ($a[0] -eq 'run' -and $a[1] -eq 'list') {
             $workflowName = $a[[array]::IndexOf($a, '--workflow') + 1]
             $event = $a[[array]::IndexOf($a, '--event') + 1]
-            if ($workflowName -eq 'build-companion.yml' -and $event -eq 'workflow_dispatch') { return $remote.buildRuns }
+            $branchName = $a[[array]::IndexOf($a, '--branch') + 1]
+            if ($workflowName -eq 'build-companion.yml' -and $event -eq 'workflow_dispatch' -and $branchName -eq 'master' -and '--commit' -notin $a) {
+                if ($remote.noRunUrl -and $remote.requestId) {
+                    return (@(@{ databaseId = 99; displayTitle = $remote.runTitle; headSha = $remote.runSha; createdAt = '2026-01-01T00:00:00Z'; status = 'completed' }) | ConvertTo-Json)
+                }
+                return $remote.buildRuns
+            }
             throw "Unexpected workflow: $workflowName"
         }
         if ($a[0] -eq 'workflow' -and $a[1] -eq 'run') {
             $remote.dispatches++
             $remote.workflow = $a[2]
             $remote.ref = $a[[array]::IndexOf($a, '--ref') + 1]
+            $remote.requestedSha = (@($a | Where-Object { $_ -like 'commit=*' })[0]) -replace '^commit=', ''
+            $remote.requestId = (@($a | Where-Object { $_ -like 'request_id=*' })[0]) -replace '^request_id=', ''
+            if ($remote.ref -ne 'master' -or $remote.requestedSha -ne $remote.sha -or $remote.requestId -notmatch '^[0-9a-f]{32}$') {
+                throw 'Expected centralized dispatch with exact source SHA and unique request ID'
+            }
+            $remote.runTitle = "Build Companion $($remote.requestedSha) ($($remote.requestId))"
+            if ($remote.dispatchError) { $global:LASTEXITCODE = 1; return 'HTTP 422: workflow input rejected' }
+            if ($remote.noRunUrl) { return 'Dispatch accepted' }
             return 'https://github.com/Kralizek/ArtisanLogbook/actions/runs/99'
         }
         if ($a[0] -eq 'run' -and $a[1] -eq 'watch') { return 'Refreshing run status every 3 seconds.' }
@@ -131,9 +146,9 @@ try {
         # Remote deployments need only gh: no .NET or Node on PATH.
         $env:PATH = Split-Path (Get-Command gh -CommandType Application).Source
         & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote
-        if ($remote.dispatches -ne 1 -or $remote.workflow -ne 'build-companion.yml' -or $remote.ref -ne 'feature/remote' -or -not (Test-Path $remoteExe)) { throw 'Branch deployment failed' }
+        if ($remote.dispatches -ne 1 -or $remote.workflow -ne 'build-companion.yml' -or $remote.ref -ne 'master' -or $remote.requestedSha -ne $remote.sha -or -not (Test-Path $remoteExe)) { throw 'Branch deployment failed' }
 
-        $remote.buildRuns = '[{"databaseId":7,"headSha":"abc123","createdAt":"2026-01-01T00:00:00Z","status":"completed","conclusion":"failure"}]'
+        $remote.buildRuns = '[{"databaseId":7,"headSha":"master456","displayTitle":"Build Companion abc123 (existing)","createdAt":"2026-01-01T00:00:00Z","status":"completed","conclusion":"failure"}]'
         & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42
         if ($remote.dispatches -ne 1 -or $remote.downloads -ne 2) { throw 'A completed run with a build was not reused' }
         # Reuse an uploaded artifact even while the deployment run is finalizing.
@@ -154,6 +169,13 @@ try {
         & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote
         if ($remote.dispatches -ne 3 -or $remote.downloads -ne 6) { throw 'Existing lightweight build was not reused' }
         $remote.buildRuns = '[]'
+
+        # Older PRs do not contain the new workflow. Dispatch still targets master.
+        $remote.requestId = $null
+        $remote.noRunUrl = $true
+        & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42
+        if ($remote.dispatches -ne 4 -or $remote.downloads -ne 7 -or $remote.ref -ne 'master') { throw 'PR dispatch or request-ID fallback failed' }
+        $remote.noRunUrl = $false
     } finally { $env:PATH = $originalPath }
     $remoteHash = (Get-FileHash $remoteExe).Hash
     Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch master -PullRequest 1 } 'not both'
@@ -163,9 +185,16 @@ try {
     $remote.crossRepo = $true
     Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42 } 'fork'
     $remote.crossRepo = $false
-    $remote.runSha = 'moved'
-    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote } 'instead of abc123'
-    $remote.runSha = 'abc123'; $remote.artifact = $false
+    $remote.runBranch = 'unexpected'
+    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote } 'does not match the requested deployment'
+    $remote.runBranch = 'master'
+    $remote.dispatchedArtifactSha = 'wrong456'
+    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote } 'without a Windows Companion build for abc123'
+    $remote.dispatchedArtifactSha = $remote.sha
+    $remote.dispatchError = $true
+    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote } 'HTTP 422: workflow input rejected'
+    $remote.dispatchError = $false
+    $remote.artifact = $false
     Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote } 'without a Windows Companion build'
     $remote.artifact = $true; $remote.extra = $true
     Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote } 'Unexpected files'
