@@ -14,8 +14,9 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $Repository = 'Kralizek/ArtisanLogbook'
-$Workflow = 'ci-companion.yml'
-$ArtifactName = 'ArtisanLogbook-companion-win-x64'
+$CiWorkflow = 'ci-companion.yml'
+$Workflow = 'build-companion.yml'
+$ArtifactPrefix = 'ArtisanLogbook-companion-win-x64'
 
 function ConvertTo-RunTime {
     param($Value)
@@ -30,7 +31,7 @@ function Resolve-RemoteSource {
         if ($LASTEXITCODE -ne 0) { throw "Unable to find pull request #$PullRequest in $Repository." }
         $pr = ($json -join "`n") | ConvertFrom-Json
         if ($pr.isCrossRepository) {
-            # The Windows build is only uploaded by workflow_dispatch, which cannot target fork branches.
+            # Deployment accepts only trusted branches in this repository.
             throw "Pull request #$PullRequest comes from a fork; only branches in $Repository can be deployed."
         }
         if ($pr.state -ne 'OPEN') { Write-Warning "Pull request #$PullRequest is $($pr.state.ToLowerInvariant())." }
@@ -53,33 +54,36 @@ function Invoke-GhWithRetry {
     }
 }
 
-function Get-DispatchedRuns {
-    param([string]$Sha)
-    $json = Invoke-GhWithRetry {
-        gh run list --repo $Repository --workflow $Workflow --event workflow_dispatch --commit $Sha `
-            --limit 20 --json databaseId,headSha,createdAt,status,conclusion
-    }
-    if ($null -eq $json) { throw "Unable to list $Workflow runs for $Sha." }
+function Get-CompanionRuns {
+    param([string]$Sha, [string]$WorkflowName, [switch]$DispatchedOnly)
+    $arguments = @('run', 'list', '--repo', $Repository, '--workflow', $WorkflowName, '--commit', $Sha,
+        '--limit', '20', '--json', 'databaseId,headSha,createdAt,status,conclusion')
+    if ($DispatchedOnly) { $arguments += @('--event', 'workflow_dispatch') }
+    $json = Invoke-GhWithRetry { gh @arguments }
+    if ($null -eq $json) { throw "Unable to list $WorkflowName runs for $Sha." }
     return @(($json -join "`n") | ConvertFrom-Json | Where-Object { $_.headSha -eq $Sha } |
         Sort-Object { ConvertTo-RunTime $_.createdAt } -Descending)
 }
 
 function Test-RunArtifact {
-    param($RunId)
+    param($RunId, [string]$Sha)
     $json = Invoke-GhWithRetry { gh api "repos/$Repository/actions/runs/$RunId/artifacts?per_page=100" }
     if ($null -eq $json) { throw "Unable to inspect artifacts for workflow run $RunId." }
     $artifacts = @((($json -join "`n") | ConvertFrom-Json).artifacts)
-    return (@($artifacts | Where-Object { $_.name -eq $ArtifactName -and -not $_.expired }).Count -gt 0)
+    # The upload name is derived from git rev-parse HEAD, not PR run metadata.
+    return (@($artifacts | Where-Object { $_.name -eq "$ArtifactPrefix-$Sha" -and -not $_.expired }).Count -gt 0)
 }
 
 function Find-CompanionRun {
     param([Parameter(Mandatory)]$Source)
 
-    # The artifact is uploaded only after the Windows job's build, tests and deployment smoke pass,
-    # so its presence (not the conclusion of the whole run) shows that a usable build exists.
-    foreach ($run in Get-DispatchedRuns -Sha $Source.Sha) {
-        if ($run.status -eq 'completed' -and (Test-RunArtifact $run.databaseId)) {
-            return $run.databaseId
+    # A verified executable may already be available while unrelated CI jobs are running.
+    # A legacy, expired or merge-commit artifact cannot satisfy the exact-head request.
+    foreach ($workflowName in @($CiWorkflow, $Workflow)) {
+        foreach ($run in Get-CompanionRuns -Sha $Source.Sha -WorkflowName $workflowName) {
+            if ($run.status -in @('completed', 'in_progress') -and (Test-RunArtifact $run.databaseId $Source.Sha)) {
+                return $run.databaseId
+            }
         }
     }
     return $null
@@ -99,7 +103,7 @@ function Start-CompanionRun {
     while (-not $runId) {
         if ([DateTimeOffset]::UtcNow -gt $deadline) { throw "Timed out waiting for the dispatched $Workflow run." }
         Start-Sleep -Seconds 2
-        $run = Get-DispatchedRuns -Sha $Source.Sha | Where-Object {
+        $run = Get-CompanionRuns -Sha $Source.Sha -WorkflowName $Workflow -DispatchedOnly | Where-Object {
             (ConvertTo-RunTime $_.createdAt) -ge $dispatchTime.AddSeconds(-5)
         } | Select-Object -First 1
         if ($run) { $runId = $run.databaseId }
@@ -146,7 +150,7 @@ function Confirm-CompanionRun {
     if ($runSha -ne $Source.Sha) {
         throw "Workflow run $runId built $runSha instead of $($Source.Sha); did the branch move? Existing installation is unchanged."
     }
-    if (-not (Test-RunArtifact $runId)) {
+    if (-not (Test-RunArtifact $runId $Source.Sha)) {
         throw "Workflow run $runId finished without a Windows Companion build; see its failed jobs. Existing installation is unchanged."
     }
 }
@@ -203,11 +207,11 @@ try {
             $runId = Start-CompanionRun -Source $source
             Write-Host "Waiting for workflow run $runId..."
             Wait-CompanionRun -RunId $runId
-            Confirm-CompanionRun -Source $source -RunId $runId
         }
+        Confirm-CompanionRun -Source $source -RunId $runId
         Write-Host "Downloading Companion build from workflow run $runId..."
         [IO.Directory]::CreateDirectory($stage) | Out-Null
-        & gh run download $runId --repo $Repository --name $ArtifactName --dir $stage
+        & gh run download $runId --repo $Repository --name "$ArtifactPrefix-$($source.Sha)" --dir $stage
         if ($LASTEXITCODE -ne 0) {
             throw "Unable to download the Companion build from run $runId. Existing installation is unchanged."
         }

@@ -7,6 +7,7 @@ on:
       - "scripts/Deploy-Companion.ps1"
       - "scripts/tests/Deploy-Companion.Tests.ps1"
       - ".github/workflows/ci-companion.yml"
+      - ".github/workflows/build-companion.yml"
       - ".github/workflows/release-companion.yml"
       - ".github/workflows/scripts/release-companion.sh"
   push:
@@ -17,6 +18,7 @@ on:
       - "scripts/Deploy-Companion.ps1"
       - "scripts/tests/Deploy-Companion.Tests.ps1"
       - ".github/workflows/ci-companion.yml"
+      - ".github/workflows/build-companion.yml"
       - ".github/workflows/release-companion.yml"
       - ".github/workflows/scripts/release-companion.sh"
   workflow_dispatch:
@@ -38,6 +40,10 @@ jobs:
         working-directory: src/companion
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Linux validates the PR merge commit. Windows validates the exact trusted
+          # PR head so its verified executable can be reused by local deployment.
+          ref: ${{ runner.os == 'Windows' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: src/companion/global.json
@@ -97,12 +103,23 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Alias smoke test failed' }
           node tools/smoke-publish.mjs (Join-Path $install 'artisanlogbook.exe') ../addon/tests/fixtures/legacy/v1-outcome1.lua --skip-browser
           if ($LASTEXITCODE -ne 0) { throw 'Windows executable-only smoke failed' }
-      # Consumed by scripts/Deploy-Companion.ps1 -Branch/-PullRequest; uploaded only after the
-      # Windows build, tests and deployment smoke have passed.
+      - name: Verify remote deployment selection
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & ../../scripts/tests/Deploy-Companion.Tests.ps1 -PublishedExecutable (Join-Path '${{ runner.temp }}' 'ArtisanLogbookCompanion/artisanlogbook.exe')
+      - name: Identify Windows build commit
+        if: runner.os == 'Windows'
+        id: windows-build
+        shell: pwsh
+        run: |
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot identify the checked-out commit' }
+          "sha=$sha" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@v6
-        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch'
+        if: runner.os == 'Windows' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         with:
-          name: ArtisanLogbook-companion-win-x64
+          name: ArtisanLogbook-companion-win-x64-${{ steps.windows-build.outputs.sha }}
           path: ${{ runner.temp }}/ArtisanLogbookCompanion/artisanlogbook.exe
           if-no-files-found: error
           retention-days: 14

@@ -1,0 +1,57 @@
+name: Build Companion for deployment
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: companion-deployment-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: Publish Windows executable
+    runs-on: windows-latest
+    env:
+      CompanionWebDevelopment: "false"
+    defaults:
+      run:
+        working-directory: src/companion
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: src/companion/global.json
+      - uses: actions/cache@v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('src/companion/global.json', 'src/companion/NuGet.Config', 'src/companion/Directory.Packages.props', 'src/companion/**/*.csproj') }}
+          restore-keys: ${{ runner.os }}-nuget-
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "26.13.1"
+          cache: npm
+          cache-dependency-path: src/companion/web/package-lock.json
+      - name: Publish and smoke-test production executable
+        id: publish
+        run: |
+          $publish = Join-Path $env:RUNNER_TEMP 'companion-publish'
+          dotnet publish src/Cli/Cli.csproj -c Release -r win-x64 --self-contained true -p:CompanionWebDevelopment=false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:PublishTrimmed=false -warnaserror -o $publish
+          if ($LASTEXITCODE -ne 0) { throw 'Publish failed' }
+          $exe = Join-Path $publish 'artisanlogbook.exe'
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'Version smoke failed' }
+          node tools/smoke-publish.mjs $exe ../addon/tests/fixtures/legacy/v1-outcome1.lua --skip-browser
+          if ($LASTEXITCODE -ne 0) { throw 'Executable smoke failed' }
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot identify the checked-out commit' }
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ArtisanLogbook-companion-win-x64-${{ steps.publish.outputs.sha }}
+          path: ${{ runner.temp }}/companion-publish/artisanlogbook.exe
+          if-no-files-found: error
+          retention-days: 14
