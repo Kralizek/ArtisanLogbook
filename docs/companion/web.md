@@ -44,11 +44,17 @@ Dependency changes are installed on the next Aspire start.
 Before starting the container, sign in to GitHub CLI on the host with
 `gh auth login`. Each container start reads the host token into an ignored
 temporary file in `.devcontainer`, uses it to sign in to GitHub CLI inside the
-container, and removes the handoff file. If startup is interrupted before
-sign-in, the ignored file can remain in the workspace; remove it manually.
-Anyone with workspace access can read it, and container-side `gh` may also
-store the token in plaintext if no credential store is available. Startup fails
-if the host cannot provide a token or container sign-in fails.
+container, and removes the handoff file. Shells and VS Code in the container
+also get the token as `GITHUB_TOKEN` and `GITHUB_PERSONAL_ACCESS_TOKEN`, read
+from the container's GitHub CLI login. If the host has no GitHub CLI login, the
+container still starts without one; sign in inside it with
+`env -u GITHUB_TOKEN gh auth login`. The container shares the host's token, so
+sign out inside it only with `gh auth logout --no-revoke`: a plain
+`gh auth logout` revokes the token and signs the host out too. If startup is
+interrupted before sign-in,
+the ignored file can remain in the workspace; remove it manually. Anyone with
+workspace access can read it, and container-side `gh` may also store the token
+in plaintext if no credential store is available.
 
 For Windows host deployment from this same checkout, stop Aspire, then run
 `.\scripts\Deploy-Companion.ps1` in Windows PowerShell at the repository root.
