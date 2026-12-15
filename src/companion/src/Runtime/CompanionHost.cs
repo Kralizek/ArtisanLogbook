@@ -40,4 +40,5 @@ public static class CompanionHost
 }
 
 public sealed class CompanionHostInUseException(IOException innerException)
-    : IOException("The Companion is already running for this data directory. Use the existing tray icon or stop the running serve command.", innerException);
+    : IOException("The Companion is already running for this data directory, which is locked. Use the existing tray icon, " +
+        "or exit the tray application or stop the running serve command and retry. Do not delete the lock file.", innerException);
