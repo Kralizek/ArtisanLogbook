@@ -76,9 +76,8 @@ If no artifact is available, the script dispatches that workflow
 test without the full test suite. This is a development build, not a release or
 a substitute for CI. On-demand executable artifacts are retained for 3 days.
 Ordinary CI on PRs and master does not upload deployable executables; it still
-runs the full validation suite and retains test results. Changes to the
-deployment workflow itself also trigger a PR smoke test without uploading
-the executable. Official release assets are distributed through GitHub Releases
+runs the full validation suite and retains test results. The deployment workflow
+runs only on manual dispatch. Official release assets are distributed through GitHub Releases
 (and the .NET tool through NuGet) as before.
 
 The new workflow must exist on the default branch and on the target branch for
