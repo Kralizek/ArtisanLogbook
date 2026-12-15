@@ -93,7 +93,15 @@ try {
             $expired = $a[1] -match '/runs/7/' -and $remote.expired
             return (@{ artifacts = @(@{ name = "ArtisanLogbook-companion-win-x64-$artifactSha"; expired = $expired }) } | ConvertTo-Json -Depth 4)
         }
-        if ($a[0] -eq 'api' -and $a[1] -match '/actions/runs/\d+
+        if ($a[0] -eq 'api' -and $a[1] -match '/actions/runs/\d+$') {
+            return (@{ status = 'completed'; headSha = $remote.runSha } | ConvertTo-Json)
+        }
+        if ($a[0] -eq 'run' -and $a[1] -eq 'list') {
+            $workflowName = $a[[array]::IndexOf($a, '--workflow') + 1]
+            if ($workflowName -eq 'ci-companion.yml') { return $remote.ciRuns }
+            if ($workflowName -eq 'build-companion.yml') { return $remote.buildRuns }
+            throw "Unexpected workflow: $workflowName"
+        }
         if ($a[0] -eq 'workflow' -and $a[1] -eq 'run') {
             $remote.dispatches++
             $remote.workflow = $a[2]
@@ -147,75 +155,6 @@ try {
         & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote
         if ($remote.dispatches -ne 3 -or $remote.downloads -ne 6) { throw 'Existing lightweight build was not reused' }
         $remote.buildRuns = '[]'
-    } finally { $env:PATH = $originalPath }
-    $remoteHash = (Get-FileHash $remoteExe).Hash
-    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch master -PullRequest 1 } 'not both'
-    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote -Configuration Debug } 'local builds'
-    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch missing } 'Unable to find branch'
-    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 7 } 'pull request #7'
-    $remote.crossRepo = $true
-    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42 } 'fork'
-    $remote.crossRepo = $false
-    $remote.runSha = 'moved'
-    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote } 'instead of abc123'
-    $remote.runSha = 'abc123'; $remote.artifact = $false
-    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote } 'without a Windows Companion build'
-    $remote.artifact = $true; $remote.extra = $true
-    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote } 'Unexpected files'
-    $remote.extra = $false
-    if ((Get-FileHash $remoteExe).Hash -ne $remoteHash -or @(Get-ChildItem $remoteInstall -Force).Count -ne 3 -or
-        @(Get-ChildItem $temporary -Force -Filter '.artisanlogbook-*').Count) {
-        throw 'A rejected remote deployment changed the installation or left staging behind'
-    }
-    Write-Host 'Deployment prerequisite, failed-publication and remote-build checks passed.'
-} finally {
-    $env:PATH = $originalPath
-    $env:CompanionWebDevelopment = $originalDevelopment
-    Pop-Location
-    Remove-Item -LiteralPath $temporary -Recurse -Force
-}
-) {
-            return (@{ status = 'completed'; headSha = $remote.runSha } | ConvertTo-Json)
-        }
-        if ($a[0] -eq 'run' -and $a[1] -eq 'list') {
-            $workflowName = $a[[array]::IndexOf($a, '--workflow') + 1]
-            if ($workflowName -eq 'ci-companion.yml') { return $remote.ciRuns }
-            if ($workflowName -eq 'build-companion.yml') { return $remote.buildRuns }
-            throw "Unexpected workflow: $workflowName"
-        }
-        if ($a[0] -eq 'workflow' -and $a[1] -eq 'run') {
-            $remote.dispatches++
-            $remote.ref = $a[[array]::IndexOf($a, '--ref') + 1]
-            return 'https://github.com/Kralizek/ArtisanLogbook/actions/runs/99'
-        }
-        if ($a[0] -eq 'run' -and $a[1] -eq 'watch') { return 'Refreshing run status every 3 seconds.' }
-        if ($a[0] -eq 'run' -and $a[1] -eq 'download' -and $a[2] -ne '99' -and $a[2] -ne '7') { throw "Corrupted run id: $($a[2])" }
-        if ($a[0] -eq 'run' -and $a[1] -eq 'view') { return $remote.runSha }
-        if ($a[0] -eq 'run' -and $a[1] -eq 'download') {
-            $remote.downloads++
-            $directory = $a[[array]::IndexOf($a, '--dir') + 1]
-            Copy-Item $exe (Join-Path $directory 'artisanlogbook.exe')
-            if ($remote.extra) { Set-Content (Join-Path $directory 'payload.dll') 'unexpected' }
-            return
-        }
-        throw "Unexpected gh: $a"
-    }
-    function Assert-Rejected([scriptblock]$Body, [string]$Pattern) {
-        try { & $Body; throw "Deployment unexpectedly succeeded (expected '$Pattern')" }
-        catch { if ($_.Exception.Message -notmatch $Pattern) { throw } }
-    }
-    $remoteInstall = Join-Path $temporary 'remote-installation'
-    $remoteExe = Join-Path $remoteInstall 'artisanlogbook.exe'
-    try {
-        # Remote deployments need only gh: no .NET or Node on PATH.
-        $env:PATH = Split-Path (Get-Command gh -CommandType Application).Source
-        & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote
-        if ($remote.dispatches -ne 1 -or $remote.ref -ne 'feature/remote' -or -not (Test-Path $remoteExe)) { throw 'Branch deployment failed' }
-
-        $remote.runs = '[{"databaseId":7,"headSha":"abc123","createdAt":"2026-01-01T00:00:00Z","status":"completed","conclusion":"failure"}]'
-        & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42
-        if ($remote.dispatches -ne 1 -or $remote.downloads -ne 2) { throw 'A completed run with a build was not reused' }
-        $remote.runs = '[]'
     } finally { $env:PATH = $originalPath }
     $remoteHash = (Get-FileHash $remoteExe).Hash
     Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch master -PullRequest 1 } 'not both'
