@@ -282,8 +282,20 @@ async function expectDisabled(locator, message) {
 
 async function select(page, name, option) {
   await page.waitForLoadState("networkidle");
-  await page.getByRole("combobox", { name, exact: true }).click();
-  await page.getByRole("option", { name: option, exact: true }).click();
+  const control = page.getByRole("combobox", { name, exact: true });
+  await control.click();
+  const listboxId = await control.getAttribute("aria-controls");
+  assert(listboxId, `The ${name} control must expose its active listbox.`);
+  const choice = page
+    .locator(`#${listboxId}`)
+    .getByRole("option", { name: option, exact: true });
+  await choice.waitFor({ state: "visible" });
+  const bounds = await choice.boundingBox();
+  assert(bounds, `The ${option} option must be visible.`);
+  await page.mouse.click(
+    bounds.x + bounds.width / 2,
+    bounds.y + bounds.height / 2,
+  );
 }
 
 async function pollSynchronization(page) {
@@ -959,7 +971,7 @@ async function synchronizationJourneys(
   await synchronization.setScenario("completed-with-issues");
   await page.reload();
   await page.getByText("Completed with issues", { exact: true }).waitFor();
-  await page.getByText("Cycle completed with issues").waitFor();
+  await page.getByText("Most recent completed cycle had issues").waitFor();
   await page.getByText("Not yet observed").waitFor();
 
   await synchronization.setScenario("unavailable");
@@ -1586,23 +1598,13 @@ async function run(base, output, synchronizationOnly) {
     await capture(page, output, "companion", 1440);
     await capture(page, output, "companion", 760);
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.getByRole("button", { name: "Import now" }).click();
-    await page
-      .getByText("Import accepted. Follow its outcome below.")
-      .waitFor();
-    await page.getByText("Successful", { exact: true }).waitFor({
-      timeout: 45_000,
-    });
-    await page.getByRole("button", { name: /Manual import/ }).click();
-    const receipt = page.getByRole("row").filter({
-      hasText: "No change",
-    });
-    await receipt.getByText("Successful · No change").waitFor();
-    assert.equal(
-      (await receipt.getByRole("cell").nth(2).innerText()).trim(),
-      "4",
+    await expectDisabled(
+      page.getByRole("button", { name: "Import now" }),
+      "Manual import must remain unavailable without a discovered source.",
     );
-    await receipt.getByText("Retail, Forever").waitFor();
+    await page
+      .getByText(/No SavedVariables sources found in active installations/)
+      .waitFor();
 
     await synchronizationJourneys(
       base,
