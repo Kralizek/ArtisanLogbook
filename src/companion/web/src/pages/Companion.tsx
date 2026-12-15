@@ -18,8 +18,10 @@ import {
 import { clientName, type useManagement } from "../api/management";
 import { operationsClient } from "../api/clients";
 import { OperationalError } from "../api/status";
+import type { SynchronizationController } from "../api/synchronization";
 import { RequestError } from "../components/RequestError";
 import type { ActiveGame } from "../app/game";
+import { SynchronizationSettings } from "./SynchronizationSettings";
 
 const intervalPresets = [
   { value: "900", label: "Every 15 minutes" },
@@ -37,9 +39,11 @@ function duration(seconds: number): string {
 
 export function Companion({
   state,
+  synchronization,
   contexts = [],
 }: {
   state: ReturnType<typeof useManagement>;
+  synchronization: SynchronizationController;
   contexts?: ActiveGame[];
 }) {
   const { data, error, retry } = state;
@@ -152,6 +156,7 @@ export function Companion({
           not change these settings.
         </Text>
       </div>
+      <SynchronizationSettings synchronization={synchronization} />
       {error && <RequestError error={error} retry={retry} />}
       {failure && (
         <Alert color="red" title="Operation did not complete">

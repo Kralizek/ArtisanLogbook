@@ -379,6 +379,14 @@ artisanlogbook serve --sync-interval 120               # this run only: another 
 | Interval | 300 seconds | 60–86400 seconds |
 | Target batch size | 8 MiB (the C08 default) | 1–1024 MiB |
 
+The Companion web application's Settings page has a separate Synchronization
+card. It edits the full preference set with the latest settings revision, keeps
+`null` distinct from explicit off, and only offers a shared directory already
+configured through the CLI; directory paths are never entered or displayed in
+the browser. Status reads do not authenticate or contact the destination.
+OneDrive sign-in is an explicit browser action on the Companion host, and
+disconnect requires confirmation.
+
 - Preferences are stored in the `synchronization` section of the existing
   [settings file](cli.md#settings), with the same validation, revision check
   and atomic replacement. Credentials are never stored there: OneDrive uses its

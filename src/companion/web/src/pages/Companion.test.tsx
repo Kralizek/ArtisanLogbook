@@ -8,6 +8,7 @@ import {
   type Management,
   type useManagement,
 } from "../api/management";
+import type { SynchronizationController } from "../api/synchronization";
 import { operationsClient } from "../api/clients";
 import { Companion } from "./Companion";
 
@@ -128,7 +129,27 @@ function management(
   };
 }
 
-function renderCompanion(data: Management) {
+function synchronizationController(): SynchronizationController {
+  return {
+    status: undefined,
+    connection: undefined,
+    statusError: undefined,
+    connectionError: undefined,
+    operationError: undefined,
+    pendingAction: undefined,
+    refresh: vi.fn(),
+    savePreferences: vi.fn(async () => false),
+    requestCycle: vi.fn(async () => false),
+    startSignIn: vi.fn(async () => false),
+    cancelSignIn: vi.fn(async () => false),
+    disconnect: vi.fn(async () => false),
+  };
+}
+
+function renderCompanion(
+  data: Management,
+  synchronization = synchronizationController(),
+) {
   const state: ReturnType<typeof useManagement> = {
     data,
     error: undefined,
@@ -137,7 +158,7 @@ function renderCompanion(data: Management) {
   return {
     ...render(
       <MantineProvider>
-        <Companion state={state} />
+        <Companion state={state} synchronization={synchronization} />
       </MantineProvider>,
     ),
     state,
@@ -201,6 +222,7 @@ describe("global Companion receipts", () => {
       operation("failed", [failed], "Failed"),
     ]);
     const { rerender } = renderCompanion(data);
+    const synchronization = synchronizationController();
 
     await user.click(
       screen.getAllByRole("button", { name: /Manual import/ })[0],
@@ -214,7 +236,10 @@ describe("global Companion receipts", () => {
     localStorage.setItem("artisan-logbook.last-context", "18");
     rerender(
       <MantineProvider>
-        <Companion state={{ data, error: undefined, retry: vi.fn() }} />
+        <Companion
+          state={{ data, error: undefined, retry: vi.fn() }}
+          synchronization={synchronization}
+        />
       </MantineProvider>,
     );
     expect(

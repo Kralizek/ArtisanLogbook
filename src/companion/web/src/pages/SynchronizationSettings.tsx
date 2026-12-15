@@ -1,0 +1,894 @@
+import { useState } from "react";
+import {
+  Accordion,
+  Alert,
+  Badge,
+  Button,
+  Card,
+  Divider,
+  Group,
+  Loader,
+  Modal,
+  NumberInput,
+  Select,
+  SimpleGrid,
+  Stack,
+  Text,
+  Title,
+} from "@mantine/core";
+import type {
+  SynchronizationController,
+  SynchronizationPreferences,
+  SynchronizationStatus,
+} from "../api/synchronization";
+import { OperationalError } from "../api/status";
+import {
+  synchronizationStateColor,
+  synchronizationStateLabel,
+} from "./synchronizationPresentation";
+
+type Draft = {
+  enabled: boolean | null;
+  provider: SynchronizationPreferences["provider"];
+  intervalSeconds: number | string;
+  targetBatchMebibytes: number | string;
+};
+
+const intervalPresets = [
+  { value: "300", label: "Every 5 minutes" },
+  { value: "900", label: "Every 15 minutes" },
+  { value: "3600", label: "Every hour" },
+  { value: "21600", label: "Every 6 hours" },
+];
+
+function draftFrom(status: SynchronizationStatus): Draft {
+  return {
+    enabled: status.preferences?.enabled ?? null,
+    provider: status.preferences?.provider ?? null,
+    intervalSeconds:
+      status.preferences?.intervalSeconds ?? status.intervalSeconds,
+    targetBatchMebibytes:
+      status.preferences?.targetBatchMebibytes ?? status.targetBatchMebibytes,
+  };
+}
+
+function sameDraft(left: Draft, right: Draft): boolean {
+  return (
+    left.enabled === right.enabled &&
+    left.provider === right.provider &&
+    left.intervalSeconds === right.intervalSeconds &&
+    left.targetBatchMebibytes === right.targetBatchMebibytes
+  );
+}
+
+function dateTime(value: string | null): string {
+  if (!value) return "Not recorded";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "Unavailable" : date.toLocaleString();
+}
+
+function problemGuidance(status: SynchronizationStatus): string {
+  switch (status.state) {
+    case "Disabled":
+      return "Automatic synchronization is off. Choose a destination and enable it, or connect OneDrive.";
+    case "ConfigurationRequired":
+      return "Synchronization is enabled but has no usable destination. Connect OneDrive or choose a configured shared directory.";
+    case "Waiting":
+      return "The scheduler is waiting for its next allowed cycle.";
+    case "Running":
+      return "A synchronization cycle is in progress. History collection and analysis remain available.";
+    case "Backoff":
+      return "A temporary issue is delaying the next cycle. Backoff and any provider retry deadline are respected.";
+    case "AuthenticationRequired":
+      return "The OneDrive session needs attention. Sign in again to continue; no background sign-in is started.";
+    case "CompletedWithIssues":
+      return "The cycle finished, but one or more remote streams need attention. This is not a fully successful sync.";
+    case "InterventionRequired":
+      return "The scheduler needs a configuration or storage issue fixed before it can continue.";
+    case "Faulted":
+      return "The scheduler stopped unexpectedly. Local history and analysis are still available; restart the Companion after checking diagnostics.";
+    case "Stopping":
+      return "The Companion is shutting down.";
+  }
+}
+
+function problemLabel(status: SynchronizationStatus): string | undefined {
+  if (!status.problem) return undefined;
+  const labels: Record<
+    NonNullable<SynchronizationStatus["problem"]>,
+    string
+  > = {
+    ConfigurationRequired: "Destination is not configured",
+    AuthenticationRequired: "OneDrive sign-in is required",
+    Network: "Network unavailable",
+    Throttled: "Destination requested a delay",
+    Server: "Destination service error",
+    Unavailable: "Destination unavailable",
+    PermissionDenied: "Storage permission needs attention",
+    QuotaExceeded: "Storage quota exceeded",
+    RootUnavailable: "Shared directory is unavailable",
+    NamespaceUnavailable: "Synchronization namespace is unavailable",
+    Integrity: "Synchronization data needs attention",
+    ConfigurationChanged: "Configuration changed during a cycle",
+    Busy: "Another synchronization operation is active",
+    RemoteRejected: "A remote stream was rejected",
+    RequestRejected: "The synchronization request was rejected",
+    Unexpected: "Unexpected synchronization issue",
+  };
+  return labels[status.problem];
+}
+
+function count(value: number | null): string {
+  return value === null ? "Not reported" : String(value);
+}
+
+function actionError(error: Error): string {
+  if (error instanceof OperationalError) {
+    if (error.problem.code === "settings-conflict")
+      return "Preferences changed elsewhere. The latest settings were loaded; review the conflict before saving again.";
+    if (error.problem.code === "directory-not-configured")
+      return "Configure the shared directory with the Companion CLI before selecting it here.";
+    if (error.problem.code === "sign-in-running")
+      return "A OneDrive sign-in is already in progress.";
+    if (error.problem.code === "synchronization-busy")
+      return "Another synchronization operation is active. Wait for it to finish and try again.";
+    return `The request was not completed (HTTP ${error.status}). No success is implied.`;
+  }
+  return "The request could not be completed. No success is implied; check the Companion and try again.";
+}
+
+export function SynchronizationSettings({
+  synchronization,
+}: {
+  synchronization: SynchronizationController;
+}) {
+  const {
+    status,
+    connection,
+    statusError,
+    connectionError,
+    operationError,
+    pendingAction,
+  } = synchronization;
+  const [edit, setEdit] = useState<{
+    draft: Draft;
+    baseDraft: Draft;
+    revision: string | null;
+    conflict: boolean;
+  }>();
+  const [disconnectOpen, setDisconnectOpen] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [customInterval, setCustomInterval] = useState(false);
+  const draft = edit?.draft;
+  const baseDraft = edit?.baseDraft;
+  const conflict = edit?.conflict ?? false;
+  const isDirty = Boolean(draft && baseDraft && !sameDraft(draft, baseDraft));
+
+  if (status && pendingAction !== "save-preferences") {
+    const latest = draftFrom(status);
+    if (!edit) {
+      setEdit({
+        draft: latest,
+        baseDraft: latest,
+        revision: status.revision,
+        conflict: false,
+      });
+    } else if (status.revision !== edit.revision) {
+      if (sameDraft(edit.draft, edit.baseDraft)) {
+        setEdit({
+          draft: latest,
+          baseDraft: latest,
+          revision: status.revision,
+          conflict: false,
+        });
+      } else if (!edit.conflict) {
+        setEdit({ ...edit, conflict: true });
+      }
+    }
+  }
+
+  const intervalIsPreset = intervalPresets.some(
+    (preset) => preset.value === String(draft?.intervalSeconds),
+  );
+  const selectedInterval =
+    customInterval || !intervalIsPreset
+      ? "custom"
+      : String(draft?.intervalSeconds);
+  const intervalValid =
+    draft &&
+    Number.isInteger(Number(draft.intervalSeconds)) &&
+    Number(draft.intervalSeconds) >= 60 &&
+    Number(draft.intervalSeconds) <= 86400;
+  const batchValid =
+    draft &&
+    Number.isInteger(Number(draft.targetBatchMebibytes)) &&
+    Number(draft.targetBatchMebibytes) >= 1 &&
+    Number(draft.targetBatchMebibytes) <= 1024;
+  const preferencesValid =
+    draft &&
+    !(draft.enabled === true && draft.provider === null) &&
+    intervalValid &&
+    batchValid;
+  const busy = pendingAction !== undefined;
+  const signInRunning = connection?.signIn?.state === "Running";
+  const connectionUnreadable =
+    connectionError !== undefined || connection?.connection === "Unreadable";
+  const synchronizationBusy = status?.state === "Running" || signInRunning;
+  const canRequestCycle =
+    status &&
+    !statusError &&
+    ![
+      "Disabled",
+      "ConfigurationRequired",
+      "AuthenticationRequired",
+      "InterventionRequired",
+      "Faulted",
+      "Stopping",
+    ].includes(status.state);
+
+  async function savePreferences() {
+    if (!draft || !status || status.revision === null || !preferencesValid)
+      return;
+    const preferences: SynchronizationPreferences = {
+      enabled: draft.enabled,
+      provider: draft.provider,
+      intervalSeconds: Number(draft.intervalSeconds),
+      targetBatchMebibytes: Number(draft.targetBatchMebibytes),
+    };
+    if (await synchronization.savePreferences(preferences)) {
+      const savedDraft: Draft = { ...preferences };
+      setEdit({
+        draft: savedDraft,
+        baseDraft: savedDraft,
+        revision: status.revision,
+        conflict: false,
+      });
+      setNotice(
+        "Preferences saved. The displayed effective settings show what the running scheduler is using.",
+      );
+    }
+  }
+
+  function applyCurrentSettings() {
+    if (!status) return;
+    const current = draftFrom(status);
+    setEdit({
+      draft: current,
+      baseDraft: current,
+      revision: status.revision,
+      conflict: false,
+    });
+    setCustomInterval(false);
+  }
+
+  function keepMyChanges() {
+    if (!status || !draft || status.revision === null) return;
+    const latest = draftFrom(status);
+    const merged = { ...latest };
+    if (baseDraft) {
+      if (draft.enabled !== baseDraft.enabled) merged.enabled = draft.enabled;
+      if (draft.provider !== baseDraft.provider)
+        merged.provider = draft.provider;
+      if (draft.intervalSeconds !== baseDraft.intervalSeconds)
+        merged.intervalSeconds = draft.intervalSeconds;
+      if (draft.targetBatchMebibytes !== baseDraft.targetBatchMebibytes)
+        merged.targetBatchMebibytes = draft.targetBatchMebibytes;
+    }
+    setEdit({
+      draft: merged,
+      baseDraft: latest,
+      revision: status.revision,
+      conflict: false,
+    });
+  }
+
+  function updateDraft(update: (current: Draft) => Draft) {
+    setEdit((current) =>
+      current ? { ...current, draft: update(current.draft) } : current,
+    );
+  }
+
+  async function requestCycle() {
+    setNotice("");
+    if (await synchronization.requestCycle())
+      setNotice(
+        "A cycle was requested. The scheduler still observes minimum spacing, backoff, provider retry deadlines and intervention holds; this request does not mean synchronization has completed.",
+      );
+  }
+
+  async function startSignIn() {
+    setNotice("");
+    if (await synchronization.startSignIn())
+      setNotice(
+        "OneDrive sign-in was started in the system browser on the Companion host. Synchronization does not begin until sign-in finishes.",
+      );
+  }
+
+  async function cancelSignIn() {
+    setNotice("");
+    if (await synchronization.cancelSignIn())
+      setNotice(
+        "Sign-in cancellation was requested. The host will report when cancellation finishes.",
+      );
+  }
+
+  async function disconnect() {
+    setNotice("");
+    if (await synchronization.disconnect()) {
+      setDisconnectOpen(false);
+      setNotice(
+        "OneDrive was disconnected. Local history, remote history, synchronization checkpoints and prepared publications were kept. Microsoft consent was not revoked.",
+      );
+    }
+  }
+
+  return (
+    <Card withBorder padding="lg">
+      <Group justify="space-between" align="flex-start">
+        <div>
+          <Title order={2}>Synchronization</Title>
+          <Text size="sm" c="dimmed">
+            Automatic synchronization uses the Companion scheduler. It is
+            separate from local history collection.
+          </Text>
+        </div>
+        <Badge
+          color={synchronizationStateColor(status, statusError)}
+          aria-label={`Synchronization status: ${synchronizationStateLabel(status, statusError)}`}
+        >
+          {synchronizationStateLabel(status, statusError)}
+        </Badge>
+      </Group>
+
+      {statusError && (
+        <Alert
+          mt="md"
+          color="yellow"
+          title="Synchronization status unavailable"
+        >
+          The Companion could not read the latest scheduler status. Previously
+          received values may be stale; local history collection and analysis
+          remain available.
+          <Button
+            mt="xs"
+            size="xs"
+            variant="light"
+            onClick={synchronization.refresh}
+          >
+            Refresh synchronization status
+          </Button>
+        </Alert>
+      )}
+      {!status && !statusError && (
+        <Loader mt="md" size="sm" aria-label="Loading synchronization status" />
+      )}
+      {operationError && (
+        <Alert
+          mt="md"
+          color="red"
+          title="Synchronization request did not complete"
+        >
+          {actionError(operationError)}
+        </Alert>
+      )}
+      {notice && (
+        <Alert mt="md" color="blue" title="Synchronization update">
+          {notice}
+        </Alert>
+      )}
+
+      {status && (
+        <>
+          <Text mt="md">{problemGuidance(status)}</Text>
+          {problemLabel(status) && (
+            <Badge mt="xs" color="yellow" variant="light">
+              {problemLabel(status)}
+            </Badge>
+          )}
+
+          <SimpleGrid cols={{ base: 1, sm: 2 }} mt="md">
+            <Text size="sm">
+              <strong>Last successful cycle:</strong>{" "}
+              {status.lastSuccessAt
+                ? dateTime(status.lastSuccessAt)
+                : "No successful cycle recorded"}
+            </Text>
+            <Text size="sm">
+              <strong>Next allowed attempt:</strong>{" "}
+              {status.nextAttemptAt
+                ? dateTime(status.nextAttemptAt)
+                : "Not scheduled in the current state"}
+            </Text>
+            <Text size="sm">
+              <strong>Last attempt:</strong>{" "}
+              {status.lastAttemptAt
+                ? `${dateTime(status.lastAttemptAt)} · ${status.lastAttempt?.outcome ?? "Outcome unavailable"}`
+                : "No attempt recorded"}
+            </Text>
+            <Text size="sm">
+              <strong>Last observed backlog:</strong>{" "}
+              {status.progress
+                ? `${status.progress.pendingPublications} pending publications · ${count(status.progress.unpublishedChanges)} unpublished changes (observed ${dateTime(status.progress.observedAt)})`
+                : "Not yet observed"}
+            </Text>
+          </SimpleGrid>
+
+          {status.lastAttempt && (
+            <Text mt="xs" size="sm" c="dimmed">
+              Last attempt counts: published batches{" "}
+              {count(status.lastAttempt.publishedBatches)}, published changes{" "}
+              {count(status.lastAttempt.publishedChanges)}, imported batches{" "}
+              {count(status.lastAttempt.importedBatches)}, imported changes{" "}
+              {count(status.lastAttempt.importedChanges)}, blocked streams{" "}
+              {count(status.lastAttempt.blockedStreams)}. These describe that
+              attempt only, not current backlog.
+            </Text>
+          )}
+          {status.lastAttempt?.outcome === "CompletedWithIssues" && (
+            <Alert mt="sm" color="yellow" title="Cycle completed with issues">
+              Some remote streams remain blocked. Review the Companion CLI
+              synchronization status before treating the histories as fully
+              synchronized.
+            </Alert>
+          )}
+
+          <Group mt="md" align="center">
+            <Button
+              loading={pendingAction === "run"}
+              disabled={
+                !canRequestCycle ||
+                busy ||
+                status.state === "Running" ||
+                status.state === "Stopping"
+              }
+              onClick={() => void requestCycle()}
+            >
+              Synchronize now
+            </Button>
+            <Text size="xs" c="dimmed">
+              Requests go through the scheduler. Spacing, backoff, provider
+              retry deadlines and intervention holds still apply.
+            </Text>
+          </Group>
+        </>
+      )}
+
+      <Divider my="lg" />
+
+      <Group justify="space-between" align="flex-start">
+        <div>
+          <Text fw={600}>OneDrive connection</Text>
+          <Text size="sm" c="dimmed">
+            Sign-in is explicit and opens a browser on the computer running the
+            Companion. Status checks never authenticate.
+          </Text>
+        </div>
+        <Badge
+          color={
+            connectionError
+              ? "red"
+              : connection?.connection === "Connected"
+                ? "green"
+                : connection?.connection === "Unreadable"
+                  ? "red"
+                  : "gray"
+          }
+        >
+          {connectionError
+            ? "Status unavailable"
+            : (connection?.connection ?? "Checking")}
+        </Badge>
+      </Group>
+      {connectionError && (
+        <Alert mt="sm" color="yellow" title="Connection status unavailable">
+          The Companion could not read the OneDrive connection. No sign-in was
+          started. Retry the status check or resolve the connection with the
+          Companion CLI.
+        </Alert>
+      )}
+      {connectionUnreadable && (
+        <Alert
+          mt="sm"
+          color="yellow"
+          title="OneDrive connection cannot be read"
+        >
+          The Companion cannot safely change this connection. Resolve it with
+          the Companion CLI before signing in or disconnecting.
+        </Alert>
+      )}
+      {connection?.connection === "Connected" && !connectionError && (
+        <Text mt="xs" size="sm">
+          Access mode:{" "}
+          {connection.accessMode === "AppFolder"
+            ? "App folder"
+            : connection.accessMode === "FullDrive"
+              ? "Full drive (previously granted)"
+              : "Not reported"}
+          . The web interface cannot broaden this permission.
+        </Text>
+      )}
+      {connection?.signIn && (
+        <Text mt="xs" size="sm">
+          Latest sign-in: {connection.signIn.state.toLowerCase()}
+          {connection.signIn.finishedAt
+            ? ` · ${dateTime(connection.signIn.finishedAt)}`
+            : ""}
+        </Text>
+      )}
+      {connection?.signIn?.state === "Failed" && connection.signIn.failure && (
+        <Alert mt="sm" color="red" title="OneDrive sign-in failed">
+          {connection.signIn.failure.message}
+        </Alert>
+      )}
+      {connection?.signIn?.state === "Cancelled" && (
+        <Alert mt="sm" color="yellow" title="OneDrive sign-in cancelled">
+          No connection was saved by the cancelled sign-in.
+        </Alert>
+      )}
+      <Group mt="sm">
+        {signInRunning ? (
+          <Button
+            variant="default"
+            loading={pendingAction === "cancel-sign-in"}
+            disabled={busy || connectionError !== undefined}
+            onClick={() => void cancelSignIn()}
+          >
+            Cancel sign-in
+          </Button>
+        ) : (
+          <Button
+            variant={
+              connection?.connection === "Connected" ? "default" : "filled"
+            }
+            loading={pendingAction === "sign-in"}
+            disabled={
+              busy ||
+              statusError !== undefined ||
+              connectionUnreadable ||
+              connection?.connection === undefined ||
+              synchronizationBusy
+            }
+            onClick={() => void startSignIn()}
+          >
+            {connection?.connection === "Connected"
+              ? "Sign in again"
+              : "Connect OneDrive"}
+          </Button>
+        )}
+        {connection?.connection === "Connected" && (
+          <Button
+            variant="default"
+            color="red"
+            disabled={
+              busy ||
+              statusError !== undefined ||
+              connectionUnreadable ||
+              synchronizationBusy
+            }
+            onClick={() => setDisconnectOpen(true)}
+          >
+            Disconnect OneDrive
+          </Button>
+        )}
+      </Group>
+      {synchronizationBusy && (
+        <Text mt="xs" size="xs" c="dimmed">
+          Connection changes are unavailable while a sync or sign-in operation
+          is in progress.
+        </Text>
+      )}
+      {connection?.signIn?.state === "Running" && (
+        <Alert mt="sm" color="blue" title="Waiting for browser sign-in">
+          Finish or cancel the sign-in in the browser opened on the Companion
+          host. This page does not receive tokens or account details.
+        </Alert>
+      )}
+
+      <Divider my="lg" />
+
+      <Group justify="space-between">
+        <div>
+          <Text fw={600}>Automatic synchronization preferences</Text>
+          <Text size="sm" c="dimmed">
+            Saved preferences and effective scheduler settings can differ when
+            launch options override a value.
+          </Text>
+        </div>
+        {status?.source && (
+          <Badge variant="light">Effective source: {status.source}</Badge>
+        )}
+      </Group>
+      {status && (
+        <Text mt="xs" size="sm">
+          <strong>Effective now:</strong> {status.enabled ? "On" : "Off"} ·
+          destination{" "}
+          {status.provider === "OneDrive"
+            ? "OneDrive"
+            : status.provider === "Directory"
+              ? "configured shared directory"
+              : "none"}
+        </Text>
+      )}
+
+      {status?.overrides.enabled || status?.overrides.intervalSeconds ? (
+        <Alert mt="sm" color="yellow" title="Launch option override">
+          A launch option overrides one or more saved preferences. Changes saved
+          here update the preference but do not change the overridden value in
+          this running process; restart with the desired options.
+        </Alert>
+      ) : (
+        <Text mt="xs" size="sm" c="dimmed">
+          CLI preference edits appear here but apply to the running scheduler
+          only after restart or a successful save from this page.
+        </Text>
+      )}
+      {conflict && (
+        <Alert
+          mt="sm"
+          color="yellow"
+          title="Preferences changed outside this page"
+        >
+          Your draft is preserved. Use current settings, or keep your changed
+          fields while adopting the latest revision, then save again.
+          <Group mt="sm">
+            <Button
+              variant="default"
+              disabled={
+                !status || statusError !== undefined || status.revision === null
+              }
+              onClick={applyCurrentSettings}
+            >
+              Use current settings
+            </Button>
+            <Button
+              variant="light"
+              disabled={
+                !status || statusError !== undefined || status.revision === null
+              }
+              onClick={() => void keepMyChanges()}
+            >
+              Keep my changes
+            </Button>
+          </Group>
+        </Alert>
+      )}
+      {status && draft && (
+        <Stack mt="md" gap="sm">
+          <Select
+            label="Automatic synchronization preference"
+            value={
+              draft.enabled === null ? "default" : draft.enabled ? "on" : "off"
+            }
+            data={[
+              { value: "default", label: "Use destination default" },
+              { value: "on", label: "On" },
+              { value: "off", label: "Off" },
+            ]}
+            onChange={(value) =>
+              value &&
+              updateDraft((current) => ({
+                ...current,
+                enabled:
+                  value === "default" ? null : value === "on" ? true : false,
+              }))
+            }
+            disabled={
+              busy || statusError !== undefined || status.revision === null
+            }
+          />
+          <Select
+            label="Synchronization destination"
+            value={
+              draft.provider === null
+                ? "default"
+                : draft.provider === "OneDrive"
+                  ? "onedrive"
+                  : "directory"
+            }
+            data={[
+              { value: "default", label: "Use destination default" },
+              { value: "onedrive", label: "OneDrive" },
+              {
+                value: "directory",
+                label: "Configured shared directory (CLI)",
+              },
+            ]}
+            onChange={(value) =>
+              value &&
+              updateDraft((current) => ({
+                ...current,
+                provider:
+                  value === "default"
+                    ? null
+                    : value === "onedrive"
+                      ? "OneDrive"
+                      : "Directory",
+              }))
+            }
+            disabled={
+              busy || statusError !== undefined || status.revision === null
+            }
+          />
+          {draft.enabled === true && draft.provider === null && (
+            <Text size="sm" c="red">
+              Choose a destination before enabling synchronization.
+            </Text>
+          )}
+          <Select
+            label="Synchronization interval"
+            value={selectedInterval}
+            data={[
+              ...intervalPresets,
+              { value: "custom", label: "Custom interval" },
+            ]}
+            onChange={(value) => {
+              if (!value) return;
+              if (value === "custom") setCustomInterval(true);
+              else {
+                setCustomInterval(false);
+                updateDraft((current) => ({
+                  ...current,
+                  intervalSeconds: Number(value),
+                }));
+              }
+            }}
+            disabled={
+              busy || statusError !== undefined || status.revision === null
+            }
+          />
+          {selectedInterval === "custom" && (
+            <NumberInput
+              label="Custom interval (seconds)"
+              min={60}
+              max={86400}
+              step={60}
+              allowDecimal={false}
+              allowNegative={false}
+              value={draft.intervalSeconds}
+              onChange={(value) =>
+                updateDraft((current) => ({
+                  ...current,
+                  intervalSeconds: value,
+                }))
+              }
+              disabled={
+                busy || statusError !== undefined || status.revision === null
+              }
+            />
+          )}
+          {status.preferences === null && (
+            <Text size="xs" c="dimmed">
+              No explicit preference data was returned. “Use destination
+              default” remains different from an explicit off setting.
+            </Text>
+          )}
+
+          <Accordion variant="separated">
+            <Accordion.Item value="advanced">
+              <Accordion.Control>Advanced settings</Accordion.Control>
+              <Accordion.Panel>
+                <NumberInput
+                  label="Target batch size (MiB)"
+                  description="Affects the size of future synchronization batches; the current effective target is shown below."
+                  min={1}
+                  max={1024}
+                  allowDecimal={false}
+                  allowNegative={false}
+                  value={draft.targetBatchMebibytes}
+                  onChange={(value) =>
+                    updateDraft((current) => ({
+                      ...current,
+                      targetBatchMebibytes: value,
+                    }))
+                  }
+                  disabled={
+                    busy ||
+                    conflict ||
+                    statusError !== undefined ||
+                    status.revision === null
+                  }
+                />
+                <Text mt="xs" size="sm" c="dimmed">
+                  Effective now: {status.targetBatchMebibytes} MiB
+                  {status.overrides.intervalSeconds
+                    ? ` · interval ${status.intervalSeconds} seconds (launch override)`
+                    : ` · interval ${status.intervalSeconds} seconds`}
+                </Text>
+              </Accordion.Panel>
+            </Accordion.Item>
+          </Accordion>
+
+          {!intervalValid && (
+            <Text size="sm" c="red">
+              Interval must be a whole number from 60 to 86,400 seconds.
+            </Text>
+          )}
+          {!batchValid && (
+            <Text size="sm" c="red">
+              Batch size must be a whole number from 1 to 1,024 MiB.
+            </Text>
+          )}
+          <Group>
+            <Button
+              loading={pendingAction === "save-preferences"}
+              disabled={
+                busy ||
+                statusError !== undefined ||
+                !isDirty ||
+                !preferencesValid ||
+                status.revision === null
+              }
+              onClick={() => {
+                setNotice("");
+                void savePreferences();
+              }}
+            >
+              Save synchronization preferences
+            </Button>
+            {isDirty && (
+              <Button
+                variant="default"
+                disabled={busy}
+                onClick={() => {
+                  setEdit((current) =>
+                    current
+                      ? {
+                          ...current,
+                          draft: current.baseDraft,
+                          conflict: false,
+                        }
+                      : current,
+                  );
+                  setNotice("");
+                  setCustomInterval(false);
+                }}
+              >
+                Discard draft
+              </Button>
+            )}
+          </Group>
+        </Stack>
+      )}
+
+      <Modal
+        opened={disconnectOpen}
+        onClose={() => setDisconnectOpen(false)}
+        title="Disconnect OneDrive?"
+        centered
+      >
+        <Stack>
+          <Text>
+            This removes the Companion’s cached OneDrive credentials and
+            connection record. It does not revoke Microsoft consent.
+          </Text>
+          <Text>
+            Local history, remote history, synchronization checkpoints and
+            prepared publications are kept.
+          </Text>
+          <Group justify="flex-end">
+            <Button
+              variant="default"
+              disabled={busy}
+              onClick={() => setDisconnectOpen(false)}
+            >
+              Keep connected
+            </Button>
+            <Button
+              color="red"
+              loading={pendingAction === "disconnect"}
+              disabled={
+                busy ||
+                statusError !== undefined ||
+                connectionUnreadable ||
+                synchronizationBusy
+              }
+              onClick={() => void disconnect()}
+            >
+              Confirm disconnect
+            </Button>
+          </Group>
+        </Stack>
+      </Modal>
+    </Card>
+  );
+}
