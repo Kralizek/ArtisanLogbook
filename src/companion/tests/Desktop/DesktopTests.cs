@@ -150,6 +150,38 @@ public sealed class DesktopTests
     }
 
     [Test]
+    public void DiagnosticsRetainOnlyAllowlistedOperationalValues()
+    {
+        ILogger logger = _log.CreateLogger("ArtisanLogbook.Runtime.Test");
+        logger.LogInformation(CompanionEvents.SynchronizationPreference, "Automatic synchronization: {SynchronizationEnabled}", "off");
+        logger.LogInformation(CompanionEvents.SynchronizationPreference,
+            "{SynchronizationEnabled} {SynchronizationIntervalSeconds}", "on", 120);
+        logger.LogWarning(CompanionEvents.SynchronizationProblem,
+            "{SynchronizationProblem} {RetrySeconds}", "throttled", 30);
+        logger.LogWarning(CompanionEvents.SynchronizationProblem,
+            "{SynchronizationProblem} {Action}", "authentication-required", @"C:\private-path");
+        logger.LogWarning(CompanionEvents.SynchronizationProblem, "{IssueCount}", 2);
+        logger.LogWarning(CompanionEvents.SynchronizationProblem, "{SynchronizationProblem}", "private-provider-id");
+        logger.LogInformation(CompanionEvents.SynchronizationCompleted, "{PublishedChanges} {ImportedBatches}", 4000000000L, 3);
+        logger.LogInformation(CompanionEvents.Listening, "{ListeningUrl}", "http://127.0.0.1:43123/private-url");
+        logger.LogWarning(new EventId(10), "{IssueCount}", 123456);
+
+        string[] entries = File.ReadAllLines(Path.Combine(_log.DirectoryPath, "desktop.log"));
+        Assert.Multiple(() =>
+        {
+            Assert.That(entries[0], Does.Contain("SynchronizationEnabled=off"));
+            Assert.That(entries[1], Does.Contain("SynchronizationEnabled=on").And.Contain("SynchronizationIntervalSeconds=120"));
+            Assert.That(entries[2], Does.Contain("SynchronizationProblem=throttled").And.Contain("RetrySeconds=30"));
+            Assert.That(entries[3], Does.Contain("SynchronizationProblem=authentication-required").And.Not.Contain("RetrySeconds"));
+            Assert.That(entries[4], Does.Contain("IssueCount=2"));
+            Assert.That(entries[6], Does.Contain("PublishedChanges=4000000000").And.Contain("ImportedBatches=3"));
+            Assert.That(entries[7], Does.Contain("ListeningPort=43123").And.Not.Contain("http"));
+            Assert.That(entries[8], Does.Not.Contain("IssueCount"));
+            Assert.That(string.Join('\n', entries), Does.Not.Contain("private-"));
+        });
+    }
+
+    [Test]
     public void DiagnosticsRotateAndNeverPersistLogArgumentsOrExceptionDetails()
     {
         Directory.CreateDirectory(_log.DirectoryPath);

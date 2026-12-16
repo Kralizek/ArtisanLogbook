@@ -283,7 +283,8 @@ finally {
         $priorMoved = $false
     }
     if (Test-Path -LiteralPath $stage) {
-        Remove-Item -LiteralPath $stage -Recurse -Force
+        try { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction Stop }
+        catch { Write-Warning "Could not remove staging directory '$stage': $($_.Exception.Message)" -WarningAction Continue }
     }
 }
 

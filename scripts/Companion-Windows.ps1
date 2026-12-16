@@ -53,17 +53,32 @@ function Confirm-CompanionWindowsPayload {
 }
 
 function Test-CompanionDesktopPackage {
-    param([string]$Directory)
+    [CmdletBinding()]
+    param(
+        [string]$Directory,
+        [int]$TimeoutMilliseconds = 90000,
+        [scriptblock]$StartVerifier = { param($Info) [Diagnostics.Process]::Start($Info) }
+    )
     $data = Join-Path ([IO.Path]::GetTempPath()) "artisan-desktop-smoke-$([guid]::NewGuid().ToString('N'))"
     $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $Directory 'ArtisanLogbook.Desktop.exe'), '--verify-package')
     $start.UseShellExecute = $false
     $start.EnvironmentVariables['ARTISAN_LOGBOOK_DATA_DIRECTORY'] = $data
     # Verify the bundled program independently of the SDK and Node on the build machine.
     $start.EnvironmentVariables['Path'] = Join-Path $env:SystemRoot 'System32'
-    $process = [Diagnostics.Process]::Start($start)
+    $process = & $StartVerifier $start
     try {
-        if (-not $process.WaitForExit(90000)) {
-            throw "Desktop package smoke timed out. Isolated diagnostics: $data"
+        if (-not $process.WaitForExit($TimeoutMilliseconds)) {
+            $failure = "Desktop package smoke timed out. Isolated diagnostics: $data"
+            try {
+                if (-not $process.HasExited) {
+                    try { $process.Kill() }
+                    catch [InvalidOperationException] { if (-not $process.HasExited) { throw } }
+                }
+                if (-not $process.WaitForExit(5000)) { throw 'Verifier did not exit within the cleanup deadline.' }
+            } catch {
+                throw "$failure Verifier cleanup failed (PID $($process.Id)): $($_.Exception.Message)"
+            }
+            throw $failure
         }
         if ($process.ExitCode -ne 0) { throw "Desktop package smoke failed (exit $($process.ExitCode)). Isolated diagnostics: $data" }
         if (Test-Path -LiteralPath $data) { Remove-Item -LiteralPath $data -Recurse -Force }

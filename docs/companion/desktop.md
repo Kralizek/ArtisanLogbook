@@ -64,24 +64,23 @@ An upgrade at the same path does not change it.
 **Diagnostics** opens `%LOCALAPPDATA%\ArtisanLogbook\Companion\logs` (or `logs`
 under the data override). `desktop.log` and `desktop.previous.log` keep at most
 512 KiB each under normal operation. Logs record timestamp, category, level,
-event identity and exception type, not message arguments, scopes, raw exception
-details, authorization URLs or provider identifiers. Launch the desktop exe
+event identity and exception type. Selected events also include allowlisted
+values such as sync on/off, interval, problem code, retry seconds, aggregate
+counts and the bound loopback port. Logs omit other message arguments, scopes,
+raw exception details, paths, URLs and provider identifiers. Launch the desktop exe
 with `--verbose` for additional event records. Logging failures appear in
 tray status without stopping the host. CLI logging is unchanged.
 
 ## Deployment and validation
 
-From the C13 worktree root in Windows PowerShell, with `gh` authenticated
-(older deployment scripts expect a CLI-only artifact):
+For pre-merge acceptance, check out the C13 PR head on Windows and run
+this from that worktree root in Windows PowerShell:
 
 ```powershell
-gh pr list --search "C13 Windows Companion desktop shell" --state open
-.\scripts\Deploy-Companion.ps1 -PullRequest <draft-PR-number>
+.\scripts\Deploy-Companion.ps1
 ```
 
-Use the C13 draft PR number from the first command. The script downloads the
-dedicated Windows workflow's **exact head commit** artifact, or dispatches the
-fast build if needed. The payload is two x64 self-contained executables with
+Both local and remote deployment install two x64 self-contained executables with
 embedded browser assets. The script validates both before replacement and
 creates `al.cmd` and the Start Menu shortcut locally. Default binaries are
 under `%LOCALAPPDATA%\Programs\ArtisanLogbook\Companion`. Exit a running
@@ -91,11 +90,11 @@ data, and the startup registration are not touched. `-NoStartMenuShortcut` and
 `-PullRequest` or `-Branch` needs .NET and Node for building; the installed
 executables do not.
 
-Remote builds always use the workflow definition on `master`. Until master's
-workflow publishes the desktop executable, a remote deployment of a C13 branch
-is rejected as missing `ArtisanLogbook.Desktop.exe` without changing the
-installation. In that case, check out the C13 branch on Windows and run
-`.\scripts\Deploy-Companion.ps1` for a local build of the same revision.
+Once the workflow on `master` publishes both executables, pass
+`-PullRequest <number>` or `-Branch <name>` with `gh` authenticated to deploy the
+selected **exact head commit** without building locally. Until then, a remote
+build is rejected as missing `ArtisanLogbook.Desktop.exe` without changing the
+installation.
 
 Linux development still uses the normal [devcontainer and Aspire workflow](web.md).
 With the SDK and production frontend prerequisites, `dotnet build
@@ -117,7 +116,8 @@ changed by this work.
 
 ## Owner Windows acceptance
 
-1. Deploy the draft above. Launch **Artisan Logbook Companion** from Start.
+1. Deploy the checked-out PR head locally using the command above. Launch
+   **Artisan Logbook Companion** from Start.
    Confirm there is no console. Find the tray icon; double-click for the
    dashboard and use **Settings** for `/companion`.
 2. Verify existing history, investigations and the existing OneDrive connection.
@@ -128,7 +128,11 @@ changed by this work.
    Restore the initial preference. Do not disconnect a working OneDrive account.
 4. Launch a second desktop process and run `al serve`; each should report the
    active host. Toggle **Start with Windows** on and off, verifying the checkmark
-   and Windows Startup Apps. Restore your initial startup choice.
+   and Windows Startup Apps. Save other work, enable startup, and sign out
+   with the tray running. If Windows prompts because the tray is stopping,
+   wait for it to exit and retry sign-out instead of forcing it. Sign in and
+   confirm the tray starts automatically. Disable startup and repeat sign-out
+   and sign-in to confirm it does not launch. Restore your initial startup choice.
 5. Use **Restart Companion** (including after a legitimate installation-root
    change) and reopen the dashboard. Use **Exit**, wait for the icon to disappear,
    and run `al status` and then `al serve`. Ctrl+C the CLI, relaunch the desktop

@@ -213,6 +213,38 @@ try {
     Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42 } 'Unexpected Windows subsystem'
     $remote.wrongDesktop = $false
     & {
+        $probe = @{ Data = $null; Verifier = $null }
+        $pwsh = (Get-Process -Id $PID).Path
+        $PSDefaultParameterValues = $PSDefaultParameterValues.Clone()
+        $PSDefaultParameterValues['Test-CompanionDesktopPackage:TimeoutMilliseconds'] = 1
+        $startProbe = {
+            param($Info)
+            $probe.Data = $Info.EnvironmentVariables['ARTISAN_LOGBOOK_DATA_DIRECTORY']
+            New-Item -ItemType Directory -Path $probe.Data | Out-Null
+            Set-Content -LiteralPath (Join-Path $probe.Data 'probe.log') 'isolated verifier diagnostics'
+            $Info.FileName = $pwsh
+            $Info.Arguments = '-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 30"'
+            $child = [Diagnostics.Process]::Start($Info)
+            $probe.Verifier = [Diagnostics.Process]::GetProcessById($child.Id)
+            $null = $probe.Verifier.Handle
+            return $child
+        }
+        $PSDefaultParameterValues['Test-CompanionDesktopPackage:StartVerifier'] = { $startProbe }
+        try {
+            Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42 } 'Desktop package smoke timed out. Isolated diagnostics:'
+            if (-not $probe.Verifier.HasExited) { throw 'The timed-out verifier remains running' }
+            if (-not (Test-Path -LiteralPath (Join-Path $probe.Data 'probe.log'))) { throw 'Timed-out verifier diagnostics were removed' }
+        } finally {
+            if ($probe.Verifier) {
+                if (-not $probe.Verifier.HasExited) { $probe.Verifier.Kill(); $null = $probe.Verifier.WaitForExit(5000) }
+                $probe.Verifier.Dispose()
+            }
+            if ($probe.Data -and (Test-Path -LiteralPath $probe.Data)) {
+                Remove-Item -LiteralPath $probe.Data -Recurse -Force
+            }
+        }
+    }
+    & {
         function Get-Process {
             [pscustomobject]@{ Path = $remoteDesktop } | Add-Member -MemberType ScriptMethod -Name Dispose -Value {} -PassThru
         }
