@@ -15,6 +15,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $Repository = 'Kralizek/ArtisanLogbook'
 $Workflow = 'build-companion.yml'
+$WorkflowBranch = 'master'
 $ArtifactPrefix = 'ArtisanLogbook-companion-win-x64'
 
 function ConvertTo-RunTime {
@@ -55,12 +56,16 @@ function Invoke-GhWithRetry {
 
 function Get-CompanionRuns {
     param([string]$Sha)
-    $arguments = @('run', 'list', '--repo', $Repository, '--workflow', $Workflow, '--commit', $Sha,
-        '--event', 'workflow_dispatch', '--limit', '20', '--json', 'databaseId,headSha,createdAt,status,conclusion')
+    # The workflow run's head SHA belongs to master, not the source it checks out.
+    # The run title identifies the source input; the artifact name verifies the checkout.
+    $arguments = @('run', 'list', '--repo', $Repository, '--workflow', $Workflow,
+        '--branch', $WorkflowBranch, '--event', 'workflow_dispatch', '--limit', '100',
+        '--json', 'databaseId,displayTitle,createdAt,status,conclusion')
     $json = Invoke-GhWithRetry { gh @arguments }
     if ($null -eq $json) { throw "Unable to list $Workflow runs for $Sha." }
-    return @(($json -join "`n") | ConvertFrom-Json | Where-Object { $_.headSha -eq $Sha } |
-        Sort-Object { ConvertTo-RunTime $_.createdAt } -Descending)
+    return @(($json -join "`n") | ConvertFrom-Json | Where-Object {
+        $_.displayTitle -like "Build Companion $Sha (*)"
+    } | Sort-Object { ConvertTo-RunTime $_.createdAt } -Descending)
 }
 
 function Test-RunArtifact {
@@ -68,7 +73,7 @@ function Test-RunArtifact {
     $json = Invoke-GhWithRetry { gh api "repos/$Repository/actions/runs/$RunId/artifacts?per_page=100" }
     if ($null -eq $json) { throw "Unable to inspect artifacts for workflow run $RunId." }
     $artifacts = @((($json -join "`n") | ConvertFrom-Json).artifacts)
-    # The upload name is derived from git rev-parse HEAD, not PR run metadata.
+    # The upload name is derived from git rev-parse HEAD, not the workflow run's master SHA.
     return (@($artifacts | Where-Object { $_.name -eq "$ArtifactPrefix-$Sha" -and -not $_.expired }).Count -gt 0)
 }
 
@@ -88,10 +93,14 @@ function Find-CompanionRun {
 function Start-CompanionRun {
     param([Parameter(Mandatory)]$Source)
 
-    Write-Host "No reusable Companion build found. Dispatching $Workflow for $($Source.Branch) ($($Source.Sha))..."
-    $dispatchTime = [DateTimeOffset]::UtcNow
-    $output = & gh workflow run $Workflow --repo $Repository --ref $Source.Branch 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "gh workflow run failed with exit code $LASTEXITCODE." }
+    Write-Host "No reusable Companion build found. Dispatching $Workflow on $WorkflowBranch for $($Source.Branch) ($($Source.Sha))..."
+    $requestId = [guid]::NewGuid().ToString('N')
+    $runTitle = "Build Companion $($Source.Sha) ($requestId)"
+    $output = & gh workflow run $Workflow --repo $Repository --ref $WorkflowBranch `
+        -f "commit=$($Source.Sha)" -f "request_id=$requestId" 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "gh workflow run failed with exit code $LASTEXITCODE.`n$($output -join "`n")"
+    }
     $output | ForEach-Object { Write-Host $_ }
     $runId = $null
     foreach ($line in $output) { if ([string]$line -match '/actions/runs/(?<id>\d+)') { $runId = $Matches.id; break } }
@@ -100,7 +109,7 @@ function Start-CompanionRun {
         if ([DateTimeOffset]::UtcNow -gt $deadline) { throw "Timed out waiting for the dispatched $Workflow run." }
         Start-Sleep -Seconds 2
         $run = Get-CompanionRuns -Sha $Source.Sha | Where-Object {
-            (ConvertTo-RunTime $_.createdAt) -ge $dispatchTime.AddSeconds(-5)
+            $_.displayTitle -eq $runTitle
         } | Select-Object -First 1
         if ($run) { $runId = $run.databaseId }
     }
@@ -109,7 +118,7 @@ function Start-CompanionRun {
 
 function Get-RunStatus {
     param([Parameter(Mandatory)]$RunId)
-    $json = Invoke-GhWithRetry { gh api "repos/$Repository/actions/runs/$RunId" --jq '{status: .status, headSha: .head_sha}' }
+    $json = Invoke-GhWithRetry { gh api "repos/$Repository/actions/runs/$RunId" --jq '{status: .status, headBranch: .head_branch, event: .event, displayTitle: .display_title}' }
     if ($null -eq $json) { return $null }
     return ($json -join "`n") | ConvertFrom-Json
 }
@@ -139,15 +148,14 @@ function Wait-CompanionRun {
 function Confirm-CompanionRun {
     param([Parameter(Mandatory)]$Source, [Parameter(Mandatory)]$RunId)
 
-    $runId = $RunId
-    $run = Get-RunStatus $runId
-    if (-not $run) { throw "Unable to inspect workflow run $runId. Existing installation is unchanged." }
-    $runSha = $run.headSha
-    if ($runSha -ne $Source.Sha) {
-        throw "Workflow run $runId built $runSha instead of $($Source.Sha); did the branch move? Existing installation is unchanged."
+    $run = Get-RunStatus $RunId
+    if (-not $run) { throw "Unable to inspect workflow run $RunId. Existing installation is unchanged." }
+    if ($run.headBranch -ne $WorkflowBranch -or $run.event -ne 'workflow_dispatch' -or
+        $run.displayTitle -notlike "Build Companion $($Source.Sha) (*)") {
+        throw "Workflow run $RunId does not match the requested deployment of $($Source.Sha). Existing installation is unchanged."
     }
-    if (-not (Test-RunArtifact $runId $Source.Sha)) {
-        throw "Workflow run $runId finished without a Windows Companion build; see its failed jobs. Existing installation is unchanged."
+    if (-not (Test-RunArtifact $RunId $Source.Sha)) {
+        throw "Workflow run $RunId finished without a Windows Companion build for $($Source.Sha); see its failed jobs. Existing installation is unchanged."
     }
 }
 
