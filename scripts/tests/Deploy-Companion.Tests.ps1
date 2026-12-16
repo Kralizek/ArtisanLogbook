@@ -250,19 +250,50 @@ try {
         }
         Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42 } 'Exit using the tray menu'
     }
-    & {
-        function Move-Item($LiteralPath, $Destination, $ErrorAction) {
-            if ((Split-Path -Leaf $LiteralPath) -like '.artisanlogbook-stage-*') {
-                throw 'Forced staged move failure after backup'
-            }
-            Microsoft.PowerShell.Management\Move-Item -LiteralPath $LiteralPath -Destination $Destination -ErrorAction $ErrorAction
-        }
-        Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42 } 'Forced staged move failure'
-    }
     if ((Get-FileHash $remoteExe).Hash -ne $remoteHash -or (Get-FileHash $remoteDesktop).Hash -ne $desktopHash -or
         @(Get-ChildItem $remoteInstall -Force).Count -ne 4 -or
         @(Get-ChildItem $temporary -Force -Filter '.artisanlogbook-*').Count) {
         throw 'A rejected remote deployment changed the installation or left staging behind'
+    }
+    & {
+        $sharing = @{ Lock = $null; Retries = 0; Permanent = $false }
+        function Move-Item($LiteralPath, $Destination, $ErrorAction) {
+            Microsoft.PowerShell.Management\Move-Item -LiteralPath $LiteralPath -Destination $Destination -ErrorAction $ErrorAction
+            if ($LiteralPath -eq $remoteInstall) {
+                $stage = Get-ChildItem -LiteralPath $temporary -Force -Directory -Filter '.artisanlogbook-stage-*' | Select-Object -First 1
+                $sharing.Lock = [IO.File]::Open((Join-Path $stage.FullName 'ArtisanLogbook.Desktop.exe'), 'Open', 'Read', 'Read')
+            }
+        }
+        function Start-Sleep($Milliseconds, $Seconds) {
+            if ($Milliseconds -eq 250) {
+                $sharing.Retries++
+                if (-not $sharing.Permanent) { $sharing.Lock.Dispose(); $sharing.Lock = $null }
+            } else {
+                Microsoft.PowerShell.Utility\Start-Sleep -Seconds $Seconds
+            }
+        }
+        try {
+            & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42
+            if ($sharing.Retries -lt 1) { throw 'A transient staged sharing violation was not retried' }
+            if ((Get-FileHash $remoteExe).Hash -ne $remoteHash -or (Get-FileHash $remoteDesktop).Hash -ne $desktopHash -or
+                @(Get-ChildItem $temporary -Force -Filter '.artisanlogbook-*').Count) {
+                throw 'The successful retry did not install a complete pair and remove staging'
+            }
+            $sharing.Retries = 0
+            $sharing.Permanent = $true
+            try {
+                & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42
+                throw 'Deployment unexpectedly succeeded with a locked staged executable'
+            } catch {
+                $cause = $_.Exception.InnerException ?? $_.Exception
+                if ($cause.HResult -notin -2147024891, -2147024864 -or $sharing.Retries -ne 10) { throw }
+            }
+            if ((Get-FileHash $remoteExe).Hash -ne $remoteHash -or (Get-FileHash $remoteDesktop).Hash -ne $desktopHash) {
+                throw 'An exhausted sharing violation changed the installation'
+            }
+        } finally {
+            if ($sharing.Lock) { $sharing.Lock.Dispose() }
+        }
     }
     Write-Host 'Deployment prerequisite, failed-publication and remote-build checks passed.'
 } finally {

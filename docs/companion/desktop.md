@@ -84,7 +84,9 @@ Both local and remote deployment install two x64 self-contained executables with
 embedded browser assets. The script validates both before replacement and
 creates `al.cmd` and the Start Menu shortcut locally. Default binaries are
 under `%LOCALAPPDATA%\Programs\ArtisanLogbook\Companion`. Exit a running
-installed Companion and retry an upgrade; deployment never kills it. Settings,
+installed Companion and retry an upgrade; deployment never kills it. A staged
+executable lock is retried briefly; if it persists, the prior installation is
+restored. Settings,
 data, and the startup registration are not touched. `-NoStartMenuShortcut` and
 `-NoPathUpdate` are available for isolated installs. A local deployment without
 `-PullRequest` or `-Branch` needs .NET and Node for building; the installed

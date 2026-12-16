@@ -266,7 +266,19 @@ try {
         $priorMoved = $true
     }
     try {
-        Move-Item -LiteralPath $stage -Destination $destination -ErrorAction Stop
+        # Move-Item can fall back to copying on a sharing violation, leaving a partial destination.
+        # Stage and destination are siblings, so use a same-volume directory rename instead.
+        for ($attempt = 0; ; $attempt++) {
+            try {
+                [IO.Directory]::Move($stage, $destination)
+                break
+            } catch {
+                $cause = $_.Exception.InnerException ?? $_.Exception
+                # Directory renames can report ACCESS_DENIED or SHARING_VIOLATION for open files.
+                if ($cause.HResult -notin -2147024891, -2147024864 -or $attempt -ge 10) { throw }
+                Start-Sleep -Milliseconds 250
+            }
+        }
         $installed = $true
     }
     catch {
