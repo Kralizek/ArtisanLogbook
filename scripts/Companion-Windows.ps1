@@ -59,14 +59,23 @@ function Test-CompanionDesktopPackage {
         [int]$TimeoutMilliseconds = 90000,
         [scriptblock]$StartVerifier = { param($Info) [Diagnostics.Process]::Start($Info) }
     )
-    $data = Join-Path ([IO.Path]::GetTempPath()) "artisan-desktop-smoke-$([guid]::NewGuid().ToString('N'))"
-    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $Directory 'ArtisanLogbook.Desktop.exe'), '--verify-package')
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) "artisan-desktop-smoke-$([guid]::NewGuid().ToString('N'))"
+    $data = Join-Path $scratch 'data'
+    $name = 'ArtisanLogbook.Desktop.exe'
+    $verifier = Join-Path $scratch $name
+    $start = [Diagnostics.ProcessStartInfo]::new($verifier, '--verify-package')
     $start.UseShellExecute = $false
     $start.EnvironmentVariables['ARTISAN_LOGBOOK_DATA_DIRECTORY'] = $data
     # Verify the bundled program independently of the SDK and Node on the build machine.
     $start.EnvironmentVariables['Path'] = Join-Path $env:SystemRoot 'System32'
-    $process = & $StartVerifier $start
+    $process = $null
+    $verified = $false
     try {
+        # Windows can hold the executable image open even after the process exits.
+        # Verify a byte-identical copy so that such a lock cannot block installation.
+        New-Item -ItemType Directory -Path $scratch -ErrorAction Stop | Out-Null
+        Copy-Item -LiteralPath (Join-Path $Directory $name) -Destination $verifier -ErrorAction Stop
+        $process = & $StartVerifier $start
         if (-not $process.WaitForExit($TimeoutMilliseconds)) {
             $failure = "Desktop package smoke timed out. Isolated diagnostics: $data"
             try {
@@ -81,6 +90,14 @@ function Test-CompanionDesktopPackage {
             throw $failure
         }
         if ($process.ExitCode -ne 0) { throw "Desktop package smoke failed (exit $($process.ExitCode)). Isolated diagnostics: $data" }
-        if (Test-Path -LiteralPath $data) { Remove-Item -LiteralPath $data -Recurse -Force }
-    } finally { $process.Dispose() }
+        $verified = $true
+    } finally {
+        if ($process) { $process.Dispose() }
+        try {
+            if ($verified) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop }
+            elseif (Test-Path -LiteralPath $verifier) { Remove-Item -LiteralPath $verifier -Force -ErrorAction Stop }
+        } catch {
+            Write-Warning "Could not clean up the isolated verifier at '$scratch': $($_.Exception.Message)" -WarningAction Continue
+        }
+    }
 }

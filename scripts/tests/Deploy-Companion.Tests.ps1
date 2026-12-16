@@ -220,6 +220,10 @@ try {
         $startProbe = {
             param($Info)
             $probe.Data = $Info.EnvironmentVariables['ARTISAN_LOGBOOK_DATA_DIRECTORY']
+            if ((Split-Path $Info.FileName) -ne (Split-Path $probe.Data) -or
+                (Get-FileHash -LiteralPath $Info.FileName).Hash -ne $desktopHash) {
+                throw 'Verification must run a byte-identical copy outside the install staging directory'
+            }
             New-Item -ItemType Directory -Path $probe.Data | Out-Null
             Set-Content -LiteralPath (Join-Path $probe.Data 'probe.log') 'isolated verifier diagnostics'
             $Info.FileName = $pwsh
@@ -239,8 +243,8 @@ try {
                 if (-not $probe.Verifier.HasExited) { $probe.Verifier.Kill(); $null = $probe.Verifier.WaitForExit(5000) }
                 $probe.Verifier.Dispose()
             }
-            if ($probe.Data -and (Test-Path -LiteralPath $probe.Data)) {
-                Remove-Item -LiteralPath $probe.Data -Recurse -Force
+            if ($probe.Data) {
+                Remove-Item -LiteralPath (Split-Path $probe.Data) -Recurse -Force
             }
         }
     }
