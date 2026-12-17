@@ -131,9 +131,16 @@ public sealed class SyncCommandTests
         Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
         Assert.That(output, Does.Contain("Automatic synchronization: off").And.Contain("sync directory enable <PATH>"));
 
-        (exit, output) = await Run(a, "sync", "directory", "enable", Path.Combine(_directory, "missing"));
-        Assert.That(exit, Is.Not.EqualTo(ExitCodes.Success), output);
-        Assert.That(output, Does.Contain("does not exist"));
+        string unavailable = Path.Combine(_directory, "missing");
+        (exit, output) = await Run(a, "sync", "directory", "enable", unavailable);
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+        Assert.That(output, Does.Contain("Automatic synchronization enabled").And.Contain("Restart a running 'artisanlogbook serve'"));
+        Assert.That(new CompanionSettingsStore(a).Load().Settings!.Synchronization!.Directory, Is.EqualTo(unavailable));
+        Assert.That(Directory.Exists(unavailable), Is.False, "Configuration does not create a missing or disconnected share.");
+        (exit, output) = await Run(a, "sync", "directory", "run", unavailable);
+        Assert.That(exit, Is.EqualTo(ExitCodes.Failed), output);
+        Assert.That(Directory.Exists(unavailable), Is.False, "A failed manual attempt does not create the share.");
+
         (exit, output) = await Run(a, "sync", "directory", "enable", a.DataDirectory);
         Assert.That(exit, Is.Not.EqualTo(ExitCodes.Success), output);
 
@@ -148,7 +155,6 @@ public sealed class SyncCommandTests
             Directory = _shared,
             IntervalSeconds = 600
         }));
-        Assert.That(Directory.Exists(a.SynchronizationDirectory), Is.False, "Enabling never synchronizes.");
         Assert.That(Directory.EnumerateFileSystemEntries(_shared), Is.Empty);
         (exit, output) = await Run(a, "sync", "status");
         Assert.That(output, Does.Contain($"Automatic synchronization: on (directory {_shared}, every 600 seconds, target batch 8 MiB; saved preference)"));

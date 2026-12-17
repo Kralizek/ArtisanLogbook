@@ -654,7 +654,8 @@ internal sealed class SynchronizationWorker(
 
     private static bool IsTransient(Attempt attempt) => !attempt.Permanent && attempt.Problem is SynchronizationProblem.Network
         or SynchronizationProblem.Throttled or SynchronizationProblem.Server or SynchronizationProblem.Unavailable
-        or SynchronizationProblem.ConfigurationChanged or SynchronizationProblem.Busy or SynchronizationProblem.Unexpected;
+        or SynchronizationProblem.ConfigurationChanged or SynchronizationProblem.Busy or SynchronizationProblem.Unexpected
+        or SynchronizationProblem.RootUnavailable or SynchronizationProblem.NamespaceUnavailable;
 
     private static SynchronizationProblem ProblemOf(SyncFailureKind? kind) => kind switch
     {
@@ -725,11 +726,11 @@ internal sealed class SynchronizationWorker(
         SynchronizationProblem.QuotaExceeded =>
             "the synchronization location is full. Free space; the next attempt is in an hour.",
         SynchronizationProblem.RootUnavailable =>
-            "the synchronization location is missing or differs from the connected one. Check that it is available; " +
-            "the next attempt is in an hour, or restart serve.",
+            "the synchronization location is missing or unavailable. Check that it is mounted; automatic synchronization " +
+            "will retry using bounded backoff.",
         SynchronizationProblem.NamespaceUnavailable =>
-            "the previously used location has no namespace marker; it may be unmounted or still syncing. It is never " +
-            "reinitialized automatically; see docs/companion/synchronization.md.",
+            "the previously used location has no namespace marker; it may be unmounted or still syncing. Automatic " +
+            "synchronization will retry using bounded backoff and never reinitialize it; see docs/companion/synchronization.md.",
         SynchronizationProblem.Integrity =>
             "stored synchronization content failed integrity verification. See 'artisanlogbook sync status'.",
         SynchronizationProblem.RemoteRejected => "the location is not a supported synchronization location.",

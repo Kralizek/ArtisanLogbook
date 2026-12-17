@@ -694,8 +694,16 @@ artisanlogbook sync disable
 - `enable` and `disable` only save preferences in the settings file; they do
   not contact the destination. Enabling another provider replaces the previous
   destination. `sync onedrive enable` re-enables after `disable` and warns
-  when not connected yet. `sync directory enable` requires an existing
-  directory outside the data directory, like `sync directory run`.
+  when not connected yet. `sync directory enable` saves a trusted path outside
+  the data directory without contacting or creating it; the path may be
+  temporarily unavailable, such as a disconnected network share. Automatic
+  synchronization retries storage unavailability with bounded backoff and
+  resumes when the share returns. `sync directory run` still requires an
+  available directory.
+- `PATH` may be a local directory, Windows UNC path or mapped drive, or a
+  mounted filesystem path. The operating system remains responsible for
+  mounting the share and providing access; Companion does not collect storage
+  credentials.
 - `disable` keeps credentials, checkpoints and remote history, and stays in
   effect across restarts, upgrades and later `login`s until `enable`.
 - `sync onedrive run` synchronizes once regardless of these preferences.

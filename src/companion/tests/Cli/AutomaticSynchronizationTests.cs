@@ -598,6 +598,47 @@ public sealed partial class AutomaticSynchronizationTests
     }
 
     [Test]
+    public async Task UnavailableDirectoryAndMissingNamespaceAreRetriedWithoutReinitializing()
+    {
+        ApplicationPaths a = Installation("a");
+        Seed(a, Craft("a-1"));
+        EnableDirectory(a);
+
+        await using WebApplication app = Host(a);
+        await app.StartAsync();
+        SynchronizationRuntimeSnapshot initial = await CycleAsync(app);
+        Assert.That(initial.LastSummary!.PublishedBatches, Is.EqualTo(1));
+
+        string disconnected = _shared + ".disconnected";
+        Directory.Move(_shared, disconnected);
+        SynchronizationRuntimeSnapshot unavailable = await CycleAsync(app);
+        Assert.That((unavailable.State, unavailable.Problem),
+            Is.EqualTo((SynchronizationState.Backoff, SynchronizationProblem.RootUnavailable)));
+        Assert.That(unavailable.LastAttemptAt, Is.Not.Null);
+        Assert.That(unavailable.NextAttemptAt, Is.Not.Null);
+        Assert.That(unavailable.NextAttemptAt!.Value, Is.GreaterThan(unavailable.LastAttemptAt!.Value));
+
+        CompanionImportResult imported = await app.Services.GetRequiredService<CompanionRuntimeImports>()
+            .ImportSavedVariablesAsync(CompanionCommandAppTests.Snapshot(1, null, 1));
+        Assert.That(imported.InsertedCrafts, Is.EqualTo(1), "Local history continues while the share is unavailable.");
+
+        Directory.CreateDirectory(_shared);
+        SynchronizationRuntimeSnapshot missingMarker = await CycleAsync(app);
+        Assert.That((missingMarker.State, missingMarker.Problem),
+            Is.EqualTo((SynchronizationState.Backoff, SynchronizationProblem.NamespaceUnavailable)));
+        Assert.That(Directory.EnumerateFileSystemEntries(_shared), Is.Empty,
+            "A previously bound collection is never recreated when its marker is absent.");
+
+        Directory.Delete(_shared);
+        Directory.Move(disconnected, _shared);
+        SynchronizationRuntimeSnapshot recovered = await CycleAsync(app);
+        Assert.That(recovered.State, Is.EqualTo(SynchronizationState.Waiting));
+        Assert.That(recovered.LastSummary!.PublishedChanges, Is.GreaterThan(0));
+        Assert.That(recovered.ConsecutiveFailures, Is.Zero);
+        Assert.That(Crafts(app), Is.EquivalentTo(new[] { "a-1", "1" }));
+    }
+
+    [Test]
     public async Task ShutdownCancelsRemoteRequestsAndRestartResumesThePreparedPublication()
     {
         ApplicationPaths a = Installation("a"), b = Installation("b");
