@@ -1203,9 +1203,47 @@ public sealed class SynchronizationTests
         Assert.That(await storage.PublishIfAbsentAsync(key, new MemoryStream(Encoding.UTF8.GetBytes("second")), CancellationToken.None),
             Is.EqualTo(PublishOutcome.AlreadyExists));
         Assert.That(File.ReadAllText(Path.Combine(_shared.Path, "streams", "x", "000000000001.json")), Is.EqualTo("first"));
-        Assert.ThrowsAsync<StorageUnavailableException>(() =>
-            new LocalDirectoryStorage(Path.Combine(_root, "missing")).ListAsync(null, CancellationToken.None));
+        StorageUnavailableException missing = Assert.ThrowsAsync<StorageUnavailableException>(() =>
+            new LocalDirectoryStorage(Path.Combine(_root, "missing")).ListAsync(null, CancellationToken.None))!;
+        Assert.That(missing.Kind, Is.EqualTo(StorageFailureKind.RootUnavailable));
         Assert.That(Directory.Exists(Path.Combine(_root, "missing")), Is.False);
+
+        string fileRoot = Path.Combine(_root, "not-a-directory");
+        File.WriteAllText(fileRoot, "not a folder");
+        StorageUnavailableException invalidRoot = Assert.ThrowsAsync<StorageUnavailableException>(() =>
+            new LocalDirectoryStorage(fileRoot).ListAsync(null, CancellationToken.None))!;
+        Assert.That(invalidRoot.Kind, Is.EqualTo(StorageFailureKind.RootUnavailable));
+    }
+
+    [Test]
+    public async Task LocalDirectoryConcurrentPublicationCreatesOnlyOneImmutableObject()
+    {
+        LocalDirectoryStorage storage = new(_shared.Path);
+        StorageKey key = StorageKey.Of("streams", "concurrent", "000000000001.json");
+        string[] contents = Enumerable.Range(0, 16).Select(index => $"publisher-{index}").ToArray();
+
+        PublishOutcome[] outcomes = await Task.WhenAll(contents.Select(content => storage.PublishIfAbsentAsync(
+            key, new MemoryStream(Encoding.UTF8.GetBytes(content)), CancellationToken.None)));
+
+        Assert.That(outcomes.Count(outcome => outcome == PublishOutcome.Created), Is.EqualTo(1));
+        Assert.That(outcomes.Count(outcome => outcome == PublishOutcome.AlreadyExists), Is.EqualTo(contents.Length - 1));
+        Assert.That(contents, Does.Contain(File.ReadAllText(Path.Combine(_shared.Path, "streams", "concurrent", key.Name))));
+    }
+
+    [Test]
+    public async Task LocalDirectoryListingIgnoresExternalConflictCopies()
+    {
+        LocalDirectoryStorage storage = new(_shared.Path);
+        string stream = Path.Combine(_shared.Path, "streams", "conflict-copy");
+        Directory.CreateDirectory(stream);
+        File.WriteAllText(Path.Combine(stream, "000000000001.json"), "canonical");
+        File.WriteAllText(Path.Combine(stream, "000000000001 (conflicted copy).json"), "duplicate");
+
+        IReadOnlyList<StorageEntry> entries = await storage.ListAsync(StorageKey.Of("streams", "conflict-copy"),
+            CancellationToken.None);
+
+        Assert.That(entries.Select(entry => entry.Name), Is.EqualTo(new[] { "000000000001.json" }));
+        Assert.That(File.ReadAllText(Path.Combine(stream, "000000000001.json")), Is.EqualTo("canonical"));
     }
 
     private Device NewDevice(string name)
