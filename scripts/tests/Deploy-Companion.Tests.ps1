@@ -1,6 +1,7 @@
 param([string]$PublishedExecutable)
 
 $ErrorActionPreference = 'Stop'
+$PSDefaultParameterValues = @{ '*:NoStartMenuShortcut' = $true }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $temporary = Join-Path ([IO.Path]::GetTempPath()) "artisan-deploy-test-$([guid]::NewGuid())"
 $install = Join-Path $temporary 'installation'
@@ -17,7 +18,7 @@ try {
         & $deploy -InstallDirectory $install -NoPathUpdate
         $exe = Join-Path $install 'artisanlogbook.exe'
         $originalHash = (Get-FileHash $exe).Hash
-        $dotnetDirectory = Split-Path (Get-Command dotnet -CommandType Application).Source
+        $dotnetDirectory = Split-Path (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
         try {
             $env:PATH = $dotnetDirectory
             try {
@@ -31,7 +32,7 @@ try {
 
         $nodeOnly = Join-Path $temporary 'node-only'
         New-Item -ItemType Directory -Path $nodeOnly | Out-Null
-        Copy-Item (Get-Command node -CommandType Application).Source (Join-Path $nodeOnly 'node.exe')
+        Copy-Item (Get-Command node -CommandType Application | Select-Object -First 1).Source (Join-Path $nodeOnly 'node.exe')
         try {
             $env:PATH = "$dotnetDirectory;$nodeOnly"
             try {
@@ -76,8 +77,18 @@ try {
         if ((Get-FileHash $exe).Hash -ne $originalHash) { throw 'Failed dependency install changed the installation' }
     }
 
-    # Remote deployments: GitHub is mocked; the deployment artifact is the executable built above.
-    $remote = @{ sha = 'abc123'; runSha = 'master456'; runBranch = 'master'; runEvent = 'workflow_dispatch'; runTitle = $null; dispatchedArtifactSha = 'abc123'; requestId = $null; requestedSha = $null; dispatchError = $false; noRunUrl = $false; buildRuns = '[]'; artifact = $true; artifactSha = 'abc123'; expired = $false; crossRepo = $false; dispatches = 0; workflow = $null; ref = $null; downloads = 0; extra = $false }
+    # Remote deployments: GitHub is mocked; the deployment artifact is the pair built above.
+    $desktopExe = Join-Path (Split-Path $exe) 'ArtisanLogbook.Desktop.exe'
+    # The real package smoke runs in the local deployment above or in the preceding CI step.
+    # Remote selection and rollback cases do not need to boot another runtime for each scenario.
+    $successfulVerifier = {
+        param($Info)
+        [pscustomobject]@{ ExitCode = 0 } |
+            Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { $true } -PassThru |
+            Add-Member -MemberType ScriptMethod -Name Dispose -Value {} -PassThru
+    }
+    $PSDefaultParameterValues['Test-CompanionDesktopPackage:StartVerifier'] = { $successfulVerifier }
+    $remote = @{ sha = 'abc123'; runSha = 'master456'; runBranch = 'master'; runEvent = 'workflow_dispatch'; runTitle = $null; dispatchedArtifactSha = 'abc123'; requestId = $null; requestedSha = $null; dispatchError = $false; noRunUrl = $false; buildRuns = '[]'; artifact = $true; artifactSha = 'abc123'; expired = $false; crossRepo = $false; dispatches = 0; workflow = $null; ref = $null; downloads = 0; extra = $false; missingDesktop = $false; wrongDesktop = $false }
     function gh {
         $global:LASTEXITCODE = 0
         $a = @($args)
@@ -131,6 +142,10 @@ try {
             $remote.downloads++
             $directory = $a[[array]::IndexOf($a, '--dir') + 1]
             Copy-Item $exe (Join-Path $directory 'artisanlogbook.exe')
+            if (-not $remote.missingDesktop) {
+                $desktopSource = if ($remote.wrongDesktop) { $exe } else { $desktopExe }
+                Copy-Item $desktopSource (Join-Path $directory 'ArtisanLogbook.Desktop.exe')
+            }
             if ($remote.extra) { Set-Content (Join-Path $directory 'payload.dll') 'unexpected' }
             return
         }
@@ -142,9 +157,10 @@ try {
     }
     $remoteInstall = Join-Path $temporary 'remote-installation'
     $remoteExe = Join-Path $remoteInstall 'artisanlogbook.exe'
+    $remoteDesktop = Join-Path $remoteInstall 'ArtisanLogbook.Desktop.exe'
     try {
         # Remote deployments need only gh: no .NET or Node on PATH.
-        $env:PATH = Split-Path (Get-Command gh -CommandType Application).Source
+        $env:PATH = Split-Path (Get-Command gh -CommandType Application | Select-Object -First 1).Source
         & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote
         if ($remote.dispatches -ne 1 -or $remote.workflow -ne 'build-companion.yml' -or $remote.ref -ne 'master' -or $remote.requestedSha -ne $remote.sha -or -not (Test-Path $remoteExe)) { throw 'Branch deployment failed' }
 
@@ -178,6 +194,7 @@ try {
         $remote.noRunUrl = $false
     } finally { $env:PATH = $originalPath }
     $remoteHash = (Get-FileHash $remoteExe).Hash
+    $desktopHash = (Get-FileHash $remoteDesktop).Hash
     Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch master -PullRequest 1 } 'not both'
     Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote -Configuration Debug } 'local builds'
     Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch missing } 'Unable to find branch'
@@ -199,9 +216,97 @@ try {
     $remote.artifact = $true; $remote.extra = $true
     Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -Branch feature/remote } 'Unexpected files'
     $remote.extra = $false
-    if ((Get-FileHash $remoteExe).Hash -ne $remoteHash -or @(Get-ChildItem $remoteInstall -Force).Count -ne 3 -or
+    $remote.missingDesktop = $true
+    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42 } 'Missing published executable: ArtisanLogbook.Desktop.exe'
+    $remote.missingDesktop = $false; $remote.wrongDesktop = $true
+    Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42 } 'Unexpected Windows subsystem'
+    $remote.wrongDesktop = $false
+    & {
+        $probe = @{ Data = $null; Verifier = $null }
+        $pwsh = (Get-Process -Id $PID).Path
+        $PSDefaultParameterValues = $PSDefaultParameterValues.Clone()
+        $PSDefaultParameterValues['Test-CompanionDesktopPackage:TimeoutMilliseconds'] = 1
+        $startProbe = {
+            param($Info)
+            $probe.Data = $Info.EnvironmentVariables['ARTISAN_LOGBOOK_DATA_DIRECTORY']
+            if ((Split-Path $Info.FileName) -ne (Split-Path $probe.Data) -or
+                (Get-FileHash -LiteralPath $Info.FileName).Hash -ne $desktopHash) {
+                throw 'Verification must run a byte-identical copy outside the install staging directory'
+            }
+            New-Item -ItemType Directory -Path $probe.Data | Out-Null
+            Set-Content -LiteralPath (Join-Path $probe.Data 'probe.log') 'isolated verifier diagnostics'
+            $Info.FileName = $pwsh
+            $Info.Arguments = '-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 30"'
+            $child = [Diagnostics.Process]::Start($Info)
+            $probe.Verifier = [Diagnostics.Process]::GetProcessById($child.Id)
+            $null = $probe.Verifier.Handle
+            return $child
+        }
+        $PSDefaultParameterValues['Test-CompanionDesktopPackage:StartVerifier'] = { $startProbe }
+        try {
+            Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42 } 'Desktop package smoke timed out. Isolated diagnostics:'
+            if (-not $probe.Verifier.HasExited) { throw 'The timed-out verifier remains running' }
+            if (-not (Test-Path -LiteralPath (Join-Path $probe.Data 'probe.log'))) { throw 'Timed-out verifier diagnostics were removed' }
+        } finally {
+            if ($probe.Verifier) {
+                if (-not $probe.Verifier.HasExited) { $probe.Verifier.Kill(); $null = $probe.Verifier.WaitForExit(5000) }
+                $probe.Verifier.Dispose()
+            }
+            if ($probe.Data) {
+                Remove-Item -LiteralPath (Split-Path $probe.Data) -Recurse -Force
+            }
+        }
+    }
+    & {
+        function Get-Process {
+            [pscustomobject]@{ Path = $remoteDesktop } | Add-Member -MemberType ScriptMethod -Name Dispose -Value {} -PassThru
+        }
+        Assert-Rejected { & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42 } 'Exit using the tray menu'
+    }
+    if ((Get-FileHash $remoteExe).Hash -ne $remoteHash -or (Get-FileHash $remoteDesktop).Hash -ne $desktopHash -or
+        @(Get-ChildItem $remoteInstall -Force).Count -ne 4 -or
         @(Get-ChildItem $temporary -Force -Filter '.artisanlogbook-*').Count) {
         throw 'A rejected remote deployment changed the installation or left staging behind'
+    }
+    & {
+        $sharing = @{ Lock = $null; Retries = 0; Permanent = $false }
+        function Move-Item($LiteralPath, $Destination, $ErrorAction) {
+            Microsoft.PowerShell.Management\Move-Item -LiteralPath $LiteralPath -Destination $Destination -ErrorAction $ErrorAction
+            if ($LiteralPath -eq $remoteInstall) {
+                $stage = Get-ChildItem -LiteralPath $temporary -Force -Directory -Filter '.artisanlogbook-stage-*' | Select-Object -First 1
+                $sharing.Lock = [IO.File]::Open((Join-Path $stage.FullName 'ArtisanLogbook.Desktop.exe'), 'Open', 'Read', 'Read')
+            }
+        }
+        function Start-Sleep($Milliseconds, $Seconds) {
+            if ($Milliseconds -eq 250) {
+                $sharing.Retries++
+                if (-not $sharing.Permanent) { $sharing.Lock.Dispose(); $sharing.Lock = $null }
+            } else {
+                Microsoft.PowerShell.Utility\Start-Sleep -Seconds $Seconds
+            }
+        }
+        try {
+            & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42
+            if ($sharing.Retries -lt 1) { throw 'A transient staged sharing violation was not retried' }
+            if ((Get-FileHash $remoteExe).Hash -ne $remoteHash -or (Get-FileHash $remoteDesktop).Hash -ne $desktopHash -or
+                @(Get-ChildItem $temporary -Force -Filter '.artisanlogbook-*').Count) {
+                throw 'The successful retry did not install a complete pair and remove staging'
+            }
+            $sharing.Retries = 0
+            $sharing.Permanent = $true
+            try {
+                & $deploy -InstallDirectory $remoteInstall -NoPathUpdate -PullRequest 42
+                throw 'Deployment unexpectedly succeeded with a locked staged executable'
+            } catch {
+                $cause = $_.Exception.InnerException ?? $_.Exception
+                if ($cause.HResult -notin -2147024891, -2147024864 -or $sharing.Retries -ne 10) { throw }
+            }
+            if ((Get-FileHash $remoteExe).Hash -ne $remoteHash -or (Get-FileHash $remoteDesktop).Hash -ne $desktopHash) {
+                throw 'An exhausted sharing violation changed the installation'
+            }
+        } finally {
+            if ($sharing.Lock) { $sharing.Lock.Dispose() }
+        }
     }
     Write-Host 'Deployment prerequisite, failed-publication and remote-build checks passed.'
 } finally {

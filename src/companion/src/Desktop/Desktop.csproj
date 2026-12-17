@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>ArtisanLogbook.Desktop</AssemblyName>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Tests.Desktop" />
+    <ProjectReference Include="../Runtime/Runtime.csproj" />
+  </ItemGroup>
+  <Target Name="ValidateFrontendPublish" BeforeTargets="PrepareForPublish">
+    <Error Condition="'$(CompanionWebDevelopment)' == 'true' or '$(NoBuild)' == 'true'"
+           Text="Desktop publishing requires a build with production frontend assets." />
+  </Target>
+</Project>

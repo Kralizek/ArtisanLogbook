@@ -22,6 +22,8 @@ using Microsoft.Extensions.Logging;
 
 using NUnit.Framework;
 
+using Spectre.Console.Testing;
+
 using Store = ArtisanLogbook.HistoryStore.HistoryStore;
 
 namespace Tests.Cli;
@@ -48,6 +50,25 @@ public sealed class CompanionHostingTests
 
     [TearDown]
     public void TearDown() => Directory.Delete(_directory, recursive: true);
+
+    [Test]
+    public async Task ServeRefusesAnOwnedDataDirectoryWithoutAffectingIsolatedHosts()
+    {
+        using FileStream owner = CompanionHost.AcquireOwnership(_paths);
+        var console = new TestConsole();
+        int exitCode = await CompanionCommandApp.Create(console, _paths, installationHints: [])
+            .RunAsync(["serve", "--database", Path.Combine(_directory, "other.duckdb")]);
+        var isolated = new ApplicationPaths(CompanionPlatform.Linux, _directory, _directory, null, _directory,
+            Path.Combine(_directory, "isolated"));
+        using FileStream independentOwner = CompanionHost.AcquireOwnership(isolated);
+        Assert.Multiple(() =>
+        {
+            Assert.That(exitCode, Is.Not.Zero);
+            Assert.That(console.Output, Does.Contain("already running for this data directory"));
+            Assert.That(File.Exists(_database), Is.False);
+            Assert.That(File.Exists(Path.Combine(_directory, "other.duckdb")), Is.False);
+        });
+    }
 
     [TestCase(null)]
     [TestCase(false)]

@@ -10,8 +10,8 @@ Read the relevant references below, not every reference for every task.
 
 ## Boundaries
 
-- Production is `Cli -> Runtime -> WebAssets`: one executable serves embedded
-  HTML/JS/CSS, REST and canonical GraphQL. Aspire and Vite are development
+- Production CLI and Windows desktop entry points share `Runtime -> WebAssets`:
+  whichever host runs serves embedded HTML/JS/CSS, REST and canonical GraphQL. Aspire and Vite are development
   tools, not production services. Do not add a Node server or separate `wwwroot`.
 - The web project owns React pages and generated clients; Runtime owns hosting,
   API security, resolvers and repositories; HistoryStore owns SQL. GraphQL

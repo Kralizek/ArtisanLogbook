@@ -32,12 +32,17 @@ public static class CompanionHostingExtensions
         return builder;
     }
 
-    public static async Task RunCompanionAsync(this WebApplication app, CancellationToken cancellationToken = default)
+    public static Task RunCompanionAsync(this WebApplication app, CancellationToken cancellationToken = default) =>
+        app.RunCompanionAsync(onStarted: null, cancellationToken);
+
+    internal static async Task RunCompanionAsync(this WebApplication app, Action? onStarted,
+        CancellationToken cancellationToken = default)
     {
         Exception? runFailure = null;
         try
         {
             await app.StartAsync(cancellationToken);
+            onStarted?.Invoke();
             await app.WaitForShutdownAsync(cancellationToken);
         }
         catch (OperationCanceledException exception) when (cancellationToken.IsCancellationRequested)

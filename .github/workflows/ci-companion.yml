@@ -5,6 +5,7 @@ on:
       - "src/companion/**"
       - "src/addon/tests/fixtures/**"
       - "scripts/Deploy-Companion.ps1"
+      - "scripts/Companion-Windows.ps1"
       - "scripts/tests/Deploy-Companion.Tests.ps1"
       - ".github/workflows/ci-companion.yml"
       - ".github/workflows/build-companion.yml"
@@ -16,6 +17,7 @@ on:
       - "src/companion/**"
       - "src/addon/tests/fixtures/**"
       - "scripts/Deploy-Companion.ps1"
+      - "scripts/Companion-Windows.ps1"
       - "scripts/tests/Deploy-Companion.Tests.ps1"
       - ".github/workflows/ci-companion.yml"
       - ".github/workflows/build-companion.yml"
@@ -93,7 +95,7 @@ jobs:
           CompanionWebDevelopment: "true"
         run: |
           $install = Join-Path '${{ runner.temp }}' 'ArtisanLogbookCompanion'
-          & ../../scripts/Deploy-Companion.ps1 -InstallDirectory $install -NoPathUpdate
+          & ../../scripts/Deploy-Companion.ps1 -InstallDirectory $install -NoPathUpdate -NoStartMenuShortcut
           if ($LASTEXITCODE -ne 0) { throw "Local deploy failed: $LASTEXITCODE" }
           & (Join-Path $install 'al.cmd') --version
           if ($LASTEXITCODE -ne 0) { throw 'Alias smoke test failed' }
@@ -104,6 +106,16 @@ jobs:
         shell: pwsh
         run: |
           & ../../scripts/tests/Deploy-Companion.Tests.ps1 -PublishedExecutable (Join-Path '${{ runner.temp }}' 'ArtisanLogbookCompanion/artisanlogbook.exe')
+      - name: Verify Windows desktop lifecycle and formatting
+        if: runner.os == 'Windows'
+        run: |
+          dotnet build tests/Desktop/Tests.Desktop.csproj -c Release -p:CompanionWebDevelopment=false -warnaserror
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet test tests/Desktop/Tests.Desktop.csproj -c Release --no-build -p:CompanionWebDevelopment=false
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet format src/Desktop/Desktop.csproj --no-restore --verify-no-changes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet format tests/Desktop/Tests.Desktop.csproj --no-restore --verify-no-changes
       - name: Verify independent publish guards
         if: runner.os == 'Linux'
         run: |

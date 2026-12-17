@@ -632,8 +632,9 @@ exists.
   preference changes keep a saved path while another provider is selected.
 - Synchronization status and controls are available through the CLI, the
   [HTTP API](api.md#synchronization), and the Companion web Settings page.
-  C13 desktop integration and C09 restoration are future work.
-- Manual `sync ... run` needs exclusive DuckDB access, so stop `serve` first or
+  The [Windows tray](desktop.md) also shows synchronization status and submits
+  run-now requests. macOS integration and C09 restoration remain future work.
+- Manual `sync ... run` needs exclusive DuckDB access, so exit the tray or stop `serve` first, or
   rely on automatic synchronization.
 - A restore of the database without the matching synchronization state
   republishes that database's full history in a new stream (see above).

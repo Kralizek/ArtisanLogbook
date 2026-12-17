@@ -176,7 +176,7 @@ internal sealed class SynchronizationWorker(
     private void LogPreference(EffectiveSynchronizationSettings settings)
     {
         if (!settings.Enabled)
-            logger.LogInformation(CompanionEvents.SynchronizationPreference, "Automatic synchronization: off");
+            logger.LogInformation(CompanionEvents.SynchronizationPreference, "Automatic synchronization: {SynchronizationEnabled}", "off");
         else if (settings.Provider is null)
             logger.LogWarning(CompanionEvents.SynchronizationProblem,
                 "Automatic synchronization is enabled without a destination. Connect OneDrive (through the Companion or " +
@@ -184,8 +184,8 @@ internal sealed class SynchronizationWorker(
                 "enable <PATH>' and restart serve.");
         else
             logger.LogInformation(CompanionEvents.SynchronizationPreference,
-                "Automatic synchronization: on ({SynchronizationProvider}, every {SynchronizationIntervalSeconds} seconds)",
-                ProviderName(settings.Provider), settings.IntervalSeconds);
+                "Automatic synchronization: {SynchronizationEnabled} ({SynchronizationProvider}, every {SynchronizationIntervalSeconds} seconds)",
+                "on", ProviderName(settings.Provider), settings.IntervalSeconds);
     }
 
     private static bool Active(EffectiveSynchronizationSettings settings) => settings.Enabled && settings.Provider is not null;

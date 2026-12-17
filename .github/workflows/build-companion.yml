@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   windows:
-    name: Publish Windows executable
+    name: Publish Windows deployment pair
     if: github.ref == 'refs/heads/master'
     runs-on: windows-latest
     env:
@@ -55,6 +55,9 @@ jobs:
             throw "Checked-out commit '$sha' differs from requested commit '$env:SOURCE_COMMIT'."
           }
           "sha=$sha" >> $env:GITHUB_OUTPUT
+          if (-not (Test-Path ../../scripts/Companion-Windows.ps1) -or -not (Test-Path src/Desktop/Desktop.csproj)) {
+            throw "Source commit '$sha' predates the Windows desktop shell; rebase it onto master before deploying."
+          }
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: src/companion/global.json
@@ -68,11 +71,13 @@ jobs:
           node-version: "26.13.1"
           cache: npm
           cache-dependency-path: src/companion/web/package-lock.json
-      - name: Publish and smoke-test production executable
+      - name: Publish and smoke-test Windows deployment pair
         run: |
           $publish = Join-Path $env:RUNNER_TEMP 'companion-publish'
-          dotnet publish src/Cli/Cli.csproj -c Release -r win-x64 --self-contained true -p:CompanionWebDevelopment=false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:PublishTrimmed=false -warnaserror -o $publish
-          if ($LASTEXITCODE -ne 0) { throw 'Publish failed' }
+          . ../../scripts/Companion-Windows.ps1
+          Publish-CompanionWindows $PWD.Path Release $publish
+          Confirm-CompanionWindowsPayload $publish
+          Test-CompanionDesktopPackage $publish
           $exe = Join-Path $publish 'artisanlogbook.exe'
           & $exe --version
           if ($LASTEXITCODE -ne 0) { throw 'Version smoke failed' }
@@ -82,6 +87,8 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         with:
           name: ArtisanLogbook-companion-win-x64-${{ steps.source.outputs.sha }}
-          path: ${{ runner.temp }}/companion-publish/artisanlogbook.exe
+          path: |
+            ${{ runner.temp }}/companion-publish/artisanlogbook.exe
+            ${{ runner.temp }}/companion-publish/ArtisanLogbook.Desktop.exe
           if-no-files-found: error
           retention-days: 3

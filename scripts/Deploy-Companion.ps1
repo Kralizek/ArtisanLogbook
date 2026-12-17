@@ -5,6 +5,7 @@ param(
     [string]$Configuration = 'Release',
     [string]$InstallDirectory = (Join-Path $env:LOCALAPPDATA 'Programs\ArtisanLogbook\Companion'),
     [switch]$NoPathUpdate,
+    [switch]$NoStartMenuShortcut,
     # Deploy the on-demand build of this remote branch's head instead of building the local checkout.
     [string]$Branch,
     # Deploy the on-demand build of this pull request's head instead of building the local checkout.
@@ -17,6 +18,18 @@ $Repository = 'Kralizek/ArtisanLogbook'
 $Workflow = 'build-companion.yml'
 $WorkflowBranch = 'master'
 $ArtifactPrefix = 'ArtisanLogbook-companion-win-x64'
+. (Join-Path $PSScriptRoot 'Companion-Windows.ps1')
+
+function Assert-CompanionNotRunning([string]$Directory) {
+    $paths = @((Join-Path $Directory 'artisanlogbook.exe'), (Join-Path $Directory 'ArtisanLogbook.Desktop.exe'))
+    foreach ($process in Get-Process -Name 'artisanlogbook', 'ArtisanLogbook.Desktop' -ErrorAction SilentlyContinue) {
+        try {
+            if ($process.Path -in $paths) {
+                throw 'The installed Companion is running. Exit using the tray menu (or stop the CLI), then retry deployment.'
+            }
+        } finally { $process.Dispose() }
+    }
+}
 
 function ConvertTo-RunTime {
     param($Value)
@@ -197,6 +210,7 @@ if ((Test-Path -LiteralPath $destination) -and
     -not (Test-Path -LiteralPath (Join-Path $destination $marker) -PathType Leaf)) {
     throw "Destination already exists but is not a Companion deployment: $destination"
 }
+Assert-CompanionNotRunning $destination
 [IO.Directory]::CreateDirectory($parent) | Out-Null
 
 try {
@@ -219,46 +233,20 @@ try {
         if ($LASTEXITCODE -ne 0) {
             throw "Unable to download the Companion build from run $runId. Existing installation is unchanged."
         }
-        $unexpected = @(Get-ChildItem -LiteralPath $stage -Force | Where-Object { $_.Name -ne 'artisanlogbook.exe' })
-        if ($unexpected.Count) {
-            throw "Unexpected files in the Companion build: $(($unexpected | ForEach-Object Name) -join ', '). Existing installation is unchanged."
-        }
     }
     else {
-        $project = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\src\companion\src\Cli\Cli.csproj'))
         $companionRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\src\companion'))
-        $nugetConfig = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\src\companion\NuGet.Config'))
-        if (-not (Test-Path -LiteralPath $project -PathType Leaf)) {
-            throw "Companion project not found: $project"
-        }
-        if (-not (Test-Path -LiteralPath $nugetConfig -PathType Leaf)) {
-            throw "Companion NuGet configuration not found: $nugetConfig"
-        }
-        $dotnet = (Get-Command dotnet -CommandType Application -ErrorAction Stop).Source
         Write-Host "Publishing Companion ($Configuration, win-x64, self-contained)..."
-        $publishArguments = @(
-            'publish', $project, '--configuration', $Configuration,
-            '--runtime', 'win-x64', '--self-contained', 'true',
-            '-p:CompanionWebDevelopment=false',
-            '-p:PublishSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true',
-            '-p:PublishTrimmed=false', "-p:RestoreConfigFile=$nugetConfig", '--output', $stage
-        )
-        Push-Location $companionRoot
-        try { & $dotnet @publishArguments }
-        finally { Pop-Location }
-        if ($LASTEXITCODE -ne 0) {
-            throw "dotnet publish failed (exit $LASTEXITCODE). Existing installation is unchanged."
-        }
+        Publish-CompanionWindows $companionRoot $Configuration $stage
     }
+    Confirm-CompanionWindowsPayload $stage
     $stagedExe = Join-Path $stage 'artisanlogbook.exe'
-    if (-not (Test-Path -LiteralPath $stagedExe -PathType Leaf)) {
-        throw "Missing published executable: $stagedExe"
-    }
-    Write-Host 'Verifying staged executable...'
+    Write-Host 'Verifying staged CLI and desktop executables...'
     & $stagedExe --version
     if ($LASTEXITCODE -ne 0) {
         throw "Published executable failed --version (exit $LASTEXITCODE). Existing installation is unchanged."
     }
+    Test-CompanionDesktopPackage $stage
     [IO.File]::WriteAllText((Join-Path $stage 'al.cmd'),
         ('@echo off' + [Environment]::NewLine +
          '"%~dp0artisanlogbook.exe" %*' + [Environment]::NewLine +
@@ -270,11 +258,27 @@ try {
     # Staging and install directories are on the same volume. If the executable
     # is locked, keep the existing installation or restore it on failure.
     if (Test-Path -LiteralPath $destination) {
-        Move-Item -LiteralPath $destination -Destination $backup -ErrorAction Stop
+        Assert-CompanionNotRunning $destination
+        try { Move-Item -LiteralPath $destination -Destination $backup -ErrorAction Stop }
+        catch {
+            throw "Could not move the existing installation. Exit using the tray menu (or stop the CLI), then retry. $($_.Exception.Message)"
+        }
         $priorMoved = $true
     }
     try {
-        Move-Item -LiteralPath $stage -Destination $destination -ErrorAction Stop
+        # Move-Item can fall back to copying on a sharing violation, leaving a partial destination.
+        # Stage and destination are siblings, so use a same-volume directory rename instead.
+        for ($attempt = 0; ; $attempt++) {
+            try {
+                [IO.Directory]::Move($stage, $destination)
+                break
+            } catch {
+                $cause = $_.Exception.InnerException ?? $_.Exception
+                # Directory renames can report ACCESS_DENIED or SHARING_VIOLATION for open files.
+                if ($cause.HResult -notin -2147024891, -2147024864 -or $attempt -ge 10) { throw }
+                Start-Sleep -Milliseconds 250
+            }
+        }
         $installed = $true
     }
     catch {
@@ -291,7 +295,25 @@ finally {
         $priorMoved = $false
     }
     if (Test-Path -LiteralPath $stage) {
-        Remove-Item -LiteralPath $stage -Recurse -Force
+        try { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction Stop }
+        catch { Write-Warning "Could not remove staging directory '$stage': $($_.Exception.Message)" -WarningAction Continue }
+    }
+}
+
+if (-not $NoStartMenuShortcut) {
+    try {
+        $programs = [Environment]::GetFolderPath([Environment+SpecialFolder]::Programs)
+        if (-not $programs) { throw 'Windows did not provide a per-user Start Menu Programs directory.' }
+        $shell = New-Object -ComObject WScript.Shell
+        $shortcut = $shell.CreateShortcut((Join-Path $programs 'Artisan Logbook Companion.lnk'))
+        $shortcut.TargetPath = Join-Path $destination 'ArtisanLogbook.Desktop.exe'
+        $shortcut.WorkingDirectory = $destination
+        $shortcut.Description = 'Artisan Logbook Companion'
+        $shortcut.Save()
+    }
+    catch {
+        Write-Warning "Installed, but could not create the Start Menu shortcut: $($_.Exception.Message)"
+        Write-Warning "Launch '$destination\ArtisanLogbook.Desktop.exe' directly."
     }
 }
 
@@ -326,6 +348,7 @@ if (-not $NoPathUpdate) {
     }
 }
 Write-Host "Companion installed from ${sourceLabel}: $destination"
+Write-Host 'Desktop: open Artisan Logbook Companion from the Start Menu or launch ArtisanLogbook.Desktop.exe.'
 Write-Host 'Run: artisanlogbook init | al import | al status'
 Write-Host 'Open a new terminal to see PATH changes.'
 Write-Host 'Existing settings.json and history.duckdb were not touched.'
