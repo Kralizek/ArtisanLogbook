@@ -79,6 +79,15 @@ try {
 
     # Remote deployments: GitHub is mocked; the deployment artifact is the pair built above.
     $desktopExe = Join-Path (Split-Path $exe) 'ArtisanLogbook.Desktop.exe'
+    # The real package smoke runs in the local deployment above or in the preceding CI step.
+    # Remote selection and rollback cases do not need to boot another runtime for each scenario.
+    $successfulVerifier = {
+        param($Info)
+        [pscustomobject]@{ ExitCode = 0 } |
+            Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { $true } -PassThru |
+            Add-Member -MemberType ScriptMethod -Name Dispose -Value {} -PassThru
+    }
+    $PSDefaultParameterValues['Test-CompanionDesktopPackage:StartVerifier'] = { $successfulVerifier }
     $remote = @{ sha = 'abc123'; runSha = 'master456'; runBranch = 'master'; runEvent = 'workflow_dispatch'; runTitle = $null; dispatchedArtifactSha = 'abc123'; requestId = $null; requestedSha = $null; dispatchError = $false; noRunUrl = $false; buildRuns = '[]'; artifact = $true; artifactSha = 'abc123'; expired = $false; crossRepo = $false; dispatches = 0; workflow = $null; ref = $null; downloads = 0; extra = $false; missingDesktop = $false; wrongDesktop = $false }
     function gh {
         $global:LASTEXITCODE = 0
