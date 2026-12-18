@@ -85,6 +85,20 @@ beforeEach(() => {
 });
 
 describe("SynchronizationSettings", () => {
+  it("explains how to initialize a confirmed shared destination", () => {
+    renderSettings(
+      controller({
+        status: syncStatus({
+          state: "InterventionRequired",
+          problem: "InitializationRequired",
+        }),
+      }),
+    );
+    expect(
+      screen.getByText(/Confirm the shared destination is mounted/),
+    ).toHaveTextContent("sync directory run <PATH>");
+  });
+
   it("keeps an unknown backlog distinct from zero and never treats HTTP acceptance as completion", async () => {
     const user = userEvent.setup();
     const requestCycle = vi.fn(async () => true);

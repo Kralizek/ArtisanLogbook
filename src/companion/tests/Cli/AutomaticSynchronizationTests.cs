@@ -348,6 +348,7 @@ public sealed partial class AutomaticSynchronizationTests
     {
         ApplicationPaths a = Installation("a");
         Seed(a, Craft("a-1"));
+        await InitializeSharedAsync();
         EnableDirectory(a);
         SynchronizationSettings chosen = Saved(a)!;
         (int exit, string output) = await Run(a, "sync", "onedrive", "login", "--client-id", _identity.ClientId);
@@ -469,6 +470,7 @@ public sealed partial class AutomaticSynchronizationTests
         ApplicationPaths a = Installation("a"), b = Installation("b");
         Seed(a, Craft("a-1"), Craft("a-2"));
         Seed(b, Craft("b-1"));
+        await InitializeSharedAsync();
         EnableDirectory(a);
         EnableDirectory(b);
         CapturingLoggerProvider logs = new();
@@ -621,6 +623,7 @@ public sealed partial class AutomaticSynchronizationTests
     {
         ApplicationPaths a = Installation("a");
         Seed(a, Craft("a-1"));
+        await InitializeSharedAsync();
         EnableDirectory(a);
 
         await using WebApplication app = Host(a);
@@ -924,6 +927,7 @@ public sealed partial class AutomaticSynchronizationTests
     {
         ApplicationPaths a = Installation("a");
         Seed(a, Craft("a-1"));
+        await InitializeSharedAsync();
         EnableDirectory(a);
         CapturingLoggerProvider logs = new();
         await using WebApplication app = Host(a, logs: logs);
@@ -1020,6 +1024,13 @@ public sealed partial class AutomaticSynchronizationTests
 
     private void EnableDirectory(ApplicationPaths paths) =>
         Enable(paths, new() { Enabled = true, Provider = SynchronizationProvider.Directory, Directory = _shared });
+
+    private async Task InitializeSharedAsync()
+    {
+        ApplicationPaths initializer = Installation("initializer");
+        (int exit, string output) = await Run(initializer, "sync", "directory", "run", _shared);
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+    }
 
     private static void Enable(ApplicationPaths paths, SynchronizationSettings synchronization)
     {

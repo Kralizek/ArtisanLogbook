@@ -558,8 +558,11 @@ an upgrade without changing its meaning.
 
 The directory given to `sync directory run` must already exist. Use the same
 directory on every computer, for example a mounted local or network folder.
-Relative paths resolve against the working directory. Stop `serve` (or any
-other DuckDB writer) first.
+Before the first run, personally confirm that the intended destination is
+mounted and available: an empty mountpoint can exist even when the share is
+absent. The manual run initializes an unbound directory without an extra
+option, or joins an existing marker. Relative paths resolve against the working
+directory. Stop `serve` (or any other DuckDB writer) first.
 
 Deprecated: `sync --directory <PATH>` (also `--directory=<PATH>`) still runs
 `sync directory run <PATH>` with the same options and the same location and
@@ -698,8 +701,11 @@ artisanlogbook sync disable
   the data directory without contacting or creating it; the path may be
   temporarily unavailable, such as a disconnected network share. Automatic
   synchronization retries storage unavailability with bounded backoff and
-  resumes when the share returns. `sync directory run` still requires an
-  available directory.
+  resumes when the share returns. It joins an existing marker, but never
+  initializes an unbound directory without one. For first initialization,
+  confirm the destination is mounted, stop `serve`, and run
+  `sync directory run <PATH>`; then restart `serve`. If the marker appears
+  through replication instead, automatic synchronization can join it on retry.
 - `PATH` may be a local directory, Windows UNC path or mapped drive, or a
   mounted filesystem path. The operating system remains responsible for
   mounting the share and providing access; Companion does not collect storage

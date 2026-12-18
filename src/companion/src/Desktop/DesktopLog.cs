@@ -55,7 +55,7 @@ internal sealed class DesktopLog(string directory) : ILoggerProvider
             (eventId == CompanionEvents.SynchronizationProblem && key is "RetrySeconds" or "IssueCount" && value is int and >= 0) ||
             (eventId == CompanionEvents.SynchronizationProblem && key == "SynchronizationProblem" &&
                 value is "configuration-required" or "authentication-required" or "permission-denied" or "quota-exceeded"
-                    or "root-unavailable" or "namespace-unavailable" or "remote-rejected" or "request-rejected"
+                    or "root-unavailable" or "namespace-unavailable" or "initialization-required" or "remote-rejected" or "request-rejected"
                     or "configuration-changed" or "busy" or "network" or "throttled" or "server" or "unavailable"
                     or "integrity" or "unexpected") ||
             (eventId == CompanionEvents.SynchronizationCompleted &&

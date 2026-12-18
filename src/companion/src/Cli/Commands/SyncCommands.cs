@@ -42,7 +42,7 @@ public sealed class OneDriveRunSettings : SyncRunSettings
 public sealed class DirectoryRunSettings : SyncRunSettings
 {
     [CommandArgument(0, "<PATH>")]
-    [Description("Trusted shared synchronization directory (relative to the working directory). It must already exist.")]
+    [Description("Trusted shared synchronization directory (relative to the working directory). Confirm it is mounted and available before first initialization.")]
     public string Path { get; init; } = "";
 
     public override ValidationResult Validate() =>

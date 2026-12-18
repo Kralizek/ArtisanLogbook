@@ -552,7 +552,8 @@ internal sealed class SynchronizationWorker(
             SyncSummary summary = await new SynchronizationService(services.GetRequiredService<Store>(), destination.Storage,
                 destination.Location, paths.SynchronizationDirectory, new SynchronizationOptions
                 {
-                    TargetBatchBytes = settings.TargetBatchMebibytes * 1024L * 1024L
+                    TargetBatchBytes = settings.TargetBatchMebibytes * 1024L * 1024L,
+                    InitializeStorage = settings.Provider != SynchronizationProvider.Directory
                 }).SynchronizeAsync(held, token).ConfigureAwait(false);
             return summary.Outcome == SyncOutcome.StorageUnavailable
                 ? new(ProblemOf(summary.Failure?.Kind), summary.Failure?.RetryAfter, summary.Error, summary,
@@ -671,6 +672,7 @@ internal sealed class SynchronizationWorker(
         SyncFailureKind.Integrity => SynchronizationProblem.Integrity,
         SyncFailureKind.ConfigurationChanged => SynchronizationProblem.ConfigurationChanged,
         SyncFailureKind.NamespaceUnavailable => SynchronizationProblem.NamespaceUnavailable,
+        SyncFailureKind.InitializationRequired => SynchronizationProblem.InitializationRequired,
         SyncFailureKind.Rejected => SynchronizationProblem.RequestRejected,
         _ => SynchronizationProblem.Unavailable
     };
@@ -739,6 +741,9 @@ internal sealed class SynchronizationWorker(
         SynchronizationProblem.NamespaceUnavailable =>
             "the previously used location has no namespace marker; it may be unmounted or still syncing. Automatic " +
             "synchronization will retry using bounded backoff and never reinitialize it; see docs/companion/synchronization.md.",
+        SynchronizationProblem.InitializationRequired =>
+            "the shared directory has no namespace marker. Confirm the intended destination is mounted, stop serve, " +
+            "then run 'artisanlogbook sync directory run <PATH>' to initialize it.",
         SynchronizationProblem.Integrity =>
             "stored synchronization content failed integrity verification. See 'artisanlogbook sync status'.",
         SynchronizationProblem.RemoteRejected => "the location is not a supported synchronization location.",
@@ -757,6 +762,7 @@ internal sealed class SynchronizationWorker(
         SynchronizationProblem.QuotaExceeded => "quota-exceeded",
         SynchronizationProblem.RootUnavailable => "root-unavailable",
         SynchronizationProblem.NamespaceUnavailable => "namespace-unavailable",
+        SynchronizationProblem.InitializationRequired => "initialization-required",
         SynchronizationProblem.RemoteRejected => "remote-rejected",
         SynchronizationProblem.RequestRejected => "request-rejected",
         SynchronizationProblem.ConfigurationChanged => "configuration-changed",

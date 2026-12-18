@@ -15,6 +15,9 @@ public sealed record SynchronizationOptions
     /// location without its marker is reported unavailable, so an unmounted share is not silently re-initialized.
     /// </summary>
     public bool ReinitializeStorage { get; init; }
+
+    /// <summary>Allows creating the first marker at a location not previously bound by this installation.</summary>
+    public bool InitializeStorage { get; init; } = true;
 }
 
 public enum SyncOutcome
@@ -55,7 +58,10 @@ public enum SyncFailureKind
     /// A previously used location has no namespace marker. Only an explicit reinitialization recovers it; it may also
     /// be an unmounted share or an incomplete cloud download.
     /// </summary>
-    NamespaceUnavailable
+    NamespaceUnavailable,
+
+    /// <summary>An unbound location has no marker and requires deliberate first initialization.</summary>
+    InitializationRequired
 }
 
 /// <summary>Structured cause of a storage failure; <see cref="RetryAfter"/> is the minimum delay the location required.</summary>

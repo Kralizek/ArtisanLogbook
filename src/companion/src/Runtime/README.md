@@ -300,6 +300,9 @@ Publication, consumption, checkpoints and conflicts stay in
 `SynchronizationService`, and transports stay in C05. Destinations are built
 by `SynchronizationDestinations`, which the CLI's manual `sync` commands also
 use for path and OneDrive validation. Runtime has no dependency on Spectre.Console.
+Automatic directory cycles join existing markers but require a deliberate manual
+first initialization of an unbound, unmarked destination; an empty mountpoint
+alone does not establish that the intended share is available.
 
 - It waits for ApplicationStarted. Each cycle takes a
   `CompanionWorkAdmission.Admit()` lease, resolves the singleton

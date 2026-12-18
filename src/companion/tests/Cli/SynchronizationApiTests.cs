@@ -26,10 +26,75 @@ public sealed partial class AutomaticSynchronizationTests
     private const string SignInPath = "/api/v1/synchronization/onedrive/sign-in";
 
     [Test]
+    public async Task UnboundUnmountedDirectoryRequiresManualInitializationAndThenRecovers()
+    {
+        ApplicationPaths a = Installation("a"), b = Installation("b");
+        Seed(a, Craft("a-1"));
+        EnableDirectory(a);
+
+        await using (WebApplication app = Host(a))
+        {
+            await app.StartAsync();
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                SynchronizationRuntimeSnapshot blocked = await CycleAsync(app);
+                Assert.That((blocked.State, blocked.Problem),
+                    Is.EqualTo((SynchronizationState.InterventionRequired, SynchronizationProblem.InitializationRequired)));
+                Assert.That(blocked.LastSummary!.PublishedBatches, Is.Zero);
+                Assert.That(Directory.EnumerateFileSystemEntries(_shared), Is.Empty,
+                    "An existing empty mountpoint is not proof that the intended share is mounted.");
+            }
+            using HttpClient http = Api(app);
+            (HttpStatusCode code, string body, JsonElement status) = await Send(http, HttpMethod.Get, StatusPath);
+            Assert.That((code, status.GetProperty("problem").GetString()),
+                Is.EqualTo((HttpStatusCode.OK, "InitializationRequired")));
+            Assert.That(body, Does.Not.Contain(_shared));
+        }
+
+        string underlying = _shared + ".underlying";
+        Directory.Move(_shared, underlying);
+        Directory.CreateDirectory(_shared);
+        (int exit, string output) = await Run(a, "sync", "directory", "run", _shared);
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+        Assert.That(Directory.EnumerateFileSystemEntries(underlying), Is.Empty);
+
+        EnableDirectory(b);
+        await using WebApplication hostA = Host(a), hostB = Host(b);
+        await hostA.StartAsync();
+        await hostB.StartAsync();
+        SynchronizationRuntimeSnapshot joined = await CycleAsync(hostB);
+        Assert.That(joined.State, Is.EqualTo(SynchronizationState.Waiting));
+        Assert.That(Crafts(hostB), Is.EquivalentTo(new[] { "a-1" }), "An unbound installation may join an existing marker.");
+        await hostA.Services.GetRequiredService<CompanionRuntimeImports>()
+            .ImportSavedVariablesAsync(CompanionCommandAppTests.Snapshot(1, null, 1));
+        Assert.That((await CycleAsync(hostA)).LastSummary!.PublishedChanges, Is.GreaterThan(0));
+        Assert.That((await CycleAsync(hostB)).State, Is.EqualTo(SynchronizationState.Waiting));
+        Assert.That(Crafts(hostB), Is.EquivalentTo(new[] { "a-1", "1" }));
+    }
+
+    [Test]
+    public async Task UnboundDirectoryAutomaticallyJoinsMarkerThatAppearsLater()
+    {
+        ApplicationPaths a = Installation("a");
+        Seed(a, Craft("a-1"));
+        EnableDirectory(a);
+        await using WebApplication app = Host(a);
+        await app.StartAsync();
+        Assert.That((await CycleAsync(app)).Problem, Is.EqualTo(SynchronizationProblem.InitializationRequired));
+        Assert.That(Directory.EnumerateFileSystemEntries(_shared), Is.Empty);
+
+        await InitializeSharedAsync();
+        SynchronizationRuntimeSnapshot recovered = await CycleAsync(app);
+        Assert.That(recovered.State, Is.EqualTo(SynchronizationState.Waiting));
+        Assert.That(recovered.LastSummary!.PublishedChanges, Is.GreaterThan(0));
+    }
+
+    [Test]
     public async Task StatusIsSafeAndKeepsUnknownProgressUnknown()
     {
         ApplicationPaths a = Installation("a");
         Seed(a, Craft("a-1"));
+        await InitializeSharedAsync();
         EnableDirectory(a);
         await using WebApplication app = Host(a);
         await app.StartAsync();
@@ -71,6 +136,7 @@ public sealed partial class AutomaticSynchronizationTests
     {
         ApplicationPaths a = Installation("a");
         Seed(a, Craft("a-1"));
+        await InitializeSharedAsync();
         EnableDirectory(a);
         await using WebApplication app = Host(a);
         await app.StartAsync();
@@ -281,6 +347,7 @@ public sealed partial class AutomaticSynchronizationTests
     {
         ApplicationPaths a = Installation("a");
         Seed(a, Craft("a-1"));
+        await InitializeSharedAsync();
         EnableDirectory(a);
         await using WebApplication app = Host(a);
         await app.StartAsync();
@@ -543,6 +610,7 @@ public sealed partial class AutomaticSynchronizationTests
     {
         ApplicationPaths a = Installation("a");
         Seed(a, Craft("a-1"));
+        await InitializeSharedAsync();
         Assert.That((await Run(a, "sync", "onedrive", "login", "--client-id", _identity.ClientId)).Exit, Is.EqualTo(ExitCodes.Success));
         Enable(a, new() { Enabled = true, Provider = SynchronizationProvider.OneDrive, Directory = _shared });
         _graph.Intercept = _ => FakeGraph.Error(HttpStatusCode.TooManyRequests, "activityLimitReached", TimeSpan.FromMinutes(20));
