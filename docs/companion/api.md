@@ -323,7 +323,8 @@ settings file) or `directory-not-configured`; 503 `settings-save-failed` or
   the Windows desktop tray's native picker or run
   `artisanlogbook sync directory enable <PATH>` on that computer. Choosing
   `OneDrive` or no provider keeps the saved path, so the directory can be
-  selected again later without the CLI.
+  selected again later without the CLI. The native picker applies only the path
+  to the running scheduler; unrelated CLI preferences remain pending.
 - `serve --sync`/`--sync-interval` remain authoritative for the running host;
   the saved value is reported in `preferences` and `overrides`.
 - Preferences changed with the CLI while `serve` runs are persisted but not

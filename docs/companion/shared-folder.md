@@ -20,11 +20,15 @@ this saves the path without activating it. Open **Settings → Synchronization**
 choose **Shared folder**, and save. If Shared folder is already active,
 replacing it requires explicit confirmation and immediately redirects future
 cycles; an in-progress cycle may be superseded. The settings page never
-receives or displays the selected path.
+receives or displays the selected path. Selection does not apply other
+CLI preferences saved while the host was running; those remain pending until
+restart or an explicit settings update.
 
 The settings page offers **Set Disabled explicitly**, so a later OneDrive
 connection cannot silently enable synchronization, and **Use connection-derived
 default** to restore the default. Save the preference after either action.
+The draft previews the connection-derived choice; **Effective now** separately
+shows the running scheduler, including any launch override.
 
 Before the first use of an empty directory, confirm that the intended
 destination really is mounted and available, stop the desktop Companion or
@@ -122,8 +126,9 @@ configuration or external synchronization product.
 | Delayed, missing, out-of-order or corrupt batches | `MissingRemoteBatchIsDetectedAndNotSkipped`; `DescriptorWithoutPayloadWaitsWithoutAdvancing`; `CorruptedArchiveIsRejectedWithoutTouchingHistoryAndRetriedAfterRepair` ([synchronization tests](../../src/companion/tests/Synchronization/SynchronizationTests.cs)) | External-client replication ordering untested |
 | Conflict copies and duplicate observations | `LocalDirectoryListingIgnoresExternalConflictCopies`; `ThreeIndependentDevicesConvergeAndThenReplayIsANoOp` ([synchronization tests](../../src/companion/tests/Synchronization/SynchronizationTests.cs)) | External-client conflict-copy behavior untested |
 | Disconnected root, missing marker, local imports and recovery | `UnavailableDirectoryAndMissingNamespaceAreRetriedWithoutReinitializing`; `OfflineDeviceKeepsRecordingAndPublishesWhenStorageReturns` ([automatic synchronization tests](../../src/companion/tests/Cli/AutomaticSynchronizationTests.cs), [protocol tests](../../src/companion/tests/Synchronization/SynchronizationTests.cs)) | Real share disconnect/remount untested |
-| Storage operation ignoring cancellation | `StalledStorageRetainsSynchronizationLockThroughShutdownTimeout` uses a gated fake HTTP transport, checks local imports/queries, a failed shutdown deadline and retention of the synchronization lock while the host remains alive ([automatic synchronization tests](../../src/companion/tests/Cli/AutomaticSynchronizationTests.cs)) | Does not simulate an OS filesystem syscall or prove entry-point/host ownership is retained after a timeout; real network filesystem behavior remains untested |
+| Storage operation ignoring cancellation | `OwnedHostRetainsServicesAndLeaseAfterStalledSynchronizationShutdown` uses a gated fake HTTP transport through the shared CLI/desktop ownership runner; it checks local work, timeout, host and synchronization locks, deferred disposal and restart ([automatic synchronization tests](../../src/companion/tests/Cli/AutomaticSynchronizationTests.cs)) | Does not simulate an OS filesystem syscall or prove that a real network call can be interrupted; disconnected-share behavior remains untested |
 | Active folder replacement during publication | `ReplacingActiveDirectoryDuringPublicationRequiresConfirmation` gates a local publication after its temporary file is opened, checks rejection and confirmed cancellation ([API tests](../../src/companion/tests/Cli/SynchronizationApiTests.cs)) | Native picker and remote filesystem publication behavior untested |
+| Folder selection with externally saved CLI preferences | `SelectingFolderDoesNotApplyPendingCliEnableWhileDisabled`; `SelectingFolderDuringOneDrivePublicationDoesNotRedirectOrCancelIt` verify that selecting a path does not activate pending CLI preferences ([API tests](../../src/companion/tests/Cli/SynchronizationApiTests.cs)) | Native picker interaction untested |
 | Destination switching, namespace isolation and repeated no-op cycles | `ProviderDeadlinesFollowTheirDestinationAcrossSwitchesAndDisabling`; `SigningInOrOutNeverChangesAChosenDirectory`; `TheExistingDirectoryProviderStillSynchronizesAlongsideOneDrive`; `ThreeIndependentDevicesConvergeAndThenReplayIsANoOp` ([API tests](../../src/companion/tests/Cli/SynchronizationApiTests.cs), [worker tests](../../src/companion/tests/Cli/AutomaticSynchronizationTests.cs), [provider tests](../../src/companion/tests/Synchronization/OneDrive/OneDriveSynchronizationTests.cs), [protocol tests](../../src/companion/tests/Synchronization/SynchronizationTests.cs)) | Live OneDrive-account switching is not part of this shared-folder acceptance |
 | Real SMB share, mapped Windows drive, mounted SMB/NFS, NAS, Dropbox, Icedrive, OneDrive sync client or Syncthing | Not simulated by local tests | **Not run; pending dedicated-environment acceptance** |
 

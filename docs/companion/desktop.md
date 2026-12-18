@@ -36,13 +36,17 @@ The native **Choose shared folder** action selects a path locally; it does not
 send the path through the browser or HTTP API. If Shared folder is already
 active, replacing it requires confirmation and immediately redirects future
 cycles; an in-flight cycle may be superseded. Otherwise selection configures
-the path without activating it. See the [shared-folder guide](shared-folder.md)
+the path without activating it. Other CLI preferences saved while the host is
+running remain pending until restart or an explicit settings update.
+See the [shared-folder guide](shared-folder.md)
 for setup and first-use initialization.
 
-Restart and Exit ask C10 to stop, then await the host and async disposal. Restart
-is in-process and only starts another host after a successful stop, rereading
-existing settings. Failed startup/shutdown is shown in the tray and is not
-reported as a successful restart. During sign-out/shutdown, the shell requests
+Restart and Exit ask C10 to stop and dispose the host. Restart is in-process and
+only starts another host after a successful stop, rereading existing settings.
+If synchronization does not stop by the deadline, shutdown fails and the
+running process retains its host and data-directory lease until the operation
+exits and deferred disposal completes. Failed startup/shutdown is shown in the
+tray and is not reported as a successful restart. During sign-out/shutdown, the shell requests
 graceful exit and temporarily vetoes the Windows end-session query while
 processing it; Windows may ask the user to retry sign-out. Forced shutdown
 cannot guarantee cleanup. There is no remote shutdown API.
