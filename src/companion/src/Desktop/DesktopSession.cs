@@ -19,21 +19,23 @@ internal sealed class DesktopSession : IDisposable
             try
             {
                 if (_stop.IsCancellationRequested) return;
-                using FileStream ownership = CompanionHost.AcquireOwnership(paths);
-                var settings = CompanionRuntimeConfiguration.Resolve(paths, new CompanionSettingsStore(paths));
-                WebApplicationBuilder builder = CompanionHost.CreateBuilder(paths, settings, typeof(DesktopSession).Assembly.GetName().Name!);
-                if (verbose) builder.Logging.SetMinimumLevel(LogLevel.Debug);
-                builder.Logging.AddProvider(log);
-                await using WebApplication app = builder.Build();
-                var lifetime = app.Services.GetRequiredService<IHostApplicationLifetime>();
                 CancellationTokenRegistration stop = default;
                 // Before startup is complete the UI may request exit, but C10 still owns startup and cleanup ordering.
                 try
                 {
-                    await app.RunCompanionAsync(() =>
+                    await CompanionHost.RunOwnedAsync(paths, () =>
                     {
+                        var settings = CompanionRuntimeConfiguration.Resolve(paths, new CompanionSettingsStore(paths));
+                        WebApplicationBuilder builder = CompanionHost.CreateBuilder(paths, settings,
+                            typeof(DesktopSession).Assembly.GetName().Name!);
+                        if (verbose) builder.Logging.SetMinimumLevel(LogLevel.Debug);
+                        builder.Logging.AddProvider(log);
+                        return builder.Build();
+                    }, services =>
+                    {
+                        var lifetime = services.GetRequiredService<IHostApplicationLifetime>();
                         stop = _stop.Token.Register(lifetime.StopApplication);
-                        _ready.TrySetResult(new(app.Services));
+                        _ready.TrySetResult(new(services));
                     });
                 }
                 finally

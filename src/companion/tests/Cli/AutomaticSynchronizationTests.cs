@@ -10,6 +10,7 @@ using ArtisanLogbook.Synchronization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 using NUnit.Framework;
@@ -745,6 +746,102 @@ public sealed partial class AutomaticSynchronizationTests
     }
 
     [Test]
+    public async Task OwnedHostRetainsServicesAndLeaseAfterStalledSynchronizationShutdown()
+    {
+        ApplicationPaths a = Installation("a");
+        Seed(a, Craft("a-1"));
+        Assert.That((await Run(a, "sync", "onedrive", "login", "--client-id", _identity.ClientId)).Exit,
+            Is.EqualTo(ExitCodes.Success));
+        UncooperativeHandler gate = new(_graph);
+        OneDriveEnvironment gated = Environment(a, () => new HttpClient(gate, disposeHandler: false));
+        TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        WebApplication? app = null;
+        Store? previousStore = null;
+        OwnedHostDisposalProbe probe = new();
+        Task running = CompanionHost.RunOwnedAsync(a, () =>
+        {
+            app = Host(a, gated, configure: services =>
+            {
+                services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.FromMilliseconds(250));
+                services.AddSingleton(_ => probe);
+            });
+            _ = app.Services.GetRequiredService<OwnedHostDisposalProbe>();
+            return app;
+        }, _ => ready.TrySetResult());
+        try
+        {
+            await ready.Task.WaitAsync(_timeout.Token);
+            WebApplication host = app!;
+            SynchronizationRuntimeSnapshot waiting = await Status(host).WaitForAsync(
+                snapshot => snapshot.NextAttemptAt is not null, _timeout.Token);
+            _clock.AdvanceTo(waiting.NextAttemptAt!.Value);
+            await gate.Entered.Task.WaitAsync(_timeout.Token);
+            Store store = previousStore = host.Services.GetRequiredService<Store>();
+            Assert.That((await host.Services.GetRequiredService<CompanionRuntimeImports>()
+                .ImportSavedVariablesAsync(CompanionCommandAppTests.Snapshot(1, null, 1))).InsertedCrafts, Is.EqualTo(1));
+            Assert.That(store.ReadStatus().TotalCraftCount, Is.EqualTo(2));
+
+            host.Services.GetRequiredService<IHostApplicationLifetime>().StopApplication();
+            Assert.That(await Task.WhenAny(running, Task.Delay(TimeSpan.FromSeconds(10), _timeout.Token)), Is.SameAs(running),
+                "The entry point reports the shutdown failure within a bounded time.");
+            Assert.CatchAsync<Exception>(async () => await running);
+            Assert.That(Locked(a), Is.True);
+            Assert.Throws<CompanionHostInUseException>(() => CompanionHost.AcquireOwnership(a));
+            Assert.ThrowsAsync<CompanionHostInUseException>(async () =>
+                await CompanionHost.RunOwnedAsync(a, () => Host(a)));
+            Assert.That(probe.Disposed.Task.IsCompleted, Is.False);
+            Assert.That(store.ReadStatus().TotalCraftCount, Is.EqualTo(2), "The live worker still owns its services.");
+        }
+        finally
+        {
+            gate.Release.TrySetResult();
+            await probe.Disposed.Task.WaitAsync(_timeout.Token);
+        }
+
+        FileStream? ownership = null;
+        while (ownership is null)
+        {
+            try { ownership = CompanionHost.AcquireOwnership(a); }
+            catch (CompanionHostInUseException) { await Task.Delay(20, _timeout.Token); }
+        }
+        ownership.Dispose();
+        Assert.That(Locked(a), Is.False);
+        Assert.That(() => previousStore!.ReadStatus(), Throws.TypeOf<ObjectDisposedException>());
+
+        TaskCompletionSource restarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        WebApplication? next = null;
+        Task restart = CompanionHost.RunOwnedAsync(a, () => next = Host(a), _ => restarted.TrySetResult());
+        try
+        {
+            await restarted.Task.WaitAsync(_timeout.Token);
+            Assert.That(Crafts(next!), Has.Length.EqualTo(2));
+            SynchronizationRuntimeSnapshot completed = await CycleAsync(next!);
+            Assert.That(completed.LastSummary!.PublishedBatches, Is.EqualTo(1));
+        }
+        finally
+        {
+            next?.Services.GetRequiredService<IHostApplicationLifetime>().StopApplication();
+            await restart.WaitAsync(_timeout.Token);
+        }
+    }
+
+    [Test]
+    public async Task OwnedHostStopsAndReleasesOwnershipWhenStartedCallbackFails()
+    {
+        ApplicationPaths a = Installation("a");
+        InvalidOperationException? failure = Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await CompanionHost.RunOwnedAsync(a, () => Host(a), _ => throw new InvalidOperationException("callback failed")));
+        Assert.That(failure!.Message, Is.EqualTo("callback failed"));
+        FileStream? ownership = null;
+        while (ownership is null)
+        {
+            try { ownership = CompanionHost.AcquireOwnership(a); }
+            catch (CompanionHostInUseException) { await Task.Delay(20, _timeout.Token); }
+        }
+        ownership.Dispose();
+    }
+
+    [Test]
     public async Task ConnectionChangesAreRejectedWhileACycleIsRunning()
     {
         ApplicationPaths a = Installation("a");
@@ -1147,7 +1244,18 @@ public sealed partial class AutomaticSynchronizationTests
                 await Release.Task;
                 cancellationToken.ThrowIfCancellationRequested();
             }
+
             return await _inner.SendAsync(request, cancellationToken);
+        }
+    }
+
+    private sealed class OwnedHostDisposalProbe : IAsyncDisposable
+    {
+        public TaskCompletionSource Disposed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ValueTask DisposeAsync()
+        {
+            Disposed.TrySetResult();
+            return ValueTask.CompletedTask;
         }
     }
 }

@@ -156,7 +156,8 @@ never Runtime services or repositories.
 See [web architecture and development](../../../../docs/companion/web.md).
 
 C03 tracks admitted reads/writes so disposal cannot race a live connection.
-At `StoppedAsync`, Runtime starts C03 disposal before draining residual application
+At `StoppedAsync`, Runtime waits for the synchronization worker before starting
+C03 disposal and draining residual application
 leases. Database disposal uses C03's grace period (five seconds by default);
 lease drain uses the host shutdown token and remaining deadline instead of a
 second database-layer timeout. Even if lease drain is cancelled, Runtime awaits
@@ -168,7 +169,13 @@ a successful stopped/ownership-released message. `DatabaseClosed` is reported
 only after disposal and lease draining succeed. Existing application status
 preserves the first critical failure; no parallel historical-timeout state is kept.
 Worker `StopAsync` remains governed by the hosting lifecycle; the database grace
-does not forcibly terminate a stuck worker. See the [HistoryStore lifecycle and
+does not forcibly terminate a stuck worker. If the shutdown deadline expires
+while synchronization is still running, the shared CLI/desktop host runner
+reports failure and retains the host and data-directory lease until the worker,
+sign-in and admitted work have exited. It then disposes the host and releases
+the lease. If deferred cleanup fails, the lease remains held for the life of
+the process. Process termination ends the operation rather than guaranteeing a
+graceful cleanup. See the [HistoryStore lifecycle and
 provider guarantees](../HistoryStore/README.md#read-cancellation-and-bounded-shutdown).
 No database, source, or craft semantics have changed.
 

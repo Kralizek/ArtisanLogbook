@@ -298,11 +298,18 @@ Transactional writes retain C03's serialization, commit, and cancellation rollba
 behavior. Failed startup also disposes acquired resources. Forced termination
 cannot guarantee graceful disposal; DuckDB's WAL/transaction guarantees still apply.
 
-DuckDB's native process-level file lock is authoritative: no ownership file,
-database/WAL deletion, IPC, or HTTP forwarding is used. A second `serve`, or a
-manual `import`/`status` in another process, fails clearly while the writer owns
-the selected database. Stop serve and retry. Different databases are independent,
-although each host must use an available port.
+If a synchronization operation cannot stop before the deadline, shutdown reports
+failure. While the process remains alive, the host and its data-directory lease
+are retained until that operation and admitted work finish; a new host cannot
+take ownership during that time. A failed deferred cleanup retains the lease
+until process exit. Terminating the process does not guarantee graceful cleanup.
+
+The desktop shell and `serve` use a local data-directory ownership file;
+DuckDB's native process-level lock separately protects the database. Neither
+lock requires deleting database/WAL files, IPC, or HTTP forwarding. A second
+host, or a manual `import`/`status` in another process, fails clearly while the
+relevant ownership is held. Different data directories and databases are
+independent, although each host must use an available port.
 
 ## Installation and SavedVariables discovery
 

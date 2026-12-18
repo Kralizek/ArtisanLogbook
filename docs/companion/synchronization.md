@@ -645,7 +645,11 @@ craft payloads, account identifiers or local paths.
 The worker starts after the host has started. On shutdown it stops accepting
 triggers, cancels waits and remote requests cooperatively, and releases its
 admission lease. It completes before Runtime disposes the `HistoryStore`, and
-it never disposes the store itself. After an interruption the next cycle
+it never disposes the store itself. If a storage call does not respond before
+the shutdown deadline, the host reports failure and retains its services and
+data-directory lease while the process remains alive, until the operation
+exits and cleanup completes. It does not claim that cancellation can interrupt
+an OS filesystem call. After an interruption the next cycle
 resumes from C08's checkpoints and prepared outbox; no new durable state
 exists.
 

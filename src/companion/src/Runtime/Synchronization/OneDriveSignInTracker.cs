@@ -38,6 +38,7 @@ internal sealed class OneDriveSignInTracker(
     private readonly CancellationTokenSource _stopping = new();
     private OneDriveSignInSnapshot? _current;
     private Running? _running;
+    private Task _completion = Task.CompletedTask;
     private bool _disposed;
 
     public OneDriveSignInSnapshot? Current
@@ -47,6 +48,11 @@ internal sealed class OneDriveSignInTracker(
             lock (_gate)
                 return _current;
         }
+    }
+
+    internal Task Completion
+    {
+        get { lock (_gate) return _completion; }
     }
 
     public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
@@ -102,6 +108,7 @@ internal sealed class OneDriveSignInTracker(
             _current = new(OneDriveSignInState.Running, running.StartedAt);
             _running = running;
             running.Task = Task.Run(() => RunAsync(running, held, existing, clientId, mode));
+            _completion = running.Task;
             logger.LogInformation(CompanionEvents.SynchronizationPreference,
                 "A OneDrive sign-in was started through the Companion API ({AccessMode} authorization).", mode);
             return _current;

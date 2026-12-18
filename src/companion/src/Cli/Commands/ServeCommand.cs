@@ -65,21 +65,23 @@ public sealed class ServeCommand(
         CompanionRuntimeConfiguration configuration = CompanionRuntimeConfiguration.Resolve(
             paths, settingsStore, settings.Database, settings.Monitoring, settings.ReconciliationIntervalSeconds, settings.Port,
             settings.Synchronization, settings.SynchronizationIntervalSeconds);
-        using FileStream ownership = CompanionHost.AcquireOwnership(paths);
-        WebApplicationBuilder builder = CompanionHost.CreateBuilder(paths, configuration,
-            typeof(ServeCommand).Assembly.GetName().Name!, settings.RequirePort, oneDrive);
-        if (settings.Verbose) builder.Logging.SetMinimumLevel(LogLevel.Debug);
-        builder.Logging.AddSpectreConsole(console, options =>
+        await CompanionHost.RunOwnedAsync(paths, () =>
         {
-            if (settings.Verbose)
+            WebApplicationBuilder builder = CompanionHost.CreateBuilder(paths, configuration,
+                typeof(ServeCommand).Assembly.GetName().Name!, settings.RequirePort, oneDrive);
+            if (settings.Verbose) builder.Logging.SetMinimumLevel(LogLevel.Debug);
+            builder.Logging.AddSpectreConsole(console, options =>
             {
-                options.Verbose = true;
-                options.IncludeScopes = true;
-            }
+                if (settings.Verbose)
+                {
+                    options.Verbose = true;
+                    options.IncludeScopes = true;
+                }
+            });
+            WebApplication app = builder.Build();
+            console.WriteLine("ARTISAN LOGBOOK  /  COMPANION");
+            return app;
         });
-        await using WebApplication app = builder.Build();
-        console.WriteLine("ARTISAN LOGBOOK  /  COMPANION");
-        await app.RunCompanionAsync();
         return ExitCodes.Success;
     }
 }

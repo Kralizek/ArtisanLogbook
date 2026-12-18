@@ -66,6 +66,11 @@ internal sealed class SynchronizationWorker(
     /// <summary>True once the host is stopping; configuration changes are no longer accepted.</summary>
     public bool Stopping => _stopping.IsCancellationRequested;
 
+    internal Task Completion
+    {
+        get { lock (_gate) return _loop; }
+    }
+
     public Task StartAsync(CancellationToken cancellationToken)
     {
         string? connection = destinations.ConnectionIdentity();
