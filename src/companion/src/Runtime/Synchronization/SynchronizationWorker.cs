@@ -71,6 +71,22 @@ internal sealed class SynchronizationWorker(
         get { lock (_gate) return _loop; }
     }
 
+    public bool DirectoryActive
+    {
+        get
+        {
+            lock (_gate)
+                return _settings.Enabled && _settings.Provider == SynchronizationProvider.Directory;
+        }
+    }
+
+    public bool RequiresDirectoryReplacementConfirmation(string directory)
+    {
+        lock (_gate)
+            return _settings.Enabled && _settings.Provider == SynchronizationProvider.Directory &&
+                !InstallationDiscovery.PathComparer.Equals(_settings.Directory, directory);
+    }
+
     public Task StartAsync(CancellationToken cancellationToken)
     {
         string? connection = destinations.ConnectionIdentity();
@@ -111,6 +127,15 @@ internal sealed class SynchronizationWorker(
         Change change;
         lock (_gate)
             change = Reconfigure(saved, _connection);
+        Finish(change);
+    }
+
+    /// <summary>Applies only a natively selected path, leaving externally saved preferences pending.</summary>
+    public void ApplyDirectory(string directory)
+    {
+        Change change;
+        lock (_gate)
+            change = Reconfigure((_saved ?? new()) with { Directory = directory }, _connection);
         Finish(change);
     }
 

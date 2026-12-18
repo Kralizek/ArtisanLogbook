@@ -5,6 +5,7 @@ using System.Text.Json;
 
 using ArtisanLogbook.Cli;
 using ArtisanLogbook.ImportService;
+using ArtisanLogbook.RemoteStorage;
 using ArtisanLogbook.RemoteStorage.OneDrive;
 using ArtisanLogbook.Runtime;
 using ArtisanLogbook.Synchronization;
@@ -109,6 +110,7 @@ public sealed partial class AutomaticSynchronizationTests
             Assert.That(status.GetProperty("provider").GetString(), Is.EqualTo("Directory"));
             Assert.That(status.GetProperty("source").GetString(), Is.EqualTo("Saved"));
             Assert.That(status.GetProperty("preferences").GetProperty("enabled").GetBoolean(), Is.True);
+            Assert.That(status.GetProperty("directoryConfigured").GetBoolean(), Is.True);
             Assert.That(status.GetProperty("revision").GetString(), Is.Not.Empty);
             Assert.That(status.GetProperty("lastAttempt").ValueKind, Is.EqualTo(JsonValueKind.Null));
             Assert.That(status.GetProperty("progress").ValueKind, Is.EqualTo(JsonValueKind.Null),
@@ -129,6 +131,275 @@ public sealed partial class AutomaticSynchronizationTests
             Assert.That(status.GetProperty("lastSuccessAt").GetDateTimeOffset(), Is.EqualTo(_clock.Now));
             Assert.That(body, Does.Not.Contain(_shared));
         });
+    }
+
+    [Test]
+    public async Task DesktopFolderSelectionStoresPathButOnlyExposesItsPresence()
+    {
+        ApplicationPaths a = Installation("a");
+        string selectedDirectory = Path.Combine(_directory, "selected-shared-folder");
+        Directory.CreateDirectory(selectedDirectory);
+        await using WebApplication app = Host(a);
+        await app.StartAsync();
+        using HttpClient http = Api(app);
+
+        SynchronizationManagement management = app.Services.GetRequiredService<SynchronizationManagement>();
+        Assert.That(management.RequiresSharedDirectoryReplacementConfirmation(selectedDirectory), Is.False);
+        Assert.That(management.ConfigureSharedDirectory(selectedDirectory, confirmedActiveReplacement: false, _timeout.Token),
+            Is.False);
+
+        (HttpStatusCode code, string body, JsonElement status) = await Send(http, HttpMethod.Get, StatusPath);
+        Assert.That(code, Is.EqualTo(HttpStatusCode.OK));
+        Assert.That(status.GetProperty("directoryConfigured").GetBoolean(), Is.True);
+        Assert.That(body, Does.Not.Contain(selectedDirectory).And.Not.Contain("\"directory\""));
+        Assert.That(Saved(a)?.Directory, Is.EqualTo(selectedDirectory));
+        Assert.That(status.GetProperty("state").GetString(), Is.EqualTo("Disabled"),
+            "Choosing a folder does not implicitly enable or switch synchronization.");
+    }
+
+    [Test]
+    public async Task DisabledDirectoryReplacementNeedsNoConfirmationAndStaysDisabled()
+    {
+        ApplicationPaths a = Installation("a");
+        string previousDirectory = Path.Combine(_directory, "previous-folder");
+        string selectedDirectory = Path.Combine(_directory, "selected-folder");
+        Directory.CreateDirectory(previousDirectory);
+        Directory.CreateDirectory(selectedDirectory);
+        Enable(a, new()
+        {
+            Enabled = false,
+            Provider = SynchronizationProvider.Directory,
+            Directory = previousDirectory
+        });
+        await using WebApplication app = Host(a);
+        await app.StartAsync();
+
+        SynchronizationManagement management = app.Services.GetRequiredService<SynchronizationManagement>();
+        Assert.That(management.RequiresSharedDirectoryReplacementConfirmation(selectedDirectory), Is.False);
+        Assert.That(management.ConfigureSharedDirectory(selectedDirectory, confirmedActiveReplacement: false, _timeout.Token),
+            Is.False);
+        Assert.That(Saved(a), Is.EqualTo(new SynchronizationSettings
+        {
+            Enabled = false,
+            Provider = SynchronizationProvider.Directory,
+            Directory = selectedDirectory
+        }));
+        Assert.That(Status(app).Current.State, Is.EqualTo(SynchronizationState.Disabled));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task SelectingFolderDoesNotApplyPendingCliEnableWhileDisabled(bool overridden)
+    {
+        ApplicationPaths a = Installation("a");
+        Seed(a, Craft("a-1"));
+        string pendingDirectory = Path.Combine(_directory, "pending-folder");
+        string selectedDirectory = Path.Combine(_directory, "selected-folder");
+        Directory.CreateDirectory(pendingDirectory);
+        Directory.CreateDirectory(selectedDirectory);
+        ApplicationPaths initializer = Installation("folder-initializer");
+        (int exit, string output) = await Run(initializer, "sync", "directory", "run", selectedDirectory);
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+
+        await using (WebApplication app = Host(a, synchronization: overridden ? false : null))
+        {
+            await app.StartAsync();
+            Assert.That(Status(app).Current.State, Is.EqualTo(SynchronizationState.Disabled));
+            (exit, output) = await Run(a, "sync", "directory", "enable", pendingDirectory,
+                "--interval", "900", "--target-batch-mib", "64");
+            Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+            SynchronizationManagement management = app.Services.GetRequiredService<SynchronizationManagement>();
+            Assert.That(management.RequiresSharedDirectoryReplacementConfirmation(selectedDirectory), Is.False);
+            Assert.That(management.ConfigureSharedDirectory(selectedDirectory, confirmedActiveReplacement: false, _timeout.Token),
+                Is.False);
+            Assert.That(Saved(a), Is.EqualTo(new SynchronizationSettings
+            {
+                Enabled = true,
+                Provider = SynchronizationProvider.Directory,
+                Directory = selectedDirectory,
+                IntervalSeconds = 900,
+                TargetBatchMebibytes = 64
+            }));
+            Assert.That((Status(app).Current.State, Status(app).Current.Enabled, Status(app).Current.Provider,
+                Status(app).Current.Interval),
+                Is.EqualTo((SynchronizationState.Disabled, false, (SynchronizationProvider?)null, Interval)));
+            Assert.That(management.SubmitRun, Throws.TypeOf<SynchronizationRequestException>());
+            Assert.That(Directory.EnumerateFiles(selectedDirectory, "*.alhistory", SearchOption.AllDirectories), Is.Empty);
+        }
+
+        await using WebApplication restarted = Host(a);
+        await restarted.StartAsync();
+        Assert.That((Status(restarted).Current.Enabled, Status(restarted).Current.Provider, Status(restarted).Current.Interval),
+            Is.EqualTo((true, (SynchronizationProvider?)SynchronizationProvider.Directory, TimeSpan.FromSeconds(900))));
+        Assert.That((await CycleAsync(restarted)).LastSummary!.PublishedBatches, Is.EqualTo(1));
+    }
+
+    [Test]
+    public async Task ReplacingActiveDirectoryRequiresConfirmationAndPreservesPreviousCheckpoints()
+    {
+        ApplicationPaths a = Installation("a");
+        Seed(a, Craft("a-1"));
+        (int initializationExit, string initializationOutput) = await Run(a, "sync", "directory", "run", _shared);
+        Assert.That(initializationExit, Is.EqualTo(ExitCodes.Success), initializationOutput);
+        Assert.That(initializationOutput,
+            Does.Contain("Synchronization completed.").And.Contain("Published: 1 batches"));
+        EnableDirectory(a);
+        string selectedDirectory = Path.Combine(_directory, "selected-folder");
+        Directory.CreateDirectory(selectedDirectory);
+
+        await using WebApplication app = Host(a);
+        await app.StartAsync();
+        SynchronizationRuntimeSnapshot cycle = await CycleAsync(app);
+        Assert.That(cycle.LastSummary!.PublishedBatches, Is.Zero,
+            "The manual initialization already published the first batch before automatic synchronization was enabled.");
+        string checkpoints = Checkpoints(a);
+        SynchronizationManagement management = app.Services.GetRequiredService<SynchronizationManagement>();
+        SynchronizationRuntimeSnapshot active = Status(app).Current;
+
+        Assert.That(management.RequiresSharedDirectoryReplacementConfirmation(selectedDirectory), Is.True);
+        SynchronizationRequestException rejection = Assert.Throws<SynchronizationRequestException>(
+            () => management.ConfigureSharedDirectory(selectedDirectory, confirmedActiveReplacement: false, _timeout.Token))!;
+        Assert.That(rejection.Code, Is.EqualTo("active-directory-replacement-confirmation-required"));
+        Assert.That(Saved(a)?.Directory, Is.EqualTo(_shared), "A rejected replacement does not persist the new path.");
+        Assert.That(Status(app).Current.ConfigurationGeneration, Is.EqualTo(active.ConfigurationGeneration));
+        Assert.That(Directory.EnumerateFileSystemEntries(selectedDirectory), Is.Empty,
+            "The unconfirmed destination receives no synchronization writes.");
+
+        Assert.That(management.ConfigureSharedDirectory(selectedDirectory, confirmedActiveReplacement: true, _timeout.Token),
+            Is.True);
+        Assert.That(Saved(a)?.Directory, Is.EqualTo(selectedDirectory));
+        Assert.That(Status(app).Current.Provider, Is.EqualTo(SynchronizationProvider.Directory));
+        Assert.That(Status(app).Current.Enabled, Is.True);
+        Assert.That(Checkpoints(a), Is.EqualTo(checkpoints));
+        Assert.That(Directory.EnumerateFileSystemEntries(selectedDirectory), Is.Empty,
+            "Confirmation changes the active destination but does not publish by itself.");
+
+        using HttpClient http = Api(app);
+        (HttpStatusCode code, string body, _) = await Send(http, HttpMethod.Get, StatusPath);
+        Assert.That(code, Is.EqualTo(HttpStatusCode.OK));
+        Assert.That(body, Does.Not.Contain(_shared).And.Not.Contain(selectedDirectory).And.Not.Contain("\"directory\""));
+    }
+
+    [Test]
+    public async Task ReplacingActiveDirectoryDuringPublicationRequiresConfirmation()
+    {
+        ApplicationPaths a = Installation("a");
+        Seed(a, Craft("a-1"));
+        await InitializeSharedAsync();
+        EnableDirectory(a);
+        string selectedDirectory = Path.Combine(_directory, "selected-folder");
+        Directory.CreateDirectory(selectedDirectory);
+        GatedDirectoryPublication gate = new();
+        await using (WebApplication app = Host(a, configure: services =>
+            services.AddSingleton<DirectoryStorageFactory>(_ => directory => new GatedDirectoryStorage(directory, gate))))
+        {
+            await app.StartAsync();
+            try
+            {
+                SynchronizationRuntimeSnapshot waiting = await Status(app).WaitForAsync(
+                    snapshot => snapshot.NextAttemptAt is not null, _timeout.Token);
+                _clock.AdvanceTo(waiting.NextAttemptAt!.Value);
+                await gate.Entered.Task.WaitAsync(_timeout.Token);
+                Assert.That(Directory.EnumerateFiles(_shared, ".tmp-*", SearchOption.AllDirectories), Is.Not.Empty,
+                    "The old destination has an open temporary publication.");
+                SynchronizationManagement management = app.Services.GetRequiredService<SynchronizationManagement>();
+                long generation = Status(app).Current.ConfigurationGeneration;
+                Assert.That(management.RequiresSharedDirectoryReplacementConfirmation(selectedDirectory), Is.True);
+                Assert.Throws<SynchronizationRequestException>(() =>
+                    management.ConfigureSharedDirectory(selectedDirectory, confirmedActiveReplacement: false, _timeout.Token));
+                Assert.That(Saved(a)?.Directory, Is.EqualTo(_shared));
+                Assert.That(Status(app).Current.ConfigurationGeneration, Is.EqualTo(generation));
+                Assert.That(gate.Canceled.Task.IsCompleted, Is.False);
+                Assert.That(Directory.EnumerateFileSystemEntries(selectedDirectory), Is.Empty);
+
+                Assert.That(management.ConfigureSharedDirectory(selectedDirectory, confirmedActiveReplacement: true, _timeout.Token),
+                    Is.True);
+                await gate.Canceled.Task.WaitAsync(_timeout.Token);
+                Assert.That(Saved(a)?.Directory, Is.EqualTo(selectedDirectory));
+                Assert.That(Directory.EnumerateFileSystemEntries(selectedDirectory), Is.Empty);
+            }
+            finally
+            {
+                gate.Release.TrySetResult();
+                await app.StopAsync();
+            }
+        }
+        Assert.That(Locked(a), Is.False);
+        Assert.That(Directory.EnumerateFiles(_shared, "*.alhistory", SearchOption.AllDirectories), Is.Empty,
+            "The cancelled publication was not made visible at the old destination.");
+        (int exit, string output) = await Run(a, "sync", "directory", "run", _shared);
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+        Assert.That(output, Does.Contain("Published: 1 batches"), "The old destination's prepared publication survives.");
+        (exit, output) = await Run(a, "sync", "directory", "run", _shared);
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+        Assert.That(output, Does.Contain("Published: 0 batches"), "Retry does not duplicate the publication.");
+    }
+
+    [Test]
+    public async Task SelectingFolderDuringOneDrivePublicationDoesNotRedirectOrCancelIt()
+    {
+        ApplicationPaths a = Installation("a");
+        Seed(a, Craft("a-1"));
+        Assert.That((await Run(a, "sync", "onedrive", "login", "--client-id", _identity.ClientId)).Exit,
+            Is.EqualTo(ExitCodes.Success));
+        Assert.That((await Run(a, "sync", "onedrive", "enable")).Exit, Is.EqualTo(ExitCodes.Success));
+        GatedHandler gate = new(_graph);
+        string pendingDirectory = Path.Combine(_directory, "pending-folder");
+        string selectedDirectory = Path.Combine(_directory, "selected-folder");
+        Directory.CreateDirectory(pendingDirectory);
+        Directory.CreateDirectory(selectedDirectory);
+        ApplicationPaths initializer = Installation("folder-initializer");
+        (int initializationExit, string initializationOutput) =
+            await Run(initializer, "sync", "directory", "run", selectedDirectory);
+        Assert.That(initializationExit, Is.EqualTo(ExitCodes.Success), initializationOutput);
+
+        await using WebApplication app = Host(a, Environment(a, () => new HttpClient(gate, disposeHandler: false)));
+        await app.StartAsync();
+        try
+        {
+            gate.Block = false;
+            Assert.That((await CycleAsync(app)).LastSummary!.PublishedBatches, Is.EqualTo(1));
+            await app.Services.GetRequiredService<CompanionRuntimeImports>()
+                .ImportSavedVariablesAsync(CompanionCommandAppTests.Snapshot(1, null, 1));
+            gate.Block = true;
+            SynchronizationRuntimeSnapshot waiting = await Status(app).WaitForAsync(
+                snapshot => snapshot.NextAttemptAt < _clock.Now + Interval, _timeout.Token);
+            _clock.AdvanceTo(waiting.NextAttemptAt!.Value);
+            await gate.Entered.Task.WaitAsync(_timeout.Token);
+            (int exit, string output) = await Run(a, "sync", "directory", "enable", pendingDirectory,
+                "--interval", "900", "--target-batch-mib", "64");
+            Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+
+            SynchronizationManagement management = app.Services.GetRequiredService<SynchronizationManagement>();
+            Assert.That(Status(app).Current.State, Is.EqualTo(SynchronizationState.Running));
+            Assert.That(management.RequiresSharedDirectoryReplacementConfirmation(selectedDirectory), Is.False);
+            Assert.That(management.ConfigureSharedDirectory(selectedDirectory, confirmedActiveReplacement: false, _timeout.Token),
+                Is.False);
+            Assert.That((Status(app).Current.State, Status(app).Current.Provider), Is.EqualTo(
+                (SynchronizationState.Running, SynchronizationProvider.OneDrive)));
+            Assert.That(gate.Canceled, Is.False, "Changing an inactive folder preference does not supersede OneDrive publication.");
+            Assert.That(Saved(a), Is.EqualTo(new SynchronizationSettings
+            {
+                Enabled = true,
+                Provider = SynchronizationProvider.Directory,
+                Directory = selectedDirectory,
+                IntervalSeconds = 900,
+                TargetBatchMebibytes = 64
+            }));
+            Assert.That(Status(app).Current.Interval, Is.EqualTo(Interval), "Unrelated CLI preferences stay pending.");
+            Assert.That(Directory.EnumerateFiles(selectedDirectory, "*.alhistory", SearchOption.AllDirectories), Is.Empty);
+
+            using HttpClient http = Api(app);
+            (HttpStatusCode code, string body, _) = await Send(http, HttpMethod.Get, StatusPath);
+            Assert.That(code, Is.EqualTo(HttpStatusCode.OK));
+            Assert.That(body, Does.Not.Contain(selectedDirectory).And.Not.Contain("\"directory\""));
+        }
+        finally
+        {
+            await app.StopAsync();
+        }
+        Assert.That(gate.Canceled, Is.True);
+        Assert.That(Locked(a), Is.False);
     }
 
     [Test]
@@ -273,18 +544,31 @@ public sealed partial class AutomaticSynchronizationTests
     public async Task ANullPreferenceFollowsTheConnectionButAnExplicitDisableDoesNot()
     {
         ApplicationPaths a = Installation("a");
-        Assert.That((await Run(a, "sync", "onedrive", "login", "--client-id", _identity.ClientId)).Exit, Is.EqualTo(ExitCodes.Success));
+        await using (WebApplication fresh = Host(a))
+        {
+            await fresh.StartAsync();
+            using HttpClient http = Api(fresh);
+            JsonElement initialStatus = (await Send(http, HttpMethod.Get, StatusPath)).Json;
+            Assert.That((initialStatus.GetProperty("enabled").GetBoolean(), initialStatus.GetProperty("source").GetString(),
+                initialStatus.GetProperty("preferences").ValueKind), Is.EqualTo((false, "Default", JsonValueKind.Null)));
+            (_, _, JsonElement disabledStatus) = await Send(http, HttpMethod.Put, StatusPath,
+                Preferences(initialStatus.GetProperty("revision").GetString()!, false, null, 300, 32));
+            Assert.That((disabledStatus.GetProperty("enabled").GetBoolean(), disabledStatus.GetProperty("source").GetString(),
+                disabledStatus.GetProperty("preferences").GetProperty("enabled").GetBoolean()),
+                Is.EqualTo((false, "Saved", false)));
+        }
+
+        Assert.That((await Run(a, "sync", "onedrive", "login", "--client-id", _identity.ClientId)).Exit,
+            Is.EqualTo(ExitCodes.Success));
         await using WebApplication app = Host(a);
         await app.StartAsync();
-        using HttpClient http = Api(app);
-        JsonElement status = (await Send(http, HttpMethod.Get, StatusPath)).Json;
-        Assert.That((status.GetProperty("enabled").GetBoolean(), status.GetProperty("source").GetString()),
-            Is.EqualTo((true, "OneDriveConnection")));
+        using HttpClient connected = Api(app);
+        JsonElement status = (await Send(connected, HttpMethod.Get, StatusPath)).Json;
+        Assert.That((status.GetProperty("enabled").GetBoolean(), status.GetProperty("provider").GetString(),
+            status.GetProperty("source").GetString()), Is.EqualTo((false, "OneDrive", "Saved")),
+            "An explicit off selected before the first connection stays off.");
 
-        (_, _, status) = await Send(http, HttpMethod.Put, StatusPath,
-            Preferences(status.GetProperty("revision").GetString()!, false, "OneDrive", 300, 32));
-        Assert.That((status.GetProperty("enabled").GetBoolean(), status.GetProperty("source").GetString()), Is.EqualTo((false, "Saved")));
-        (_, _, status) = await Send(http, HttpMethod.Put, StatusPath,
+        (_, _, status) = await Send(connected, HttpMethod.Put, StatusPath,
             Preferences(status.GetProperty("revision").GetString()!, null, null, 300, 32));
         Assert.That((status.GetProperty("enabled").GetBoolean(), status.GetProperty("provider").GetString()),
             Is.EqualTo((true, "OneDrive")));
@@ -782,6 +1066,62 @@ public sealed partial class AutomaticSynchronizationTests
         Assert.That((code, applied.GetProperty("state").GetString(), applied.GetProperty("preferences").GetProperty("intervalSeconds").GetInt32()),
             Is.EqualTo((HttpStatusCode.OK, "Disabled", 900)));
         Assert.That(new CompanionSettingsStore(a).Load().Settings!.Monitoring.Enabled, Is.False, "Other settings are kept.");
+    }
+
+    private sealed class GatedDirectoryPublication
+    {
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Canceled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private sealed class GatedDirectoryStorage(string directory, GatedDirectoryPublication gate) : ISyncStorage
+    {
+        private readonly LocalDirectoryStorage _inner = new(directory);
+
+        public Task<IReadOnlyList<StorageEntry>> ListAsync(StorageKey? folder, CancellationToken cancellationToken) =>
+            _inner.ListAsync(folder, cancellationToken);
+
+        public Task<Stream?> OpenReadAsync(StorageKey key, CancellationToken cancellationToken) =>
+            _inner.OpenReadAsync(key, cancellationToken);
+
+        public Task<PublishOutcome> PublishIfAbsentAsync(StorageKey key, Stream content, CancellationToken cancellationToken) =>
+            _inner.PublishIfAbsentAsync(key,
+                key.Name.EndsWith(".alhistory", StringComparison.Ordinal) ? new GatedPublicationStream(content, gate) : content,
+                cancellationToken);
+    }
+
+    private sealed class GatedPublicationStream(Stream inner, GatedDirectoryPublication gate) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => inner.Length;
+        public override long Position { get => inner.Position; set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            gate.Entered.TrySetResult();
+            try
+            {
+                await gate.Release.Task.WaitAsync(cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                gate.Canceled.TrySetResult();
+                throw;
+            }
+            return await inner.ReadAsync(buffer, cancellationToken);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     [Test]

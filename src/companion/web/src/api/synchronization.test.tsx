@@ -27,6 +27,7 @@ function syncStatus(
     source: "Default",
     intervalSeconds: 300,
     targetBatchMebibytes: 8,
+    directoryConfigured: false,
     preferences: null,
     overrides: { enabled: false, intervalSeconds: false },
     revision: "revision-1",

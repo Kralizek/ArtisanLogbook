@@ -412,6 +412,18 @@ the browser. Status reads do not authenticate or contact the destination.
 OneDrive sign-in is an explicit browser action on the Companion host, and
 disconnect requires confirmation.
 
+On the Windows desktop, **Choose shared folder** uses the native folder picker.
+Choosing a folder initially, while synchronization is disabled, or while
+OneDrive is active only configures the shared-folder destination; it does not
+activate that destination. Replacing a different destination while shared-folder
+synchronization is enabled requires confirmation in the native desktop dialog.
+After confirmation, the new folder becomes active immediately; an in-progress
+cycle may be superseded, while existing checkpoints are retained. The browser
+and HTTP API never receive the selected path. Folder selection applies only
+the path to the running scheduler: other preferences previously saved by the
+CLI remain saved but do not take effect until restart or a deliberate web
+preference update.
+
 - Preferences are stored in the `synchronization` section of the existing
   [settings file](cli.md#settings), with the same validation, revision check
   and atomic replacement. Credentials are never stored there: OneDrive uses its

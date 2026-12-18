@@ -279,7 +279,8 @@ paths:
       description: >
         Answers from the running host's in-memory state and local settings only; it never authenticates or contacts
         the synchronization destination, and stays responsive while a cycle runs. Contains no credentials, account or
-        remote identifiers, URLs or local paths.
+        remote identifiers, URLs or local paths. `directoryConfigured` reveals only whether a shared-folder path is
+        saved, not the path itself.
       tags: [Synchronization]
       responses:
         "200":
@@ -307,10 +308,10 @@ paths:
         Replaces the saved synchronization preferences using the revision from the last status read. Invocation
         overrides remain authoritative. A null `enabled` means no explicit choice, so a OneDrive connection enables
         synchronization; `false` is an explicit disable that a connection never overrides. The directory provider can
-        be selected only when a shared directory is already saved through the CLI; no path is accepted, and a saved path
-        is kept when another provider or none is chosen. Changing
-        whether or where synchronization runs cancels an active cycle, which is reported as superseded; interval and
-        batch changes let it finish.
+        be selected only when a shared directory is already saved through the CLI or explicitly selected in the desktop
+        host; no path is accepted, and a saved path is kept when another provider or none is chosen. Changing whether or
+        where synchronization runs cancels an active cycle, which is reported as superseded; interval and batch changes
+        let it finish.
       tags: [Synchronization]
       requestBody:
         required: true
@@ -361,7 +362,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "409":
-          description: Stale revision, invalid persisted settings, or no saved shared directory to select.
+          description: Stale revision, invalid persisted settings, or no shared folder selected through the host or CLI.
           content:
             application/problem+json:
               schema:
@@ -1649,7 +1650,7 @@ components:
       type: object
       description: Public automatic synchronization projection shared by status and control responses.
       required: [state, problem, enabled, provider, source, intervalSeconds, targetBatchMebibytes, preferences,
-        overrides, revision, configurationGeneration, lastAttemptAt, lastSuccessAt, nextAttemptAt,
+        directoryConfigured, overrides, revision, configurationGeneration, lastAttemptAt, lastSuccessAt, nextAttemptAt,
         consecutiveFailures, attempts, lastAttempt, progress]
       properties:
         state:
@@ -1687,6 +1688,9 @@ components:
             Persisted preferences, read from the same settings snapshot as `revision`; null when none were saved or
             the settings file cannot be read. They can differ from the effective values: changes saved with the CLI
             while the Companion runs are not applied until it restarts or the next update.
+        directoryConfigured:
+          type: boolean
+          description: True only when a shared-folder path is saved; the path itself is never returned.
         overrides:
           type: object
           description: True when the corresponding preference is overridden for this invocation.
