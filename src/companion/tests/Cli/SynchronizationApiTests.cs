@@ -187,6 +187,53 @@ public sealed partial class AutomaticSynchronizationTests
         Assert.That(Status(app).Current.State, Is.EqualTo(SynchronizationState.Disabled));
     }
 
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task SelectingFolderDoesNotApplyPendingCliEnableWhileDisabled(bool overridden)
+    {
+        ApplicationPaths a = Installation("a");
+        Seed(a, Craft("a-1"));
+        string pendingDirectory = Path.Combine(_directory, "pending-folder");
+        string selectedDirectory = Path.Combine(_directory, "selected-folder");
+        Directory.CreateDirectory(pendingDirectory);
+        Directory.CreateDirectory(selectedDirectory);
+        ApplicationPaths initializer = Installation("folder-initializer");
+        (int exit, string output) = await Run(initializer, "sync", "directory", "run", selectedDirectory);
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+
+        await using (WebApplication app = Host(a, synchronization: overridden ? false : null))
+        {
+            await app.StartAsync();
+            Assert.That(Status(app).Current.State, Is.EqualTo(SynchronizationState.Disabled));
+            (exit, output) = await Run(a, "sync", "directory", "enable", pendingDirectory,
+                "--interval", "900", "--target-batch-mib", "64");
+            Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+            SynchronizationManagement management = app.Services.GetRequiredService<SynchronizationManagement>();
+            Assert.That(management.RequiresSharedDirectoryReplacementConfirmation(selectedDirectory), Is.False);
+            Assert.That(management.ConfigureSharedDirectory(selectedDirectory, confirmedActiveReplacement: false, _timeout.Token),
+                Is.False);
+            Assert.That(Saved(a), Is.EqualTo(new SynchronizationSettings
+            {
+                Enabled = true,
+                Provider = SynchronizationProvider.Directory,
+                Directory = selectedDirectory,
+                IntervalSeconds = 900,
+                TargetBatchMebibytes = 64
+            }));
+            Assert.That((Status(app).Current.State, Status(app).Current.Enabled, Status(app).Current.Provider,
+                Status(app).Current.Interval),
+                Is.EqualTo((SynchronizationState.Disabled, false, (SynchronizationProvider?)null, Interval)));
+            Assert.That(management.SubmitRun, Throws.TypeOf<SynchronizationRequestException>());
+            Assert.That(Directory.EnumerateFiles(selectedDirectory, "*.alhistory", SearchOption.AllDirectories), Is.Empty);
+        }
+
+        await using WebApplication restarted = Host(a);
+        await restarted.StartAsync();
+        Assert.That((Status(restarted).Current.Enabled, Status(restarted).Current.Provider, Status(restarted).Current.Interval),
+            Is.EqualTo((true, (SynchronizationProvider?)SynchronizationProvider.Directory, TimeSpan.FromSeconds(900))));
+        Assert.That((await CycleAsync(restarted)).LastSummary!.PublishedBatches, Is.EqualTo(1));
+    }
+
     [Test]
     public async Task ReplacingActiveDirectoryRequiresConfirmationAndPreservesPreviousCheckpoints()
     {
@@ -297,8 +344,14 @@ public sealed partial class AutomaticSynchronizationTests
             Is.EqualTo(ExitCodes.Success));
         Assert.That((await Run(a, "sync", "onedrive", "enable")).Exit, Is.EqualTo(ExitCodes.Success));
         GatedHandler gate = new(_graph);
+        string pendingDirectory = Path.Combine(_directory, "pending-folder");
         string selectedDirectory = Path.Combine(_directory, "selected-folder");
+        Directory.CreateDirectory(pendingDirectory);
         Directory.CreateDirectory(selectedDirectory);
+        ApplicationPaths initializer = Installation("folder-initializer");
+        (int initializationExit, string initializationOutput) =
+            await Run(initializer, "sync", "directory", "run", selectedDirectory);
+        Assert.That(initializationExit, Is.EqualTo(ExitCodes.Success), initializationOutput);
 
         await using WebApplication app = Host(a, Environment(a, () => new HttpClient(gate, disposeHandler: false)));
         await app.StartAsync();
@@ -313,6 +366,9 @@ public sealed partial class AutomaticSynchronizationTests
                 snapshot => snapshot.NextAttemptAt < _clock.Now + Interval, _timeout.Token);
             _clock.AdvanceTo(waiting.NextAttemptAt!.Value);
             await gate.Entered.Task.WaitAsync(_timeout.Token);
+            (int exit, string output) = await Run(a, "sync", "directory", "enable", pendingDirectory,
+                "--interval", "900", "--target-batch-mib", "64");
+            Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
 
             SynchronizationManagement management = app.Services.GetRequiredService<SynchronizationManagement>();
             Assert.That(Status(app).Current.State, Is.EqualTo(SynchronizationState.Running));
@@ -322,8 +378,16 @@ public sealed partial class AutomaticSynchronizationTests
             Assert.That((Status(app).Current.State, Status(app).Current.Provider), Is.EqualTo(
                 (SynchronizationState.Running, SynchronizationProvider.OneDrive)));
             Assert.That(gate.Canceled, Is.False, "Changing an inactive folder preference does not supersede OneDrive publication.");
-            Assert.That(Saved(a)?.Directory, Is.EqualTo(selectedDirectory));
-            Assert.That(Directory.EnumerateFileSystemEntries(selectedDirectory), Is.Empty);
+            Assert.That(Saved(a), Is.EqualTo(new SynchronizationSettings
+            {
+                Enabled = true,
+                Provider = SynchronizationProvider.Directory,
+                Directory = selectedDirectory,
+                IntervalSeconds = 900,
+                TargetBatchMebibytes = 64
+            }));
+            Assert.That(Status(app).Current.Interval, Is.EqualTo(Interval), "Unrelated CLI preferences stay pending.");
+            Assert.That(Directory.EnumerateFiles(selectedDirectory, "*.alhistory", SearchOption.AllDirectories), Is.Empty);
 
             using HttpClient http = Api(app);
             (HttpStatusCode code, string body, _) = await Send(http, HttpMethod.Get, StatusPath);

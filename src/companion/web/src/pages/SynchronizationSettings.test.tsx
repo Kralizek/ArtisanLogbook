@@ -343,6 +343,73 @@ describe("SynchronizationSettings", () => {
     );
   });
 
+  it.each([
+    { state: "Connected" as const, expected: "OneDrive" },
+    { state: "NotConnected" as const, expected: "Disabled" },
+  ])(
+    "previews the $state connection default instead of the active folder",
+    async ({ state, expected }) => {
+      const user = userEvent.setup();
+      renderSettings(
+        controller({
+          status: syncStatus({
+            enabled: true,
+            provider: "Directory",
+            directoryConfigured: true,
+            overrides: { enabled: true, intervalSeconds: false },
+            preferences: {
+              enabled: true,
+              provider: "Directory",
+              intervalSeconds: 300,
+              targetBatchMebibytes: 8,
+            },
+          }),
+          connection: connection({ connection: state }),
+        }),
+      );
+
+      await user.click(
+        screen.getByRole("button", { name: "Use connection-derived default" }),
+      );
+      expect(
+        screen.getByRole("combobox", { name: "Synchronization choice" }),
+      ).toHaveValue(expected);
+      expect(
+        screen.getByText("Effective now:").parentElement,
+      ).toHaveTextContent("Effective now: On · destination shared folder");
+      expect(screen.getByText("Launch option override")).toBeInTheDocument();
+    },
+  );
+
+  it("does not invent a default when the connection status is unavailable", async () => {
+    const user = userEvent.setup();
+    renderSettings(
+      controller({
+        status: syncStatus({
+          enabled: true,
+          provider: "Directory",
+          directoryConfigured: true,
+          preferences: {
+            enabled: true,
+            provider: "Directory",
+            intervalSeconds: 300,
+            targetBatchMebibytes: 8,
+          },
+        }),
+        connection: connection({ connection: "Unreadable" }),
+      }),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Use connection-derived default" }),
+    );
+    expect(
+      screen.getByRole("combobox", { name: "Synchronization choice" }),
+    ).toHaveValue("");
+    expect(
+      screen.getByPlaceholderText("OneDrive connection status unavailable"),
+    ).toBeInTheDocument();
+  });
+
   it("preserves null destination choices when saving an unrelated interval edit", async () => {
     const user = userEvent.setup();
     const savePreferences = vi.fn(async () =>
@@ -398,6 +465,7 @@ describe("SynchronizationSettings", () => {
           targetBatchMebibytes: 8,
         },
       }),
+      connection: connection({ connection: "Connected" }),
       savePreferences,
     });
     const { rerender } = renderSettings(initial);

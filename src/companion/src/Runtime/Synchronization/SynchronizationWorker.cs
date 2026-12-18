@@ -130,6 +130,15 @@ internal sealed class SynchronizationWorker(
         Finish(change);
     }
 
+    /// <summary>Applies only a natively selected path, leaving externally saved preferences pending.</summary>
+    public void ApplyDirectory(string directory)
+    {
+        Change change;
+        lock (_gate)
+            change = Reconfigure((_saved ?? new()) with { Directory = directory }, _connection);
+        Finish(change);
+    }
+
     /// <summary>
     /// Reports that the OneDrive connection was saved or removed, so the effective default and the destination identity
     /// are re-resolved. It reads the connection under the gate so concurrent reports apply in order.

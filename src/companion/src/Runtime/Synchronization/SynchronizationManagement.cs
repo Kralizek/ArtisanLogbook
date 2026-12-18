@@ -170,7 +170,7 @@ internal sealed class SynchronizationManagement(
             }
             Save(replacement, loaded, cancellationToken,
                 "The shared-folder preference could not be persisted; the running configuration was not changed.");
-            worker.Apply(replacement.Synchronization);
+            worker.ApplyDirectory(directory);
             logger.LogInformation(CompanionEvents.SynchronizationPreference,
                 "A shared folder was configured through the Companion desktop.");
             return worker.DirectoryActive;

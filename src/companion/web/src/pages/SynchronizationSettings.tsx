@@ -17,6 +17,7 @@ import {
   Title,
 } from "@mantine/core";
 import type {
+  OneDriveConnectionStatus,
   SynchronizationController,
   SynchronizationPreferences,
   SynchronizationStatus,
@@ -125,16 +126,22 @@ function problemLabel(status: SynchronizationStatus): string | undefined {
 
 function choiceFor(
   draft: Draft,
-  status: SynchronizationStatus,
-): "disabled" | "onedrive" | "shared-folder" {
+  connection: OneDriveConnectionStatus | undefined,
+  connectionError: Error | undefined,
+): "disabled" | "onedrive" | "shared-folder" | null {
   if (draft.enabled === false) return "disabled";
-  const provider =
-    draft.provider ?? (draft.enabled === null ? status.provider : null);
-  return provider === "OneDrive"
-    ? "onedrive"
-    : provider === "Directory"
-      ? "shared-folder"
-      : "disabled";
+  const connected =
+    connectionError || !connection || connection.connection === "Unreadable"
+      ? null
+      : connection.connection === "Connected";
+  if (draft.provider === "Directory")
+    return draft.enabled === true ? "shared-folder" : "disabled";
+  if (draft.enabled === null && connected === null) return null;
+  if (draft.provider === null && connected === null) return null;
+  const provider = draft.provider ?? (connected ? "OneDrive" : null);
+  if (draft.enabled === null && !(connected && provider === "OneDrive"))
+    return "disabled";
+  return provider === "OneDrive" ? "onedrive" : "disabled";
 }
 
 function count(value: number | null): string {
@@ -742,7 +749,8 @@ export function SynchronizationSettings({
         <Stack mt="md" gap="sm">
           <Select
             label="Synchronization choice"
-            value={choiceFor(draft, status)}
+            value={choiceFor(draft, connection, connectionError)}
+            placeholder="OneDrive connection status unavailable"
             data={[
               { value: "disabled", label: "Disabled" },
               { value: "onedrive", label: "OneDrive" },
