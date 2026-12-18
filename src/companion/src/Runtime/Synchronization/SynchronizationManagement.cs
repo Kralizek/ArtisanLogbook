@@ -125,23 +125,24 @@ internal sealed class SynchronizationManagement(
         return Read();
     }
 
-    /// <summary>Persists a directory explicitly selected through the host's native folder picker.</summary>
-    public void ConfigureSharedDirectory(string selectedDirectory, CancellationToken cancellationToken)
+    /// <summary>Reports whether the native picker should confirm replacing the currently active directory.</summary>
+    public bool RequiresSharedDirectoryReplacementConfirmation(string selectedDirectory)
     {
-        string directory;
-        try
+        string directory = NormalizeSelectedDirectory(selectedDirectory);
+        lock (mutations.Gate)
         {
-            if (string.IsNullOrWhiteSpace(selectedDirectory) || !Path.IsPathFullyQualified(selectedDirectory))
-                throw new ArgumentException("A fully qualified directory is required.", nameof(selectedDirectory));
-            directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(selectedDirectory));
-            SynchronizationLocations.ValidateDirectory(paths,
-                SynchronizationLocations.ValidateDatabase(paths, paths.ResolveDatabase(null)), directory);
+            SettingsLoadResult loaded = settings.Load();
+            if (!loaded.CanSave)
+                throw SettingsConflict();
+            return worker.RequiresDirectoryReplacementConfirmation(directory);
         }
-        catch (Exception exception) when (exception is ArgumentException or IOException or UnauthorizedAccessException
-            or NotSupportedException)
-        {
-            throw Invalid("Choose a fully qualified shared folder outside the Companion data and synchronization directories.");
-        }
+    }
+
+    /// <summary>Persists a directory explicitly selected through the host's native folder picker.</summary>
+    public bool ConfigureSharedDirectory(string selectedDirectory, bool confirmedActiveReplacement,
+        CancellationToken cancellationToken)
+    {
+        string directory = NormalizeSelectedDirectory(selectedDirectory);
 
         lock (mutations.Gate)
         {
@@ -150,6 +151,11 @@ internal sealed class SynchronizationManagement(
                 throw SettingsConflict();
             if (worker.Stopping)
                 throw Stopping();
+            bool replacingActiveDirectory = worker.RequiresDirectoryReplacementConfirmation(directory);
+            if (replacingActiveDirectory && !confirmedActiveReplacement)
+                throw new SynchronizationRequestException(SynchronizationRequestFailure.Conflict,
+                    "active-directory-replacement-confirmation-required",
+                    "Shared-folder synchronization became active while the folder picker was open. No destination was changed; choose the folder again and confirm replacing the active destination.");
 
             CompanionSettings current = loaded.Settings ?? CompanionSettings.ForRoots();
             SynchronizationSettings next = (current.Synchronization ?? new()) with { Directory = directory };
@@ -167,6 +173,25 @@ internal sealed class SynchronizationManagement(
             worker.Apply(replacement.Synchronization);
             logger.LogInformation(CompanionEvents.SynchronizationPreference,
                 "A shared folder was configured through the Companion desktop.");
+            return worker.DirectoryActive;
+        }
+    }
+
+    private string NormalizeSelectedDirectory(string selectedDirectory)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(selectedDirectory) || !Path.IsPathFullyQualified(selectedDirectory))
+                throw new ArgumentException("A fully qualified directory is required.", nameof(selectedDirectory));
+            string directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(selectedDirectory));
+            SynchronizationLocations.ValidateDirectory(paths,
+                SynchronizationLocations.ValidateDatabase(paths, paths.ResolveDatabase(null)), directory);
+            return directory;
+        }
+        catch (Exception exception) when (exception is ArgumentException or IOException or UnauthorizedAccessException
+            or NotSupportedException)
+        {
+            throw Invalid("Choose a fully qualified shared folder outside the Companion data and synchronization directories.");
         }
     }
 

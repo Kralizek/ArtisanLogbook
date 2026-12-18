@@ -180,10 +180,24 @@ internal sealed partial class TrayApplication : ApplicationContext
             ShowNewFolderButton = true
         };
         if (picker.ShowDialog() != DialogResult.OK) return;
-        await RunActionAsync(() => controls.ConfigureSharedDirectory(picker.SelectedPath),
+        bool confirmReplacement = controls.RequiresSharedDirectoryReplacementConfirmation(picker.SelectedPath);
+        if (confirmReplacement && MessageBox.Show(
+            "Shared-folder synchronization is enabled. Replacing its destination will redirect future publication and may supersede an in-progress cycle. Previous checkpoints will be retained. Continue?",
+            "Replace active synchronization destination?",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            return;
+
+        bool activeDestination = false;
+        await RunActionAsync(() => activeDestination =
+                controls.ConfigureSharedDirectory(picker.SelectedPath, confirmReplacement),
             "Could not configure the shared folder.",
-            () => Notice("Shared folder configured. Select Shared folder in Synchronization settings to use it. " +
-                "If another sync app manages this folder, configure that app separately; Companion cannot confirm its replication.",
+            () => Notice(activeDestination && confirmReplacement
+                ? "The active shared-folder destination was replaced. Any in-progress cycle was superseded; previous checkpoints were retained. Companion confirms publication only, not replication by an external sync app."
+                : activeDestination
+                    ? "This shared folder is already the active synchronization destination. Companion confirms publication only, not replication by an external sync app."
+                    : "Shared folder configured but not activated. Choose Shared folder in Synchronization settings to use it. If another sync app manages this folder, configure that app separately; Companion cannot confirm its replication.",
                 MessageBoxIcon.Information));
     }
 

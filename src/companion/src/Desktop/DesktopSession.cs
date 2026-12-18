@@ -93,8 +93,11 @@ internal sealed class DesktopSession : IDisposable
 
         public void Synchronize() => _management.SubmitRun();
 
-        public void ConfigureSharedDirectory(string directory) =>
-            _management.ConfigureSharedDirectory(directory, _lifetime.ApplicationStopping);
+        public bool RequiresSharedDirectoryReplacementConfirmation(string directory) =>
+            _management.RequiresSharedDirectoryReplacementConfirmation(directory);
+
+        public bool ConfigureSharedDirectory(string directory, bool confirmedActiveReplacement) =>
+            _management.ConfigureSharedDirectory(directory, confirmedActiveReplacement, _lifetime.ApplicationStopping);
 
         public TrayStatus Read()
         {

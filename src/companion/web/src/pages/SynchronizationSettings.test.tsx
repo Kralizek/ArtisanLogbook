@@ -188,7 +188,7 @@ describe("SynchronizationSettings", () => {
     expect(save).toBeDisabled();
     expect(
       screen.getByText(
-        /No explicit preference is saved; the displayed choice reflects/,
+        /No explicit destination choice is saved; the effective choice/,
       ),
     ).toBeInTheDocument();
 
@@ -216,6 +216,204 @@ describe("SynchronizationSettings", () => {
       ),
     );
     expect(await screen.findByText(/Preferences saved/)).toBeInTheDocument();
+  });
+
+  it("can explicitly disable an already-off default and save that decision", async () => {
+    const user = userEvent.setup();
+    const savePreferences = vi.fn(async () =>
+      syncStatus({
+        revision: "revision-2",
+        preferences: {
+          enabled: false,
+          provider: null,
+          intervalSeconds: 300,
+          targetBatchMebibytes: 8,
+        },
+      }),
+    );
+    renderSettings(
+      controller({
+        status: syncStatus({ enabled: false, preferences: null }),
+        savePreferences,
+      }),
+    );
+
+    expect(
+      screen.getByRole("combobox", { name: "Synchronization choice" }),
+    ).toHaveValue("Disabled");
+    await user.click(
+      screen.getByRole("button", { name: "Set Disabled explicitly" }),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Save synchronization preferences" }),
+    );
+
+    await waitFor(() =>
+      expect(savePreferences).toHaveBeenCalledWith(
+        {
+          enabled: false,
+          provider: null,
+          intervalSeconds: 300,
+          targetBatchMebibytes: 8,
+        },
+        "revision-1",
+      ),
+    );
+  });
+
+  it("restores the connection-derived default by clearing enabled and provider", async () => {
+    const user = userEvent.setup();
+    const savePreferences = vi.fn(async () =>
+      syncStatus({ revision: "revision-2" }),
+    );
+    renderSettings(
+      controller({
+        status: syncStatus({
+          enabled: false,
+          provider: "OneDrive",
+          source: "Saved",
+          preferences: {
+            enabled: false,
+            provider: null,
+            intervalSeconds: 300,
+            targetBatchMebibytes: 8,
+          },
+        }),
+        savePreferences,
+      }),
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: "Use connection-derived default" }),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Save synchronization preferences" }),
+    );
+
+    await waitFor(() =>
+      expect(savePreferences).toHaveBeenCalledWith(
+        {
+          enabled: null,
+          provider: null,
+          intervalSeconds: 300,
+          targetBatchMebibytes: 8,
+        },
+        "revision-1",
+      ),
+    );
+  });
+
+  it("preserves null destination choices when saving an unrelated interval edit", async () => {
+    const user = userEvent.setup();
+    const savePreferences = vi.fn(async () =>
+      syncStatus({ revision: "revision-2" }),
+    );
+    renderSettings(
+      controller({
+        status: syncStatus({ enabled: false, preferences: null }),
+        savePreferences,
+      }),
+    );
+
+    await user.click(
+      screen.getByRole("combobox", { name: "Synchronization interval" }),
+    );
+    await user.click(
+      await screen.findByRole("option", { name: "Every 15 minutes" }),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Save synchronization preferences" }),
+    );
+
+    await waitFor(() =>
+      expect(savePreferences).toHaveBeenCalledWith(
+        {
+          enabled: null,
+          provider: null,
+          intervalSeconds: 900,
+          targetBatchMebibytes: 8,
+        },
+        "revision-1",
+      ),
+    );
+  });
+
+  it("keeps a default-restoration draft across external changes and saves null against the latest revision", async () => {
+    const user = userEvent.setup();
+    const savePreferences = vi.fn(async () =>
+      syncStatus({
+        enabled: true,
+        provider: "OneDrive",
+        source: "OneDriveConnection",
+        revision: "revision-3",
+      }),
+    );
+    const initial = controller({
+      status: syncStatus({
+        enabled: false,
+        preferences: {
+          enabled: false,
+          provider: null,
+          intervalSeconds: 300,
+          targetBatchMebibytes: 8,
+        },
+      }),
+      savePreferences,
+    });
+    const { rerender } = renderSettings(initial);
+
+    await user.click(
+      screen.getByRole("button", { name: "Use connection-derived default" }),
+    );
+    rerender(
+      <MantineProvider env="test">
+        <SynchronizationSettings
+          synchronization={{
+            ...initial,
+            status: syncStatus({
+              enabled: true,
+              provider: "OneDrive",
+              source: "OneDriveConnection",
+              preferences: {
+                enabled: true,
+                provider: "OneDrive",
+                intervalSeconds: 900,
+                targetBatchMebibytes: 8,
+              },
+              revision: "revision-2",
+            }),
+          }}
+        />
+      </MantineProvider>,
+    );
+
+    expect(
+      await screen.findByText(/Your draft is preserved/),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Effective now:").parentElement).toHaveTextContent(
+      "Effective now: On · destination OneDrive",
+    );
+    expect(
+      screen.getByRole("combobox", { name: "Synchronization choice" }),
+    ).toHaveValue("OneDrive");
+    const save = screen.getByRole("button", {
+      name: "Save synchronization preferences",
+    });
+    expect(save).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: "Keep my changes" }));
+    await user.click(save);
+    await waitFor(() =>
+      expect(savePreferences).toHaveBeenCalledWith(
+        {
+          enabled: null,
+          provider: null,
+          intervalSeconds: 900,
+          targetBatchMebibytes: 8,
+        },
+        "revision-2",
+      ),
+    );
   });
 
   it("offers shared-folder selection only after host configuration and distinguishes external replication", async () => {

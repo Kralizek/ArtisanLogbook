@@ -172,6 +172,7 @@ export function SynchronizationSettings({
     baseDraft: Draft;
     revision: string | null;
     conflict: boolean;
+    choiceTouched: boolean;
   }>();
   const [disconnectOpen, setDisconnectOpen] = useState(false);
   const [notice, setNotice] = useState("");
@@ -199,6 +200,7 @@ export function SynchronizationSettings({
         baseDraft: latest,
         revision: status.revision,
         conflict: false,
+        choiceTouched: false,
       });
     } else if (status.revision !== edit.revision) {
       if (sameDraft(edit.draft, edit.baseDraft)) {
@@ -207,6 +209,7 @@ export function SynchronizationSettings({
           baseDraft: latest,
           revision: status.revision,
           conflict: false,
+          choiceTouched: false,
         });
       } else if (!edit.conflict) {
         setEdit({ ...edit, conflict: true });
@@ -280,6 +283,7 @@ export function SynchronizationSettings({
         baseDraft: savedDraft,
         revision: updatedStatus.revision,
         conflict: false,
+        choiceTouched: false,
       });
       setNotice(
         "Preferences saved. The displayed effective settings show what the running scheduler is using.",
@@ -296,18 +300,21 @@ export function SynchronizationSettings({
       baseDraft: current,
       revision: status.revision,
       conflict: false,
+      choiceTouched: false,
     });
     setCustomInterval(false);
   }
 
   function keepMyChanges() {
-    if (!status || !draft || !canReconcile || status.revision === null) return;
+    if (!status || !draft || !edit || !canReconcile || status.revision === null)
+      return;
     clearOperationError();
     const latest = draftFrom(status);
     const merged = { ...latest };
     if (baseDraft) {
-      if (draft.enabled !== baseDraft.enabled) merged.enabled = draft.enabled;
-      if (draft.provider !== baseDraft.provider)
+      if (edit.choiceTouched || draft.enabled !== baseDraft.enabled)
+        merged.enabled = draft.enabled;
+      if (edit.choiceTouched || draft.provider !== baseDraft.provider)
         merged.provider = draft.provider;
       if (draft.intervalSeconds !== baseDraft.intervalSeconds)
         merged.intervalSeconds = draft.intervalSeconds;
@@ -319,12 +326,21 @@ export function SynchronizationSettings({
       baseDraft: latest,
       revision: status.revision,
       conflict: false,
+      choiceTouched: edit.choiceTouched,
     });
   }
 
   function updateDraft(update: (current: Draft) => Draft) {
     setEdit((current) =>
       current ? { ...current, draft: update(current.draft) } : current,
+    );
+  }
+
+  function updateChoiceDraft(update: (current: Draft) => Draft) {
+    setEdit((current) =>
+      current
+        ? { ...current, draft: update(current.draft), choiceTouched: true }
+        : current,
     );
   }
 
@@ -735,7 +751,7 @@ export function SynchronizationSettings({
             ]}
             onChange={(value) =>
               value &&
-              updateDraft((current) => ({
+              updateChoiceDraft((current) => ({
                 ...current,
                 enabled: value !== "disabled",
                 provider:
@@ -753,9 +769,52 @@ export function SynchronizationSettings({
               status.revision === null
             }
           />
+          <Group gap="xs">
+            <Button
+              variant="light"
+              size="xs"
+              disabled={
+                busy ||
+                conflict ||
+                statusError !== undefined ||
+                status.revision === null ||
+                draft.enabled === false
+              }
+              onClick={() =>
+                updateChoiceDraft((current) => ({
+                  ...current,
+                  enabled: false,
+                }))
+              }
+            >
+              Set Disabled explicitly
+            </Button>
+            <Button
+              variant="light"
+              size="xs"
+              disabled={
+                busy ||
+                conflict ||
+                statusError !== undefined ||
+                status.revision === null ||
+                (draft.enabled === null && draft.provider === null)
+              }
+              onClick={() =>
+                updateChoiceDraft((current) => ({
+                  ...current,
+                  enabled: null,
+                  provider: null,
+                }))
+              }
+            >
+              Use connection-derived default
+            </Button>
+          </Group>
           <Text size="xs" c="dimmed">
             No local folder path or storage credentials are exposed to this
-            page. Selecting a choice saves an explicit destination preference.
+            page. The three choices are effective destinations; these actions
+            let you explicitly turn off an already-off default or restore
+            connection-derived behavior without changing the other preferences.
           </Text>
           <Select
             label="Synchronization interval"
@@ -805,11 +864,12 @@ export function SynchronizationSettings({
               }
             />
           )}
-          {status.preferences === null && (
+          {draft.enabled === null && draft.provider === null && (
             <Text size="xs" c="dimmed">
-              No explicit preference is saved; the displayed choice reflects the
-              current effective destination. Selecting a choice saves an
-              explicit decision.
+              No explicit destination choice is saved; the effective choice
+              follows the OneDrive connection (on when connected, off
+              otherwise). Use “Set Disabled explicitly” to keep synchronization
+              off even if OneDrive is connected.
             </Text>
           )}
 
@@ -890,6 +950,7 @@ export function SynchronizationSettings({
                             ...current,
                             draft: current.baseDraft,
                             conflict: false,
+                            choiceTouched: false,
                           }
                         : current,
                     );
