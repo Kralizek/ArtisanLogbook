@@ -36,8 +36,9 @@ artisanlogbook sync directory run /mnt/nas/artisan-logbook
 
 An unmounted share can leave an empty local mountpoint, so automatic cycles
 never create the first marker at an unbound folder. They can join an existing
-marker once it appears. For headless installations, configure automatic
-synchronization with the CLI:
+marker once it appears. Companion cannot verify that a mount is the intended
+filesystem, so ensure it is available even when a marker already exists. For
+headless installations, configure automatic synchronization with the CLI:
 
 ```sh
 artisanlogbook sync directory enable /mnt/nas/artisan-logbook
