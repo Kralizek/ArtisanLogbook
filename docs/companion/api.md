@@ -272,10 +272,11 @@ curl -si -X POST $BASE/api/v1/synchronization/run \
 | Field | Meaning |
 |---|---|
 | `state` | Current state, see below |
-| `problem` | Structured cause (`ConfigurationRequired`, `AuthenticationRequired`, `Network`, `Throttled`, `Server`, `Unavailable`, `PermissionDenied`, `QuotaExceeded`, `RootUnavailable`, `NamespaceUnavailable`, `Integrity`, `ConfigurationChanged`, `Busy`, `RemoteRejected`, `RequestRejected`, `Unexpected`); null when none |
+| `problem` | Structured cause (`ConfigurationRequired`, `AuthenticationRequired`, `Network`, `Throttled`, `Server`, `Unavailable`, `PermissionDenied`, `QuotaExceeded`, `RootUnavailable`, `NamespaceUnavailable`, `InitializationRequired`, `Integrity`, `ConfigurationChanged`, `Busy`, `RemoteRejected`, `RequestRejected`, `Unexpected`); null when none |
 | `enabled`, `provider`, `source` | Effective configuration and where it came from: `Invocation` (`serve` options), `Saved`, `OneDriveConnection` (no explicit choice and a connection exists) or `Default` |
 | `intervalSeconds`, `targetBatchMebibytes` | Effective interval and batch target |
 | `preferences` | Persisted preferences (`enabled` null means no explicit choice), read from the same settings snapshot as `revision`; null when none were saved or settings cannot be read. They can differ from the effective values (see below) |
+| `directoryConfigured` | True when the readable settings snapshot contains a shared-directory path; false if none is present or settings cannot be read. Does not expose the path or test accessibility |
 | `overrides` | `enabled`/`intervalSeconds` are true when a `serve` option overrides the saved value |
 | `revision` | Opaque settings revision required by PUT; null when settings cannot be read |
 | `configurationGeneration` | Increases whenever the running configuration changes |
@@ -295,9 +296,9 @@ leaves `progress` unchanged.
 | `ConfigurationRequired` | Enabled without a usable destination (for example OneDrive enabled but not connected); held until the configuration changes | Connect OneDrive or choose a destination |
 | `Waiting` | Idle until `nextAttemptAt` | — |
 | `Running` | A cycle is in progress | Poll |
-| `Backoff` | A transient failure (`Network`, `Throttled`, `Server`, `Unavailable`, `Busy`); retries automatically at `nextAttemptAt`, never earlier than a provider Retry-After | Wait |
+| `Backoff` | A transient failure (`Network`, `Throttled`, `Server`, `Unavailable`, `Busy`, or an unavailable shared-directory root/namespace); retries automatically at `nextAttemptAt`, never earlier than a provider Retry-After | Wait |
 | `AuthenticationRequired` | Credentials expired or were revoked; held, no background sign-in | Sign in |
-| `InterventionRequired` | A failure retrying cannot fix (permission, quota, integrity, remote rejection…); retried at most hourly, sooner after a configuration or connection change | Fix the cause |
+| `InterventionRequired` | A failure needing attention (permission, quota, integrity, OneDrive identity mismatch, first-time directory initialization…); retried at most hourly, sooner after a configuration or connection change | Fix the cause |
 | `CompletedWithIssues` | The cycle completed but some remote streams are blocked; `lastAttempt.blockedStreams` counts them | Inspect with `sync status` |
 | `Faulted` | The scheduler stopped unexpectedly; local imports and queries continue | Restart `serve` |
 | `Stopping` | The host is shutting down | — |
@@ -319,9 +320,11 @@ settings file) or `directory-not-configured`; 503 `settings-save-failed` or
   overrides.
 - `Directory` can only be selected when a shared directory is already saved;
   the path is kept but never accepted or returned over HTTP. Configure it with
+  the Windows desktop tray's native picker or run
   `artisanlogbook sync directory enable <PATH>` on that computer. Choosing
   `OneDrive` or no provider keeps the saved path, so the directory can be
-  selected again later without the CLI.
+  selected again later without the CLI. The native picker applies only the path
+  to the running scheduler; unrelated CLI preferences remain pending.
 - `serve --sync`/`--sync-interval` remain authoritative for the running host;
   the saved value is reported in `preferences` and `overrides`.
 - Preferences changed with the CLI while `serve` runs are persisted but not
@@ -395,8 +398,8 @@ prepared publications are kept. It succeeds when already disconnected. 409
 503 `settings-save-failed` (nothing changed), `disconnect-failed` or
 `application-stopping`.
 
-Advanced options stay in the CLI: device-code sign-in, `--full-drive`,
-`--client-id` and directory configuration.
+Advanced options stay in the CLI: device-code sign-in, `--full-drive` and
+`--client-id`. Directory paths are configured locally by the tray or CLI.
 
 ## Local access and security
 

@@ -717,6 +717,8 @@ artisanlogbook sync disable
   mounted filesystem path. The operating system remains responsible for
   mounting the share and providing access; Companion does not collect storage
   credentials.
+- See [shared-folder setup and acceptance](shared-folder.md) for NAS, SMB,
+  mounted-filesystem and external synchronization client examples.
 - `disable` keeps credentials, checkpoints and remote history, and stays in
   effect across restarts, upgrades and later `login`s until `enable`.
 - `sync onedrive run` synchronizes once regardless of these preferences.

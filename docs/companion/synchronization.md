@@ -209,6 +209,9 @@ SHA-256 check before ingestion. Files renamed by an external client as conflict
 copies do not match protocol object names and are ignored; they are never
 treated as alternate valid batches.
 
+See the [shared-folder setup and acceptance guide](shared-folder.md) for
+configuration examples and the current network-filesystem acceptance status.
+
 For a directory replicated asynchronously between computers, initialize it on
 one installation first and allow its namespace marker to replicate before
 connecting another installation. Do not initialize the same empty collection
@@ -309,21 +312,24 @@ drive prefixes and hidden names are rejected before any filesystem access.
 
 - requires an existing root directory;
 - writes each object to a uniquely named temporary file in the target folder
-  (never listed as a batch), flushes it to disk, then publishes it with a
-  non-overwriting rename (`File.Move(..., overwrite: false)`);
+  (never listed as a batch), flushes it to disk, then publishes it with an
+  operating-system atomic no-replace operation;
 - removes the temporary file after failure or cancellation;
 - does not list or follow symbolic links or other reparse points, and rejects
   opening one;
 - maps missing roots, permission failures and I/O errors to "storage
   unavailable" without exposing payload contents.
 
-**Atomicity assumption:** a same-directory, non-replacing rename on a local
-filesystem (NTFS, ext4, APFS) publishes a complete file or nothing. Network
-shares, FAT volumes and cloud-sync folders such as a OneDrive desktop folder may
-provide weaker guarantees, such as partially uploaded files appearing or
-conflicting copies being created. Length and digest checks detect, but cannot
-prevent, such artifacts. These assumptions do not carry over to cloud
-providers; the Graph provider below does not use a synchronized folder.
+**Atomicity requirement:** publication must create a complete object without
+replacing an existing one. The adapter uses platform no-replace primitives,
+with an exclusive-link fallback on Unix where the atomic rename primitive is
+unavailable; it rejects a filesystem that supports neither rather than risk
+overwriting an object. C08 verifies length and digest before ingestion, so
+partial or altered canonical objects cannot advance a cursor. Local automated
+tests do not establish the same semantics on SMB/NFS implementations, NAS
+devices, mapped drives or cloud-backed folders. These targets require the
+real-filesystem acceptance checks in the [shared-folder guide](shared-folder.md).
+The Microsoft Graph provider below does not use a synchronized folder.
 
 ## Security
 
@@ -405,10 +411,12 @@ artisanlogbook serve --sync-interval 120               # this run only: another 
 | Target batch size | 8 MiB (the C08 default) | 1–1024 MiB |
 
 The Companion web application's Settings page has a separate Synchronization
-card. It edits the full preference set with the latest settings revision, keeps
-`null` distinct from explicit off, and only offers a shared directory already
-configured through the CLI; directory paths are never entered or displayed in
-the browser. Status reads do not authenticate or contact the destination.
+card. It edits the full preference set with the latest settings revision and
+offers Disabled, OneDrive and Shared folder choices while keeping an unset
+preference distinct from an explicit disable in stored settings. A folder is
+selected through the Windows tray's native picker or configured through the
+CLI on headless installations; directory paths are never entered or displayed
+in the browser. Status reads do not authenticate or contact the destination.
 OneDrive sign-in is an explicit browser action on the Companion host, and
 disconnect requires confirmation.
 
@@ -670,8 +678,9 @@ exists.
 - One automatic destination per installation. Preferences changed through the
   HTTP API apply immediately; CLI preference changes become effective after a
   restart or a successful HTTP preference update.
-- The HTTP API cannot configure a shared directory path; use the CLI. API
-  preference changes keep a saved path while another provider is selected.
+- The HTTP API cannot configure a shared directory path; choose one through the
+  desktop tray or use the CLI. API preference changes keep a saved path while
+  another provider is selected.
 - Synchronization status and controls are available through the CLI, the
   [HTTP API](api.md#synchronization), and the Companion web Settings page.
   The [Windows tray](desktop.md) also shows synchronization status and submits

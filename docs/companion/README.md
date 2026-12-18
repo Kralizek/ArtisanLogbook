@@ -14,6 +14,7 @@ long-running local application through `serve` or the Windows tray app.
 - [CLI and configuration reference](cli.md) — initialization, database paths, importing, status, discovery and exit codes.
 - [History exchange format](history-exchange.md) — offline transfer, wire contract and compatibility limits.
 - [Incremental synchronization](synchronization.md) — C08 shared-directory protocol, identities, checkpoints, recovery and security.
+- [Shared-folder setup and acceptance](shared-folder.md) — desktop and CLI setup, OS-managed mounts, external sync clients and verified/unverified targets.
 - [OneDrive synchronization](onedrive.md) — C05 Microsoft Graph provider: app registration, sign-in, token storage, limits and live acceptance.
 
 ## Technical reference
