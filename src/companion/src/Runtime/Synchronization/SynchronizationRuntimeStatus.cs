@@ -51,6 +51,7 @@ public enum SynchronizationProblem
     QuotaExceeded,
     RootUnavailable,
     NamespaceUnavailable,
+    InitializationRequired,
     Integrity,
     ConfigurationChanged,
 

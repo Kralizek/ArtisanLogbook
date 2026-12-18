@@ -42,7 +42,7 @@ public sealed class OneDriveRunSettings : SyncRunSettings
 public sealed class DirectoryRunSettings : SyncRunSettings
 {
     [CommandArgument(0, "<PATH>")]
-    [Description("Trusted shared synchronization directory (relative to the working directory). It must already exist.")]
+    [Description("Trusted shared synchronization directory (relative to the working directory). Confirm it is mounted and available before first initialization.")]
     public string Path { get; init; } = "";
 
     public override ValidationResult Validate() =>
@@ -296,7 +296,7 @@ public sealed class OneDriveEnableSettings : SyncEnableSettings;
 public sealed class DirectoryEnableSettings : SyncEnableSettings
 {
     [CommandArgument(0, "<PATH>")]
-    [Description("Existing trusted shared synchronization directory (relative to the working directory).")]
+    [Description("Trusted shared synchronization directory (relative to the working directory); may be temporarily unavailable.")]
     public string Path { get; init; } = "";
 
     public override ValidationResult Validate() =>
@@ -350,8 +350,6 @@ public sealed class DirectoryEnableCommand(ApplicationPaths paths, CompanionSett
     public override int Execute(CommandContext context, DirectoryEnableSettings settings)
     {
         string directory = System.IO.Path.TrimEndingDirectorySeparator(paths.ResolveSource(settings.Path));
-        if (!Directory.Exists(directory))
-            throw new IOException($"The shared synchronization directory {directory} does not exist. Create it first.");
         SynchronizationLocations.ValidateDirectory(paths, SynchronizationLocations.ValidateDatabase(paths, paths.ResolveDatabase(null)),
             directory);
         return AutomaticSync.Enable(console, settingsStore, settings, SynchronizationProvider.Directory, directory,

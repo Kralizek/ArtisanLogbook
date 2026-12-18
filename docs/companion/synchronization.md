@@ -369,7 +369,12 @@ configuration, lifecycle, admission and operational status. Each cycle is one
 checkpoints, the prepared outbox and conflict handling are unchanged C08
 behavior. The worker never reinitializes a namespace, rotates identities
 outside the existing recovery rules, discards prepared publications or repairs
-remote history.
+remote history. For directory destinations, it also never creates the first
+marker at an unbound location: an apparently empty directory may be an
+unmounted share's underlying mountpoint. It can join an existing marker.
+Before first initialization, confirm the intended destination is mounted and
+available, stop `serve`, run `sync directory run <PATH>`, and restart `serve`.
+If an existing marker arrives through replication instead, a later retry joins it.
 
 ### Configuration
 
@@ -488,12 +493,13 @@ through `StorageUnavailableException`. Human-readable messages are not parsed.
 | Disabled | `Disabled` | No remote activity |
 | No destination, no OneDrive connection, unreadable connection | `ConfigurationRequired` | Waits; checks the configuration every 30 seconds |
 | Silent token acquisition fails (expired, revoked, interaction required) | `AuthenticationRequired` | No browser, device code, account switch or escalation. Resumes after `artisanlogbook sync onedrive login` |
-| Network, server errors, temporarily unavailable location, busy state lock | `Backoff` | Exponential backoff from 30 seconds to 30 minutes |
+| Network, server errors, temporarily unavailable location, missing shared-directory root or namespace, busy state lock | `Backoff` | Exponential backoff from 30 seconds to 30 minutes |
 | Throttling, or a retryable server error that carries `Retry-After` | `Backoff` | The same backoff, but never shorter than the provider's required delay, even beyond the 30-minute cap |
-| Permission denied, quota exceeded, location missing or replaced | `InterventionRequired` | Retries once an hour, or sooner after a configuration change |
+| Permission denied, quota exceeded, OneDrive root or namespace missing or replaced | `InterventionRequired` | Retries once an hour, or sooner after a configuration change; a changed OneDrive identity requires sign-out and sign-in |
 | Request rejected as invalid (for example a non-retryable `400`) | `InterventionRequired` (`request-rejected`) | Not repeated by import triggers; retries once an hour, or sooner after a connection change. Run `sync onedrive diagnose` and report it |
 | Unexpected failure of the worker itself (outside a cycle) | `Faulted` | Synchronization stops until `serve` restarts; see below |
-| Namespace marker missing at a known location | `InterventionRequired` | Never reinitialized automatically; run `sync ... run --reinitialize` manually only after checking the location (see the [CLI](cli.md#synchronization)) |
+| No marker at an unbound directory | `InterventionRequired` (`InitializationRequired`) | Never initialized automatically; confirm the destination is mounted, stop `serve` and run `sync directory run <PATH>`, or wait for the existing marker to appear |
+| Namespace marker missing at a known location | `Backoff` for shared directory; `InterventionRequired` for OneDrive | Never reinitialized automatically; run `sync ... run --reinitialize` manually only after checking the location (see the [CLI](cli.md#synchronization)) |
 | Conflicts, rejected or incomplete batches | `CompletedWithIssues` | C08 semantics: the stream is blocked, the rest continues |
 | Shutdown | `Stopping` | Remote requests are cancelled; durable progress is kept |
 
@@ -639,7 +645,11 @@ craft payloads, account identifiers or local paths.
 The worker starts after the host has started. On shutdown it stops accepting
 triggers, cancels waits and remote requests cooperatively, and releases its
 admission lease. It completes before Runtime disposes the `HistoryStore`, and
-it never disposes the store itself. After an interruption the next cycle
+it never disposes the store itself. If a storage call does not respond before
+the shutdown deadline, the host reports failure and retains its services and
+data-directory lease while the process remains alive, until the operation
+exits and cleanup completes. It does not claim that cancellation can interrupt
+an OS filesystem call. After an interruption the next cycle
 resumes from C08's checkpoints and prepared outbox; no new durable state
 exists.
 

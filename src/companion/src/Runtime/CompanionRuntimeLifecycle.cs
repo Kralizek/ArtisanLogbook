@@ -132,6 +132,7 @@ internal sealed class CompanionRuntimeLifecycle(
         BeginStopping();
         try
         {
+            await services.GetRequiredService<SynchronizationWorker>().Completion.WaitAsync(cancellationToken).ConfigureAwait(false);
             Task disposal = _store?.DisposeAsync().AsTask() ?? Task.CompletedTask;
             Task applicationStateDisposal = _applicationStateStore?.DisposeAsync().AsTask() ?? Task.CompletedTask;
             await Task.WhenAll(disposal, applicationStateDisposal, admission.DrainAsync(cancellationToken)).ConfigureAwait(false);

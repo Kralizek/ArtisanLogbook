@@ -66,6 +66,11 @@ internal sealed class SynchronizationWorker(
     /// <summary>True once the host is stopping; configuration changes are no longer accepted.</summary>
     public bool Stopping => _stopping.IsCancellationRequested;
 
+    internal Task Completion
+    {
+        get { lock (_gate) return _loop; }
+    }
+
     public Task StartAsync(CancellationToken cancellationToken)
     {
         string? connection = destinations.ConnectionIdentity();
@@ -552,10 +557,13 @@ internal sealed class SynchronizationWorker(
             SyncSummary summary = await new SynchronizationService(services.GetRequiredService<Store>(), destination.Storage,
                 destination.Location, paths.SynchronizationDirectory, new SynchronizationOptions
                 {
-                    TargetBatchBytes = settings.TargetBatchMebibytes * 1024L * 1024L
+                    TargetBatchBytes = settings.TargetBatchMebibytes * 1024L * 1024L,
+                    InitializeStorage = settings.Provider != SynchronizationProvider.Directory
                 }).SynchronizeAsync(held, token).ConfigureAwait(false);
             return summary.Outcome == SyncOutcome.StorageUnavailable
-                ? new(ProblemOf(summary.Failure?.Kind), summary.Failure?.RetryAfter, summary.Error, summary)
+                ? new(ProblemOf(summary.Failure?.Kind), summary.Failure?.RetryAfter, summary.Error, summary,
+                    Permanent: settings.Provider == SynchronizationProvider.OneDrive
+                        && summary.Failure?.Kind is SyncFailureKind.RootUnavailable or SyncFailureKind.NamespaceUnavailable)
                 : new(SynchronizationProblem.None, null, null, summary);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -654,7 +662,8 @@ internal sealed class SynchronizationWorker(
 
     private static bool IsTransient(Attempt attempt) => !attempt.Permanent && attempt.Problem is SynchronizationProblem.Network
         or SynchronizationProblem.Throttled or SynchronizationProblem.Server or SynchronizationProblem.Unavailable
-        or SynchronizationProblem.ConfigurationChanged or SynchronizationProblem.Busy or SynchronizationProblem.Unexpected;
+        or SynchronizationProblem.ConfigurationChanged or SynchronizationProblem.Busy or SynchronizationProblem.Unexpected
+        or SynchronizationProblem.RootUnavailable or SynchronizationProblem.NamespaceUnavailable;
 
     private static SynchronizationProblem ProblemOf(SyncFailureKind? kind) => kind switch
     {
@@ -668,6 +677,7 @@ internal sealed class SynchronizationWorker(
         SyncFailureKind.Integrity => SynchronizationProblem.Integrity,
         SyncFailureKind.ConfigurationChanged => SynchronizationProblem.ConfigurationChanged,
         SyncFailureKind.NamespaceUnavailable => SynchronizationProblem.NamespaceUnavailable,
+        SyncFailureKind.InitializationRequired => SynchronizationProblem.InitializationRequired,
         SyncFailureKind.Rejected => SynchronizationProblem.RequestRejected,
         _ => SynchronizationProblem.Unavailable
     };
@@ -724,12 +734,21 @@ internal sealed class SynchronizationWorker(
             "the synchronization location refused access. Check its permissions; the next attempt is in an hour.",
         SynchronizationProblem.QuotaExceeded =>
             "the synchronization location is full. Free space; the next attempt is in an hour.",
+        SynchronizationProblem.RootUnavailable when attempt.Permanent =>
+            "the OneDrive location is unavailable or no longer matches the connected account. Check the connection " +
+            "and sign out and sign in again if the location has changed; the next attempt is in an hour.",
         SynchronizationProblem.RootUnavailable =>
-            "the synchronization location is missing or differs from the connected one. Check that it is available; " +
-            "the next attempt is in an hour, or restart serve.",
+            "the synchronization location is missing or unavailable. Check that it is mounted; automatic synchronization " +
+            "will retry using bounded backoff.",
+        SynchronizationProblem.NamespaceUnavailable when attempt.Permanent =>
+            "the previously used OneDrive location has no namespace marker. Check the connection and location before " +
+            "reinitializing; the next attempt is in an hour.",
         SynchronizationProblem.NamespaceUnavailable =>
-            "the previously used location has no namespace marker; it may be unmounted or still syncing. It is never " +
-            "reinitialized automatically; see docs/companion/synchronization.md.",
+            "the previously used location has no namespace marker; it may be unmounted or still syncing. Automatic " +
+            "synchronization will retry using bounded backoff and never reinitialize it; see docs/companion/synchronization.md.",
+        SynchronizationProblem.InitializationRequired =>
+            "the shared directory has no namespace marker. Confirm the intended destination is mounted, stop serve, " +
+            "then run 'artisanlogbook sync directory run <PATH>' to initialize it.",
         SynchronizationProblem.Integrity =>
             "stored synchronization content failed integrity verification. See 'artisanlogbook sync status'.",
         SynchronizationProblem.RemoteRejected => "the location is not a supported synchronization location.",
@@ -748,6 +767,7 @@ internal sealed class SynchronizationWorker(
         SynchronizationProblem.QuotaExceeded => "quota-exceeded",
         SynchronizationProblem.RootUnavailable => "root-unavailable",
         SynchronizationProblem.NamespaceUnavailable => "namespace-unavailable",
+        SynchronizationProblem.InitializationRequired => "initialization-required",
         SynchronizationProblem.RemoteRejected => "remote-rejected",
         SynchronizationProblem.RequestRejected => "request-rejected",
         SynchronizationProblem.ConfigurationChanged => "configuration-changed",

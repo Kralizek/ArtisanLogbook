@@ -1660,7 +1660,7 @@ components:
           type: string
           nullable: true
           enum: [ConfigurationRequired, AuthenticationRequired, Network, Throttled, Server, Unavailable,
-            PermissionDenied, QuotaExceeded, RootUnavailable, NamespaceUnavailable, Integrity, ConfigurationChanged,
+            PermissionDenied, QuotaExceeded, RootUnavailable, NamespaceUnavailable, InitializationRequired, Integrity, ConfigurationChanged,
             Busy, RemoteRejected, RequestRejected, Unexpected]
           description: Structured cause of the current problem; null when there is none.
         enabled:

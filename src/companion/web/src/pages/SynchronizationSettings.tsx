@@ -108,6 +108,8 @@ function problemLabel(status: SynchronizationStatus): string | undefined {
     QuotaExceeded: "Storage quota exceeded",
     RootUnavailable: "Shared directory is unavailable",
     NamespaceUnavailable: "Synchronization namespace is unavailable",
+    InitializationRequired:
+      "Confirm the shared destination is mounted, stop the Companion, then run artisanlogbook sync directory run <PATH> to initialize it.",
     Integrity: "Synchronization data needs attention",
     ConfigurationChanged: "Configuration changed during a cycle",
     Busy: "Another synchronization operation is active",

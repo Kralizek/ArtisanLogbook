@@ -298,11 +298,18 @@ Transactional writes retain C03's serialization, commit, and cancellation rollba
 behavior. Failed startup also disposes acquired resources. Forced termination
 cannot guarantee graceful disposal; DuckDB's WAL/transaction guarantees still apply.
 
-DuckDB's native process-level file lock is authoritative: no ownership file,
-database/WAL deletion, IPC, or HTTP forwarding is used. A second `serve`, or a
-manual `import`/`status` in another process, fails clearly while the writer owns
-the selected database. Stop serve and retry. Different databases are independent,
-although each host must use an available port.
+If a synchronization operation cannot stop before the deadline, shutdown reports
+failure. While the process remains alive, the host and its data-directory lease
+are retained until that operation and admitted work finish; a new host cannot
+take ownership during that time. A failed deferred cleanup retains the lease
+until process exit. Terminating the process does not guarantee graceful cleanup.
+
+The desktop shell and `serve` use a local data-directory ownership file;
+DuckDB's native process-level lock separately protects the database. Neither
+lock requires deleting database/WAL files, IPC, or HTTP forwarding. A second
+host, or a manual `import`/`status` in another process, fails clearly while the
+relevant ownership is held. Different data directories and databases are
+independent, although each host must use an available port.
 
 ## Installation and SavedVariables discovery
 
@@ -558,8 +565,11 @@ an upgrade without changing its meaning.
 
 The directory given to `sync directory run` must already exist. Use the same
 directory on every computer, for example a mounted local or network folder.
-Relative paths resolve against the working directory. Stop `serve` (or any
-other DuckDB writer) first.
+Before the first run, personally confirm that the intended destination is
+mounted and available: an empty mountpoint can exist even when the share is
+absent. The manual run initializes an unbound directory without an extra
+option, or joins an existing marker. Relative paths resolve against the working
+directory. Stop `serve` (or any other DuckDB writer) first.
 
 Deprecated: `sync --directory <PATH>` (also `--directory=<PATH>`) still runs
 `sync directory run <PATH>` with the same options and the same location and
@@ -694,8 +704,19 @@ artisanlogbook sync disable
 - `enable` and `disable` only save preferences in the settings file; they do
   not contact the destination. Enabling another provider replaces the previous
   destination. `sync onedrive enable` re-enables after `disable` and warns
-  when not connected yet. `sync directory enable` requires an existing
-  directory outside the data directory, like `sync directory run`.
+  when not connected yet. `sync directory enable` saves a trusted path outside
+  the data directory without contacting or creating it; the path may be
+  temporarily unavailable, such as a disconnected network share. Automatic
+  synchronization retries storage unavailability with bounded backoff and
+  resumes when the share returns. It joins an existing marker, but never
+  initializes an unbound directory without one. For first initialization,
+  confirm the destination is mounted, stop `serve`, and run
+  `sync directory run <PATH>`; then restart `serve`. If the marker appears
+  through replication instead, automatic synchronization can join it on retry.
+- `PATH` may be a local directory, Windows UNC path or mapped drive, or a
+  mounted filesystem path. The operating system remains responsible for
+  mounting the share and providing access; Companion does not collect storage
+  credentials.
 - `disable` keeps credentials, checkpoints and remote history, and stays in
   effect across restarts, upgrades and later `login`s until `enable`.
 - `sync onedrive run` synchronizes once regardless of these preferences.

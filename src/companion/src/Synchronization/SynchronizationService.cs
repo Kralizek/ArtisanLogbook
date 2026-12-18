@@ -141,7 +141,7 @@ public sealed class SynchronizationService
         private int _conflicts;
         private int _gaps;
         private int _incomplete;
-        private bool _namespaceMissing;
+        private SyncFailureKind? _namespaceFailure;
 
         public async Task<SyncSummary> RunAsync()
         {
@@ -180,7 +180,7 @@ public sealed class SynchronizationService
         }
 
         private SyncFailure Failure(StorageUnavailableException exception) => new(
-            _namespaceMissing ? SyncFailureKind.NamespaceUnavailable : exception.Kind switch
+            _namespaceFailure ?? (exception.Kind switch
             {
                 StorageFailureKind.Network => SyncFailureKind.Network,
                 StorageFailureKind.Throttled => SyncFailureKind.Throttled,
@@ -193,7 +193,7 @@ public sealed class SynchronizationService
                 StorageFailureKind.ConfigurationChanged => SyncFailureKind.ConfigurationChanged,
                 StorageFailureKind.Rejected => SyncFailureKind.Rejected,
                 _ => SyncFailureKind.Unavailable
-            },
+            }),
             exception.RetryAfter);
 
         private SyncSummary Summary(SyncOutcome outcome, string? error, long localRevision, SyncFailure? failure = null)
@@ -246,10 +246,17 @@ public sealed class SynchronizationService
             {
                 if (bound is not null && !_options.ReinitializeStorage)
                 {
-                    _namespaceMissing = true;
+                    _namespaceFailure = SyncFailureKind.NamespaceUnavailable;
                     throw new StorageUnavailableException(
                         "The synchronization directory was used before but its namespace marker is missing; it may be " +
                         "unmounted or still syncing. Retry later, or reinitialize it explicitly if it was reset.");
+                }
+                if (bound is null && !_options.InitializeStorage)
+                {
+                    _namespaceFailure = SyncFailureKind.InitializationRequired;
+                    throw new StorageUnavailableException(
+                        "The unbound synchronization directory has no namespace marker. Confirm the intended destination " +
+                        "is mounted and available, then stop serve and run 'sync directory run <PATH>' to initialize it.");
                 }
                 using MemoryStream marker = new(SyncProtocol.EncodeMarker(Guid.NewGuid()));
                 await _storage.PublishIfAbsentAsync(SyncProtocol.MarkerKey, marker, token).ConfigureAwait(false);
