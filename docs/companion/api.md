@@ -276,7 +276,7 @@ curl -si -X POST $BASE/api/v1/synchronization/run \
 | `enabled`, `provider`, `source` | Effective configuration and where it came from: `Invocation` (`serve` options), `Saved`, `OneDriveConnection` (no explicit choice and a connection exists) or `Default` |
 | `intervalSeconds`, `targetBatchMebibytes` | Effective interval and batch target |
 | `preferences` | Persisted preferences (`enabled` null means no explicit choice), read from the same settings snapshot as `revision`; null when none were saved or settings cannot be read. They can differ from the effective values (see below) |
-| `directoryConfigured` | Whether a shared-directory path is saved; does not expose the path or test accessibility |
+| `directoryConfigured` | True when the readable settings snapshot contains a shared-directory path; false if none is present or settings cannot be read. Does not expose the path or test accessibility |
 | `overrides` | `enabled`/`intervalSeconds` are true when a `serve` option overrides the saved value |
 | `revision` | Opaque settings revision required by PUT; null when settings cannot be read |
 | `configurationGeneration` | Increases whenever the running configuration changes |

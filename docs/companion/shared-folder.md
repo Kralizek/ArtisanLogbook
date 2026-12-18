@@ -19,7 +19,18 @@ select the folder. This saves the path but does not start synchronization.
 Then open **Settings → Synchronization**, choose **Shared folder**, and save.
 The settings page never receives or displays the selected path.
 
-For headless installations, use the CLI:
+Before the first use of an empty directory, confirm that the intended
+destination really is mounted and available, stop the desktop Companion or
+`serve`, then initialize it deliberately:
+
+```sh
+artisanlogbook sync directory run /mnt/nas/artisan-logbook
+```
+
+An unmounted share can leave an empty local mountpoint, so automatic cycles
+never create the first marker at an unbound folder. They can join an existing
+marker once it appears. For headless installations, configure automatic
+synchronization with the CLI:
 
 ```sh
 artisanlogbook sync directory enable /mnt/nas/artisan-logbook
@@ -67,8 +78,9 @@ For an external synchronization application:
 1. Create a dedicated, empty folder and configure the external client to
    replicate it between the computers. Verify that the client itself is
    connected and has write access.
-2. Configure and synchronize **one** Companion installation first. Wait until
-   the namespace marker has replicated before connecting another installation.
+2. Confirm the intended destination is available and initialize **one**
+   Companion installation first using the manual command above. Wait until the
+   namespace marker has replicated before connecting another installation.
    Do not initialize the same empty remote folder concurrently from multiple
    computers; external sync clients need not provide atomic create-if-absent
    behavior.
@@ -102,6 +114,7 @@ configuration or external synchronization product.
 | Delayed, missing, out-of-order or corrupt batches | `MissingRemoteBatchIsDetectedAndNotSkipped`; `DescriptorWithoutPayloadWaitsWithoutAdvancing`; `CorruptedArchiveIsRejectedWithoutTouchingHistoryAndRetriedAfterRepair` ([synchronization tests](../../src/companion/tests/Synchronization/SynchronizationTests.cs)) | External-client replication ordering untested |
 | Conflict copies and duplicate observations | `LocalDirectoryListingIgnoresExternalConflictCopies`; `ThreeIndependentDevicesConvergeAndThenReplayIsANoOp` ([synchronization tests](../../src/companion/tests/Synchronization/SynchronizationTests.cs)) | External-client conflict-copy behavior untested |
 | Disconnected root, missing marker, local imports and recovery | `UnavailableDirectoryAndMissingNamespaceAreRetriedWithoutReinitializing`; `OfflineDeviceKeepsRecordingAndPublishesWhenStorageReturns` ([automatic synchronization tests](../../src/companion/tests/Cli/AutomaticSynchronizationTests.cs), [protocol tests](../../src/companion/tests/Synchronization/SynchronizationTests.cs)) | Real share disconnect/remount untested |
+| Storage operation ignoring cancellation | `StalledStorageRetainsSynchronizationLockThroughShutdownTimeout` uses a gated fake HTTP transport, checks local imports/queries, a failed shutdown deadline and retention of the synchronization lock while the host remains alive ([automatic synchronization tests](../../src/companion/tests/Cli/AutomaticSynchronizationTests.cs)) | Does not simulate an OS filesystem syscall or prove entry-point/host ownership is retained after a timeout; real network filesystem behavior remains untested |
 | Destination switching, namespace isolation and repeated no-op cycles | `ProviderDeadlinesFollowTheirDestinationAcrossSwitchesAndDisabling`; `SigningInOrOutNeverChangesAChosenDirectory`; `TheExistingDirectoryProviderStillSynchronizesAlongsideOneDrive`; `ThreeIndependentDevicesConvergeAndThenReplayIsANoOp` ([API tests](../../src/companion/tests/Cli/SynchronizationApiTests.cs), [worker tests](../../src/companion/tests/Cli/AutomaticSynchronizationTests.cs), [provider tests](../../src/companion/tests/Synchronization/OneDrive/OneDriveSynchronizationTests.cs), [protocol tests](../../src/companion/tests/Synchronization/SynchronizationTests.cs)) | Live OneDrive-account switching is not part of this shared-folder acceptance |
 | Real SMB share, mapped Windows drive, mounted SMB/NFS, NAS, Dropbox, Icedrive, OneDrive sync client or Syncthing | Not simulated by local tests | **Not run; pending dedicated-environment acceptance** |
 
