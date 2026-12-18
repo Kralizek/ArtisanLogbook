@@ -246,31 +246,40 @@ public sealed partial class AutomaticSynchronizationTests
 
         await using WebApplication app = Host(a, Environment(a, () => new HttpClient(gate, disposeHandler: false)));
         await app.StartAsync();
-        gate.Block = false;
-        Assert.That((await CycleAsync(app)).LastSummary!.PublishedBatches, Is.EqualTo(1));
-        await app.Services.GetRequiredService<CompanionRuntimeImports>()
-            .ImportSavedVariablesAsync(CompanionCommandAppTests.Snapshot(1, null, 1));
-        gate.Block = true;
-        SynchronizationRuntimeSnapshot waiting = await Status(app).WaitForAsync(
-            snapshot => snapshot.NextAttemptAt < _clock.Now + Interval, _timeout.Token);
-        _clock.AdvanceTo(waiting.NextAttemptAt!.Value);
-        await gate.Entered.Task.WaitAsync(_timeout.Token);
+        try
+        {
+            gate.Block = false;
+            Assert.That((await CycleAsync(app)).LastSummary!.PublishedBatches, Is.EqualTo(1));
+            await app.Services.GetRequiredService<CompanionRuntimeImports>()
+                .ImportSavedVariablesAsync(CompanionCommandAppTests.Snapshot(1, null, 1));
+            gate.Block = true;
+            SynchronizationRuntimeSnapshot waiting = await Status(app).WaitForAsync(
+                snapshot => snapshot.NextAttemptAt < _clock.Now + Interval, _timeout.Token);
+            _clock.AdvanceTo(waiting.NextAttemptAt!.Value);
+            await gate.Entered.Task.WaitAsync(_timeout.Token);
 
-        SynchronizationManagement management = app.Services.GetRequiredService<SynchronizationManagement>();
-        Assert.That(Status(app).Current.State, Is.EqualTo(SynchronizationState.Running));
-        Assert.That(management.RequiresSharedDirectoryReplacementConfirmation(selectedDirectory), Is.False);
-        Assert.That(management.ConfigureSharedDirectory(selectedDirectory, confirmedActiveReplacement: false, _timeout.Token),
-            Is.False);
-        Assert.That((Status(app).Current.State, Status(app).Current.Provider), Is.EqualTo(
-            (SynchronizationState.Running, SynchronizationProvider.OneDrive)));
-        Assert.That(gate.Canceled, Is.False, "Changing an inactive folder preference does not supersede OneDrive publication.");
-        Assert.That(Saved(a)?.Directory, Is.EqualTo(selectedDirectory));
-        Assert.That(Directory.EnumerateFileSystemEntries(selectedDirectory), Is.Empty);
+            SynchronizationManagement management = app.Services.GetRequiredService<SynchronizationManagement>();
+            Assert.That(Status(app).Current.State, Is.EqualTo(SynchronizationState.Running));
+            Assert.That(management.RequiresSharedDirectoryReplacementConfirmation(selectedDirectory), Is.False);
+            Assert.That(management.ConfigureSharedDirectory(selectedDirectory, confirmedActiveReplacement: false, _timeout.Token),
+                Is.False);
+            Assert.That((Status(app).Current.State, Status(app).Current.Provider), Is.EqualTo(
+                (SynchronizationState.Running, SynchronizationProvider.OneDrive)));
+            Assert.That(gate.Canceled, Is.False, "Changing an inactive folder preference does not supersede OneDrive publication.");
+            Assert.That(Saved(a)?.Directory, Is.EqualTo(selectedDirectory));
+            Assert.That(Directory.EnumerateFileSystemEntries(selectedDirectory), Is.Empty);
 
-        using HttpClient http = Api(app);
-        (HttpStatusCode code, string body, _) = await Send(http, HttpMethod.Get, StatusPath);
-        Assert.That(code, Is.EqualTo(HttpStatusCode.OK));
-        Assert.That(body, Does.Not.Contain(selectedDirectory).And.Not.Contain("\"directory\""));
+            using HttpClient http = Api(app);
+            (HttpStatusCode code, string body, _) = await Send(http, HttpMethod.Get, StatusPath);
+            Assert.That(code, Is.EqualTo(HttpStatusCode.OK));
+            Assert.That(body, Does.Not.Contain(selectedDirectory).And.Not.Contain("\"directory\""));
+        }
+        finally
+        {
+            await app.StopAsync();
+        }
+        Assert.That(gate.Canceled, Is.True);
+        Assert.That(Locked(a), Is.False);
     }
 
     [Test]
