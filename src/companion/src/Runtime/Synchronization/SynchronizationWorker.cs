@@ -555,7 +555,9 @@ internal sealed class SynchronizationWorker(
                     TargetBatchBytes = settings.TargetBatchMebibytes * 1024L * 1024L
                 }).SynchronizeAsync(held, token).ConfigureAwait(false);
             return summary.Outcome == SyncOutcome.StorageUnavailable
-                ? new(ProblemOf(summary.Failure?.Kind), summary.Failure?.RetryAfter, summary.Error, summary)
+                ? new(ProblemOf(summary.Failure?.Kind), summary.Failure?.RetryAfter, summary.Error, summary,
+                    Permanent: settings.Provider == SynchronizationProvider.OneDrive
+                        && summary.Failure?.Kind is SyncFailureKind.RootUnavailable or SyncFailureKind.NamespaceUnavailable)
                 : new(SynchronizationProblem.None, null, null, summary);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -725,9 +727,15 @@ internal sealed class SynchronizationWorker(
             "the synchronization location refused access. Check its permissions; the next attempt is in an hour.",
         SynchronizationProblem.QuotaExceeded =>
             "the synchronization location is full. Free space; the next attempt is in an hour.",
+        SynchronizationProblem.RootUnavailable when attempt.Permanent =>
+            "the OneDrive location is unavailable or no longer matches the connected account. Check the connection " +
+            "and sign out and sign in again if the location has changed; the next attempt is in an hour.",
         SynchronizationProblem.RootUnavailable =>
             "the synchronization location is missing or unavailable. Check that it is mounted; automatic synchronization " +
             "will retry using bounded backoff.",
+        SynchronizationProblem.NamespaceUnavailable when attempt.Permanent =>
+            "the previously used OneDrive location has no namespace marker. Check the connection and location before " +
+            "reinitializing; the next attempt is in an hour.",
         SynchronizationProblem.NamespaceUnavailable =>
             "the previously used location has no namespace marker; it may be unmounted or still syncing. Automatic " +
             "synchronization will retry using bounded backoff and never reinitialize it; see docs/companion/synchronization.md.",

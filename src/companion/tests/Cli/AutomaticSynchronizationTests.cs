@@ -598,6 +598,25 @@ public sealed partial class AutomaticSynchronizationTests
     }
 
     [Test]
+    public async Task ReplacedOneDriveAppFolderRequiresInterventionWithoutWritingToTheReplacement()
+    {
+        ApplicationPaths a = Installation("a");
+        Seed(a, Craft("a-1"));
+        Assert.That((await Run(a, "sync", "onedrive", "login", "--client-id", _identity.ClientId)).Exit,
+            Is.EqualTo(ExitCodes.Success));
+        _graph.ReplaceAppFolder();
+        string[] before = [.. _graph.Paths()];
+
+        await using WebApplication app = Host(a);
+        await app.StartAsync();
+        SynchronizationRuntimeSnapshot result = await CycleAsync(app);
+        Assert.That((result.State, result.Problem),
+            Is.EqualTo((SynchronizationState.InterventionRequired, SynchronizationProblem.RootUnavailable)));
+        Assert.That(result.NextAttemptAt, Is.EqualTo(result.LastAttemptAt!.Value + TimeSpan.FromHours(1)));
+        Assert.That(_graph.Paths(), Is.EquivalentTo(before));
+    }
+
+    [Test]
     public async Task UnavailableDirectoryAndMissingNamespaceAreRetriedWithoutReinitializing()
     {
         ApplicationPaths a = Installation("a");
@@ -683,6 +702,43 @@ public sealed partial class AutomaticSynchronizationTests
         }
         Assert.That((await Run(b, "sync", "onedrive", "login", "--client-id", _identity.ClientId)).Exit, Is.EqualTo(ExitCodes.Success));
         Assert.That((await Run(b, "sync", "onedrive", "run")).Output, Does.Contain("crafts inserted 3"));
+    }
+
+    [Test]
+    public async Task StalledStorageRetainsSynchronizationLockThroughShutdownTimeout()
+    {
+        ApplicationPaths a = Installation("a");
+        Seed(a, Craft("a-1"));
+        Assert.That((await Run(a, "sync", "onedrive", "login", "--client-id", _identity.ClientId)).Exit,
+            Is.EqualTo(ExitCodes.Success));
+        UncooperativeHandler gate = new(_graph);
+        OneDriveEnvironment gated = Environment(a, () => new HttpClient(gate, disposeHandler: false));
+        await using WebApplication app = Host(a, gated);
+        await app.StartAsync();
+        try
+        {
+            SynchronizationRuntimeSnapshot waiting = await Status(app).WaitForAsync(
+                snapshot => snapshot.NextAttemptAt is not null, _timeout.Token);
+            _clock.AdvanceTo(waiting.NextAttemptAt!.Value);
+            await gate.Entered.Task.WaitAsync(_timeout.Token);
+            Assert.That(Locked(a), Is.True);
+            CompanionImportResult imported = await app.Services.GetRequiredService<CompanionRuntimeImports>()
+                .ImportSavedVariablesAsync(CompanionCommandAppTests.Snapshot(1, null, 1));
+            Assert.That(imported.InsertedCrafts, Is.EqualTo(1));
+            Assert.That(Crafts(app), Has.Length.EqualTo(2));
+
+            using CancellationTokenSource deadline = new(TimeSpan.FromMilliseconds(250));
+            Assert.CatchAsync<Exception>(async () => await app.StopAsync(deadline.Token));
+            Assert.That(Locked(a), Is.True, "Timed-out storage still owns the synchronization lock.");
+            Assert.That(app.Services.GetRequiredService<CompanionApplicationStatus>().Read().LifecycleState,
+                Is.EqualTo(CompanionLifecycleState.Failed));
+        }
+        finally
+        {
+            gate.Release.TrySetResult();
+            while (Locked(a))
+                await Task.Delay(20, _timeout.Token);
+        }
     }
 
     [Test]
@@ -1060,6 +1116,25 @@ public sealed partial class AutomaticSynchronizationTests
                     _canceled = true;
                     throw;
                 }
+
+            }
+            return await _inner.SendAsync(request, cancellationToken);
+        }
+    }
+
+    private sealed class UncooperativeHandler(HttpMessageHandler inner) : HttpMessageHandler
+    {
+        private readonly HttpMessageInvoker _inner = new(inner, disposeHandler: false);
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.Method == HttpMethod.Put)
+            {
+                Entered.TrySetResult();
+                await Release.Task;
+                cancellationToken.ThrowIfCancellationRequested();
             }
             return await _inner.SendAsync(request, cancellationToken);
         }

@@ -488,12 +488,12 @@ through `StorageUnavailableException`. Human-readable messages are not parsed.
 | Disabled | `Disabled` | No remote activity |
 | No destination, no OneDrive connection, unreadable connection | `ConfigurationRequired` | Waits; checks the configuration every 30 seconds |
 | Silent token acquisition fails (expired, revoked, interaction required) | `AuthenticationRequired` | No browser, device code, account switch or escalation. Resumes after `artisanlogbook sync onedrive login` |
-| Network, server errors, temporarily unavailable location, busy state lock | `Backoff` | Exponential backoff from 30 seconds to 30 minutes |
+| Network, server errors, temporarily unavailable location, missing shared-directory root or namespace, busy state lock | `Backoff` | Exponential backoff from 30 seconds to 30 minutes |
 | Throttling, or a retryable server error that carries `Retry-After` | `Backoff` | The same backoff, but never shorter than the provider's required delay, even beyond the 30-minute cap |
-| Permission denied, quota exceeded, location missing or replaced | `InterventionRequired` | Retries once an hour, or sooner after a configuration change |
+| Permission denied, quota exceeded, OneDrive root or namespace missing or replaced | `InterventionRequired` | Retries once an hour, or sooner after a configuration change; a changed OneDrive identity requires sign-out and sign-in |
 | Request rejected as invalid (for example a non-retryable `400`) | `InterventionRequired` (`request-rejected`) | Not repeated by import triggers; retries once an hour, or sooner after a connection change. Run `sync onedrive diagnose` and report it |
 | Unexpected failure of the worker itself (outside a cycle) | `Faulted` | Synchronization stops until `serve` restarts; see below |
-| Namespace marker missing at a known location | `InterventionRequired` | Never reinitialized automatically; run `sync ... run --reinitialize` manually only after checking the location (see the [CLI](cli.md#synchronization)) |
+| Namespace marker missing at a known location | `Backoff` for shared directory; `InterventionRequired` for OneDrive | Never reinitialized automatically; run `sync ... run --reinitialize` manually only after checking the location (see the [CLI](cli.md#synchronization)) |
 | Conflicts, rejected or incomplete batches | `CompletedWithIssues` | C08 semantics: the stream is blocked, the rest continues |
 | Shutdown | `Stopping` | Remote requests are cancelled; durable progress is kept |
 
