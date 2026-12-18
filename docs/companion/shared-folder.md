@@ -15,9 +15,16 @@ does not use the Microsoft Graph provider.
 
 On Windows desktop, first make the folder available to the same Windows user
 running Companion. Open the tray menu, choose **Choose shared folder...**, and
-select the folder. This saves the path but does not start synchronization.
-Then open **Settings → Synchronization**, choose **Shared folder**, and save.
-The settings page never receives or displays the selected path.
+select the folder. When synchronization is disabled or OneDrive is active,
+this saves the path without activating it. Open **Settings → Synchronization**,
+choose **Shared folder**, and save. If Shared folder is already active,
+replacing it requires explicit confirmation and immediately redirects future
+cycles; an in-progress cycle may be superseded. The settings page never
+receives or displays the selected path.
+
+The settings page offers **Set Disabled explicitly**, so a later OneDrive
+connection cannot silently enable synchronization, and **Use connection-derived
+default** to restore the default. Save the preference after either action.
 
 Before the first use of an empty directory, confirm that the intended
 destination really is mounted and available, stop the desktop Companion or

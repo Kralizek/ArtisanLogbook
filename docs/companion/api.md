@@ -272,7 +272,7 @@ curl -si -X POST $BASE/api/v1/synchronization/run \
 | Field | Meaning |
 |---|---|
 | `state` | Current state, see below |
-| `problem` | Structured cause (`ConfigurationRequired`, `AuthenticationRequired`, `Network`, `Throttled`, `Server`, `Unavailable`, `PermissionDenied`, `QuotaExceeded`, `RootUnavailable`, `NamespaceUnavailable`, `Integrity`, `ConfigurationChanged`, `Busy`, `RemoteRejected`, `RequestRejected`, `Unexpected`); null when none |
+| `problem` | Structured cause (`ConfigurationRequired`, `AuthenticationRequired`, `Network`, `Throttled`, `Server`, `Unavailable`, `PermissionDenied`, `QuotaExceeded`, `RootUnavailable`, `NamespaceUnavailable`, `InitializationRequired`, `Integrity`, `ConfigurationChanged`, `Busy`, `RemoteRejected`, `RequestRejected`, `Unexpected`); null when none |
 | `enabled`, `provider`, `source` | Effective configuration and where it came from: `Invocation` (`serve` options), `Saved`, `OneDriveConnection` (no explicit choice and a connection exists) or `Default` |
 | `intervalSeconds`, `targetBatchMebibytes` | Effective interval and batch target |
 | `preferences` | Persisted preferences (`enabled` null means no explicit choice), read from the same settings snapshot as `revision`; null when none were saved or settings cannot be read. They can differ from the effective values (see below) |
@@ -296,9 +296,9 @@ leaves `progress` unchanged.
 | `ConfigurationRequired` | Enabled without a usable destination (for example OneDrive enabled but not connected); held until the configuration changes | Connect OneDrive or choose a destination |
 | `Waiting` | Idle until `nextAttemptAt` | — |
 | `Running` | A cycle is in progress | Poll |
-| `Backoff` | A transient failure (`Network`, `Throttled`, `Server`, `Unavailable`, `Busy`); retries automatically at `nextAttemptAt`, never earlier than a provider Retry-After | Wait |
+| `Backoff` | A transient failure (`Network`, `Throttled`, `Server`, `Unavailable`, `Busy`, or an unavailable shared-directory root/namespace); retries automatically at `nextAttemptAt`, never earlier than a provider Retry-After | Wait |
 | `AuthenticationRequired` | Credentials expired or were revoked; held, no background sign-in | Sign in |
-| `InterventionRequired` | A failure retrying cannot fix (permission, quota, integrity, remote rejection…); retried at most hourly, sooner after a configuration or connection change | Fix the cause |
+| `InterventionRequired` | A failure needing attention (permission, quota, integrity, OneDrive identity mismatch, first-time directory initialization…); retried at most hourly, sooner after a configuration or connection change | Fix the cause |
 | `CompletedWithIssues` | The cycle completed but some remote streams are blocked; `lastAttempt.blockedStreams` counts them | Inspect with `sync status` |
 | `Faulted` | The scheduler stopped unexpectedly; local imports and queries continue | Restart `serve` |
 | `Stopping` | The host is shutting down | — |

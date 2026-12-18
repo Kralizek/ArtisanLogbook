@@ -33,8 +33,11 @@ deadline. Collection and synchronization status are shown separately. The last
 successful attempt is informational, not a claim that history is fully synced.
 Settings, provider choice and OneDrive authentication remain in the browser.
 The native **Choose shared folder** action selects a path locally; it does not
-send the path through the browser or HTTP API. See the
-[shared-folder guide](shared-folder.md) for setup and activation.
+send the path through the browser or HTTP API. If Shared folder is already
+active, replacing it requires confirmation and immediately redirects future
+cycles; an in-flight cycle may be superseded. Otherwise selection configures
+the path without activating it. See the [shared-folder guide](shared-folder.md)
+for setup and first-use initialization.
 
 Restart and Exit ask C10 to stop, then await the host and async disposal. Restart
 is in-process and only starts another host after a successful stop, rereading
