@@ -180,7 +180,12 @@ internal sealed partial class TrayApplication : ApplicationContext
             ShowNewFolderButton = true
         };
         if (picker.ShowDialog() != DialogResult.OK) return;
-        bool confirmReplacement = controls.RequiresSharedDirectoryReplacementConfirmation(picker.SelectedPath);
+        string selectedDirectory = picker.SelectedPath;
+        bool confirmReplacement = false;
+        if (!await RunActionAsync(
+            () => confirmReplacement = controls.RequiresSharedDirectoryReplacementConfirmation(selectedDirectory),
+            "Could not check whether the shared folder is safe to replace."))
+            return;
         if (confirmReplacement && MessageBox.Show(
             "Shared-folder synchronization is enabled. Replacing its destination will redirect future publication and may supersede an in-progress cycle. Previous checkpoints will be retained. Continue?",
             "Replace active synchronization destination?",
@@ -191,10 +196,10 @@ internal sealed partial class TrayApplication : ApplicationContext
 
         bool activeDestination = false;
         await RunActionAsync(() => activeDestination =
-                controls.ConfigureSharedDirectory(picker.SelectedPath, confirmReplacement),
+                controls.ConfigureSharedDirectory(selectedDirectory, confirmReplacement),
             "Could not configure the shared folder.",
             () => Notice(activeDestination && confirmReplacement
-                ? "The active shared-folder destination was replaced. Any in-progress cycle was superseded; previous checkpoints were retained. Companion confirms publication only, not replication by an external sync app."
+                ? "The active shared-folder destination was replaced. Any in-progress cycle may have been superseded; previous checkpoints were retained. Companion confirms publication only, not replication by an external sync app."
                 : activeDestination
                     ? "This shared folder is already the active synchronization destination. Companion confirms publication only, not replication by an external sync app."
                     : "Shared folder configured but not activated. Choose Shared folder in Synchronization settings to use it. If another sync app manages this folder, configure that app separately; Companion cannot confirm its replication.",
@@ -207,18 +212,24 @@ internal sealed partial class TrayApplication : ApplicationContext
         Open(_log.DirectoryPath);
     }, "Could not open the local diagnostic folder.");
 
-    private async Task RunActionAsync(Action action, string failure, Action? success = null)
+    private async Task<bool> RunActionAsync(Action action, string failure, Action? success = null)
     {
         try
         {
             await Task.Run(action);
             if (!_changing && _session is not null) success?.Invoke();
+            return true;
         }
-        catch (SynchronizationRequestException exception) { Notice(exception.Message, MessageBoxIcon.Warning); }
+        catch (SynchronizationRequestException exception)
+        {
+            Notice(exception.Message, MessageBoxIcon.Warning);
+            return false;
+        }
         catch (Exception exception)
         {
             _log.Record(LogLevel.Warning, nameof(TrayApplication), new(2, "TrayActionFailed"), exception);
             Notice($"{failure} ({exception.GetType().Name})", MessageBoxIcon.Error);
+            return false;
         }
     }
 

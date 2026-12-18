@@ -100,6 +100,46 @@ describe("SynchronizationSettings", () => {
     ).toHaveTextContent("sync directory run <PATH>");
   });
 
+  it("explains the OneDrive root identity failure without changing directory guidance", () => {
+    const { rerender } = renderSettings(
+      controller({
+        status: syncStatus({
+          state: "Backoff",
+          problem: "RootUnavailable",
+          enabled: true,
+          provider: "OneDrive",
+        }),
+      }),
+    );
+
+    expect(
+      screen.getByText(
+        /connected OneDrive app folder or sync folder is unavailable or has changed identity/,
+      ),
+    ).toHaveTextContent(
+      /disconnect and reconnect only if you intend to change/,
+    );
+
+    rerender(
+      <MantineProvider env="test">
+        <SynchronizationSettings
+          synchronization={controller({
+            status: syncStatus({
+              state: "Backoff",
+              problem: "RootUnavailable",
+              enabled: true,
+              provider: "Directory",
+            }),
+          })}
+        />
+      </MantineProvider>,
+    );
+
+    expect(
+      screen.getByText("Shared directory is unavailable"),
+    ).toBeInTheDocument();
+  });
+
   it("keeps an unknown backlog distinct from zero and never treats HTTP acceptance as completion", async () => {
     const user = userEvent.setup();
     const requestCycle = vi.fn(async () => true);

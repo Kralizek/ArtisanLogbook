@@ -191,13 +191,19 @@ public sealed partial class AutomaticSynchronizationTests
     {
         ApplicationPaths a = Installation("a");
         Seed(a, Craft("a-1"));
+        (int initializationExit, string initializationOutput) = await Run(a, "sync", "directory", "run", _shared);
+        Assert.That(initializationExit, Is.EqualTo(ExitCodes.Success), initializationOutput);
+        Assert.That(initializationOutput,
+            Does.Contain("Synchronization completed.").And.Contain("Published: 1 batches"));
         EnableDirectory(a);
         string selectedDirectory = Path.Combine(_directory, "selected-folder");
         Directory.CreateDirectory(selectedDirectory);
 
         await using WebApplication app = Host(a);
         await app.StartAsync();
-        await CycleAsync(app);
+        SynchronizationRuntimeSnapshot cycle = await CycleAsync(app);
+        Assert.That(cycle.LastSummary!.PublishedBatches, Is.Zero,
+            "The manual initialization already published the first batch before automatic synchronization was enabled.");
         string checkpoints = Checkpoints(a);
         SynchronizationManagement management = app.Services.GetRequiredService<SynchronizationManagement>();
         SynchronizationRuntimeSnapshot active = Status(app).Current;
