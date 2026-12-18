@@ -1,6 +1,7 @@
 using System.Reactive.Concurrency;
 
 using ArtisanLogbook.ImportService;
+using ArtisanLogbook.RemoteStorage;
 using ArtisanLogbook.Runtime.History;
 
 using Microsoft.AspNetCore.Builder;
@@ -119,6 +120,7 @@ public static class CompanionHostingExtensions
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddSingleton<SynchronizationClock>(provider => new SystemSynchronizationClock(provider.GetRequiredService<TimeProvider>()));
         services.TryAddSingleton(new SynchronizationSchedulePolicy());
+        services.TryAddSingleton<DirectoryStorageFactory>(_ => directory => new LocalDirectoryStorage(directory));
         services.AddSingleton<SynchronizationDestinations>();
         services.AddSingleton<SynchronizationRuntimeStatus>();
         services.AddSingleton<SynchronizationWorker>();

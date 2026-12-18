@@ -55,12 +55,15 @@ internal sealed class SynchronizationDestination(ISyncStorage storage, string lo
     public void Dispose() => resources?.Dispose();
 }
 
+internal delegate ISyncStorage DirectoryStorageFactory(string directory);
+
 /// <summary>
 /// C10 composition of the configured C05 provider for automatic synchronization. Every cycle reloads the persisted
 /// connection and authenticates silently, so credential or connection changes are picked up without a restart.
 /// Callers hold the C08 synchronization state lock, which sign-in and sign-out also hold, while opening and using it.
 /// </summary>
-internal sealed class SynchronizationDestinations(ApplicationPaths paths, OneDriveEnvironment oneDrive)
+internal sealed class SynchronizationDestinations(
+    ApplicationPaths paths, OneDriveEnvironment oneDrive, DirectoryStorageFactory directoryStorage)
 {
     /// <summary>
     /// A fingerprint of the destination configuration outside Companion settings (the OneDrive connection). A change
@@ -136,7 +139,7 @@ internal sealed class SynchronizationDestinations(ApplicationPaths paths, OneDri
         {
             throw new SynchronizationDestinationException(SynchronizationProblem.ConfigurationRequired, exception.Message);
         }
-        return new(new LocalDirectoryStorage(directory), directory);
+        return new(directoryStorage(directory), directory);
     }
 
     private async Task<SynchronizationDestination> OpenOneDriveAsync(EffectiveSynchronizationSettings settings, CancellationToken cancellationToken)

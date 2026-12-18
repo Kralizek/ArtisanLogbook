@@ -5,6 +5,7 @@ using System.Text.Json;
 
 using ArtisanLogbook.Cli;
 using ArtisanLogbook.ImportService;
+using ArtisanLogbook.RemoteStorage;
 using ArtisanLogbook.RemoteStorage.OneDrive;
 using ArtisanLogbook.Runtime;
 using ArtisanLogbook.Synchronization;
@@ -230,6 +231,53 @@ public sealed partial class AutomaticSynchronizationTests
         (HttpStatusCode code, string body, _) = await Send(http, HttpMethod.Get, StatusPath);
         Assert.That(code, Is.EqualTo(HttpStatusCode.OK));
         Assert.That(body, Does.Not.Contain(_shared).And.Not.Contain(selectedDirectory).And.Not.Contain("\"directory\""));
+    }
+
+    [Test]
+    public async Task ReplacingActiveDirectoryDuringPublicationRequiresConfirmation()
+    {
+        ApplicationPaths a = Installation("a");
+        Seed(a, Craft("a-1"));
+        await InitializeSharedAsync();
+        EnableDirectory(a);
+        string selectedDirectory = Path.Combine(_directory, "selected-folder");
+        Directory.CreateDirectory(selectedDirectory);
+        GatedDirectoryPublication gate = new();
+        await using WebApplication app = Host(a, configure: services =>
+            services.AddSingleton<DirectoryStorageFactory>(_ => directory => new GatedDirectoryStorage(directory, gate)));
+        await app.StartAsync();
+        try
+        {
+            SynchronizationRuntimeSnapshot waiting = await Status(app).WaitForAsync(
+                snapshot => snapshot.NextAttemptAt is not null, _timeout.Token);
+            _clock.AdvanceTo(waiting.NextAttemptAt!.Value);
+            await gate.Entered.Task.WaitAsync(_timeout.Token);
+            Assert.That(Directory.EnumerateFiles(_shared, ".tmp-*", SearchOption.AllDirectories), Is.Not.Empty,
+                "The old destination has an open temporary publication.");
+            string checkpoints = Checkpoints(a);
+            SynchronizationManagement management = app.Services.GetRequiredService<SynchronizationManagement>();
+            Assert.That(management.RequiresSharedDirectoryReplacementConfirmation(selectedDirectory), Is.True);
+            Assert.Throws<SynchronizationRequestException>(() =>
+                management.ConfigureSharedDirectory(selectedDirectory, confirmedActiveReplacement: false, _timeout.Token));
+            Assert.That(Saved(a)?.Directory, Is.EqualTo(_shared));
+            Assert.That(Checkpoints(a), Is.EqualTo(checkpoints));
+            Assert.That(gate.Canceled.Task.IsCompleted, Is.False);
+            Assert.That(Directory.EnumerateFileSystemEntries(selectedDirectory), Is.Empty);
+
+            Assert.That(management.ConfigureSharedDirectory(selectedDirectory, confirmedActiveReplacement: true, _timeout.Token),
+                Is.True);
+            await gate.Canceled.Task.WaitAsync(_timeout.Token);
+            Assert.That(Saved(a)?.Directory, Is.EqualTo(selectedDirectory));
+            Assert.That(Directory.EnumerateFileSystemEntries(selectedDirectory), Is.Empty);
+        }
+        finally
+        {
+            gate.Release.TrySetResult();
+            await app.StopAsync();
+        }
+        Assert.That(Locked(a), Is.False);
+        Assert.That(Directory.EnumerateFiles(_shared, "*.alhistory", SearchOption.AllDirectories), Is.Empty,
+            "The cancelled publication was not made visible at the old destination.");
     }
 
     [Test]
@@ -946,6 +994,62 @@ public sealed partial class AutomaticSynchronizationTests
         Assert.That((code, applied.GetProperty("state").GetString(), applied.GetProperty("preferences").GetProperty("intervalSeconds").GetInt32()),
             Is.EqualTo((HttpStatusCode.OK, "Disabled", 900)));
         Assert.That(new CompanionSettingsStore(a).Load().Settings!.Monitoring.Enabled, Is.False, "Other settings are kept.");
+    }
+
+    private sealed class GatedDirectoryPublication
+    {
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Canceled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private sealed class GatedDirectoryStorage(string directory, GatedDirectoryPublication gate) : ISyncStorage
+    {
+        private readonly LocalDirectoryStorage _inner = new(directory);
+
+        public Task<IReadOnlyList<StorageEntry>> ListAsync(StorageKey? folder, CancellationToken cancellationToken) =>
+            _inner.ListAsync(folder, cancellationToken);
+
+        public Task<Stream?> OpenReadAsync(StorageKey key, CancellationToken cancellationToken) =>
+            _inner.OpenReadAsync(key, cancellationToken);
+
+        public Task<PublishOutcome> PublishIfAbsentAsync(StorageKey key, Stream content, CancellationToken cancellationToken) =>
+            _inner.PublishIfAbsentAsync(key,
+                key.Name.EndsWith(".alhistory", StringComparison.Ordinal) ? new GatedPublicationStream(content, gate) : content,
+                cancellationToken);
+    }
+
+    private sealed class GatedPublicationStream(Stream inner, GatedDirectoryPublication gate) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => inner.Length;
+        public override long Position { get => inner.Position; set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            gate.Entered.TrySetResult();
+            try
+            {
+                await gate.Release.Task.WaitAsync(cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                gate.Canceled.TrySetResult();
+                throw;
+            }
+            return await inner.ReadAsync(buffer, cancellationToken);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     [Test]
