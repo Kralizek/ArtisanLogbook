@@ -1,0 +1,149 @@
+# Shared-folder synchronization
+
+The **Shared folder** choice uses the existing filesystem synchronization
+transport. It can point to a local directory, a directory mounted or exposed
+by the operating system, or a local folder maintained by separate
+synchronization software. It is not a new cloud provider: Companion does not
+mount network storage, manage its credentials, or confirm that another
+application replicated the published files.
+
+The directly integrated **OneDrive** choice remains separate. Choosing Shared
+folder for a OneDrive client folder uses that client's local filesystem; it
+does not use the Microsoft Graph provider.
+
+## Configure a folder
+
+On Windows desktop, first make the folder available to the same Windows user
+running Companion. Open the tray menu, choose **Choose shared folder...**, and
+select the folder. This saves the path but does not start synchronization.
+Then open **Settings → Synchronization**, choose **Shared folder**, and save.
+The settings page never receives or displays the selected path.
+
+For headless installations, use the CLI:
+
+```sh
+artisanlogbook sync directory enable /mnt/nas/artisan-logbook
+artisanlogbook serve
+```
+
+`sync directory enable` saves a trusted path without contacting or creating it,
+so a disconnected mount can be configured ahead of time. `serve` retries
+temporary storage failures with bounded backoff and continues local history
+operations. A manual `sync directory run <PATH>` requires an available folder
+and a stopped `serve` process. The CLI and tray both reject a destination that
+overlaps local synchronization state or the history database.
+
+Only one destination is active at a time. Changing between OneDrive and a
+shared folder does not move or delete the local DuckDB history. Each destination
+has its own namespace binding and synchronization checkpoints; a new destination
+does not inherit another destination's cursor. Returning to a previously used
+destination resumes its local checkpoints. Do not put DuckDB, SQLite or
+SavedVariables files in the shared folder.
+
+## Network and externally synchronized folders
+
+Companion accesses the selected location through ordinary operating-system file
+APIs. Configure mounting, authentication and permissions in the operating
+system. Never put storage credentials in CLI arguments, Companion settings or
+the shared folder.
+
+| Location | Example path | Setup notes |
+| --- | --- | --- |
+| SMB share on Windows | `\\nas\artisan-logbook\shared` | Use a share visible to the Companion user's Windows session and grant that user read/write access. |
+| Mapped Windows drive | `Z:\ArtisanLogbook\Shared` | Drive mappings are session-specific; ensure the Companion process uses the same user/session. A UNC path can avoid mapping-scope surprises. |
+| SMB mount on Linux | `/mnt/nas/artisan-logbook` | Mount with the OS before starting Companion and grant the Companion user access. |
+| NFS mount | `/srv/nfs/artisan-logbook` | Configure the mount and ownership with the OS; Companion is not an NFS client. |
+| NAS | The NAS's SMB/NFS mount path | Treat the NAS as the filesystem host, not as a separate Companion provider. |
+| Dropbox, Icedrive or a OneDrive sync-client folder | The provider client's local folder | Install and configure that product independently on every computer. The directly integrated OneDrive choice is separate. |
+| Syncthing folder | The local folder configured in Syncthing | Share the same folder contents between computers and configure each Companion to use its local copy. |
+
+For a network share, ensure the mount is ready before an automatic cycle. A
+mapped drive or mount that disappears is not treated as an empty collection.
+Companion will not recreate a missing namespace marker for a previously bound
+destination.
+
+For an external synchronization application:
+
+1. Create a dedicated, empty folder and configure the external client to
+   replicate it between the computers. Verify that the client itself is
+   connected and has write access.
+2. Configure and synchronize **one** Companion installation first. Wait until
+   the namespace marker has replicated before connecting another installation.
+   Do not initialize the same empty remote folder concurrently from multiple
+   computers; external sync clients need not provide atomic create-if-absent
+   behavior.
+3. Configure the other Companion installation to use its local copy of that
+   folder. Let each Companion run its own synchronization cycles; do not copy
+   database or SavedVariables files between them.
+4. Check the external client's own status independently. A completed Companion
+   cycle confirms publication to its configured folder only, not replication
+   to another device or cloud service.
+
+The protocol uses immutable batches. Delayed descriptors or payloads, and
+out-of-order arrivals, do not advance a consumer past a missing or incomplete
+earlier batch. Payload length and SHA-256 are checked before ingestion.
+Conflict-copy names from external clients are ignored; a modified canonical
+object fails integrity verification and does not advance a checkpoint. These
+guards do not prove that a particular sync application or remote filesystem
+preserves the required atomic publication semantics.
+
+## Verification and acceptance
+
+The automated checks below use temporary local directories and injected faults.
+They establish the tested protocol and local adapter behavior only; they are
+not acceptance evidence for a specific NAS, network filesystem, mapped-drive
+configuration or external synchronization product.
+
+| Scenario | Automated evidence | Real-world acceptance |
+| --- | --- | --- |
+| Two independent installations sharing a local directory | `TwoInstallationsSynchronizeThroughASharedDirectory`; `TwoHostedInstallationsConvergeWhileImportingLocally` ([CLI tests](../../src/companion/tests/Cli/SyncCommandTests.cs), [hosted tests](../../src/companion/tests/Cli/AutomaticSynchronizationTests.cs)) | Local temporary-directory coverage only |
+| Concurrent publishers and non-overwriting publication | `ConcurrentPublishersNeverOverwriteEachOther`; `LocalDirectoryConcurrentPublicationCreatesOnlyOneImmutableObject` ([synchronization tests](../../src/companion/tests/Synchronization/SynchronizationTests.cs)) | Tested on the current Linux local filesystem; remote implementations untested |
+| Interrupted writes/publication and exact retry | `InterruptedUploadNeverBecomesVisible`; `InterruptedPublicationRecoversTheExactPreparedBatch` ([synchronization tests](../../src/companion/tests/Synchronization/SynchronizationTests.cs)) | Remote filesystem behavior untested |
+| Delayed, missing, out-of-order or corrupt batches | `MissingRemoteBatchIsDetectedAndNotSkipped`; `DescriptorWithoutPayloadWaitsWithoutAdvancing`; `CorruptedArchiveIsRejectedWithoutTouchingHistoryAndRetriedAfterRepair` ([synchronization tests](../../src/companion/tests/Synchronization/SynchronizationTests.cs)) | External-client replication ordering untested |
+| Conflict copies and duplicate observations | `LocalDirectoryListingIgnoresExternalConflictCopies`; `ThreeIndependentDevicesConvergeAndThenReplayIsANoOp` ([synchronization tests](../../src/companion/tests/Synchronization/SynchronizationTests.cs)) | External-client conflict-copy behavior untested |
+| Disconnected root, missing marker, local imports and recovery | `UnavailableDirectoryAndMissingNamespaceAreRetriedWithoutReinitializing`; `OfflineDeviceKeepsRecordingAndPublishesWhenStorageReturns` ([automatic synchronization tests](../../src/companion/tests/Cli/AutomaticSynchronizationTests.cs), [protocol tests](../../src/companion/tests/Synchronization/SynchronizationTests.cs)) | Real share disconnect/remount untested |
+| Destination switching, namespace isolation and repeated no-op cycles | `ProviderDeadlinesFollowTheirDestinationAcrossSwitchesAndDisabling`; `SigningInOrOutNeverChangesAChosenDirectory`; `TheExistingDirectoryProviderStillSynchronizesAlongsideOneDrive`; `ThreeIndependentDevicesConvergeAndThenReplayIsANoOp` ([API tests](../../src/companion/tests/Cli/SynchronizationApiTests.cs), [worker tests](../../src/companion/tests/Cli/AutomaticSynchronizationTests.cs), [provider tests](../../src/companion/tests/Synchronization/OneDrive/OneDriveSynchronizationTests.cs), [protocol tests](../../src/companion/tests/Synchronization/SynchronizationTests.cs)) | Live OneDrive-account switching is not part of this shared-folder acceptance |
+| Real SMB share, mapped Windows drive, mounted SMB/NFS, NAS, Dropbox, Icedrive, OneDrive sync client or Syncthing | Not simulated by local tests | **Not run; pending dedicated-environment acceptance** |
+
+### Real-filesystem acceptance checklist
+
+Perform these checks only with dedicated test accounts, fresh Companion data
+directories and a disposable shared folder. Never use an owner's live history,
+credentials or application settings.
+
+- Use two independent Companion installations, each with a separate local
+  database and data directory. Confirm both can publish and consume each
+  other's test observations.
+- For SMB, verify both installations can read, create and publish on the real
+  share. Repeat with a mapped Windows drive under the exact user/session that
+  runs Companion. For NFS or another mount, repeat after OS mount and permission
+  setup.
+- For each NAS or external sync product, record its product/version and
+  configuration. Verify its own client status; do not infer remote replication
+  from Companion's success state.
+- Temporarily disconnect or revoke access to the disposable destination.
+  Confirm synchronization reports unavailable/permission-denied as appropriate,
+  local imports and history queries remain available, and no new namespace is
+  created in an empty replacement folder. Restore access and confirm automatic
+  recovery with the same destination binding and checkpoints.
+- Exercise simultaneous publishers and interruption at temporary-file,
+  payload and descriptor boundaries. Confirm no canonical object is overwritten
+  and a retry publishes the same prepared batch.
+- With external replication paused or selectively delayed, make a descriptor
+  visible before its payload and make a later batch visible before an earlier
+  one. Confirm ingestion waits and cursors do not advance until the missing,
+  complete batches arrive. Repeat with a duplicate/conflict copy and a modified
+  canonical payload.
+- Switch between OneDrive and Shared folder in the isolated installations.
+  Confirm local DuckDB history remains intact and each destination resumes only
+  its own namespace/checkpoints. Repeat synchronization without new
+  observations and confirm it is a no-op.
+- Stop Companion while the test share is unavailable. Confirm the host respects
+  its bounded shutdown deadline and other local operations are not waiting on
+  the synchronization cycle. Record any operation that blocks in the OS
+  filesystem layer; the host deadline does not prove a specific network
+  filesystem call can be interrupted.
+
+Record each filesystem/product outcome separately. Until a real check is
+completed, mark that target **Not run**; local-directory tests alone do not
+establish SMB, NFS, NAS or external-client compatibility.
