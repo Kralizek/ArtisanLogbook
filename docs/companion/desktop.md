@@ -3,9 +3,9 @@
 The Windows deployment installs **Artisan Logbook Companion** in the Start Menu.
 It runs in your Windows session without a console. Closing its browser tab does
 not stop local collection or synchronization. Double-click the notification-area
-journal icon to reopen the dashboard; right-click it for Settings, Synchronize
-now, Start with Windows, Diagnostics, Restart Companion and Exit. Windows can
-hide new icons in the notification-area overflow.
+journal icon to reopen the dashboard; right-click it for Settings, Choose shared
+folder, Synchronize now, Start with Windows, Diagnostics, Restart Companion and
+Exit. Windows can hide new icons in the notification-area overflow.
 
 ## Architecture and ownership
 
@@ -32,6 +32,9 @@ queued/coalesced, not completed, and never bypasses backoff or a provider
 deadline. Collection and synchronization status are shown separately. The last
 successful attempt is informational, not a claim that history is fully synced.
 Settings, provider choice and OneDrive authentication remain in the browser.
+The native **Choose shared folder** action selects a path locally; it does not
+send the path through the browser or HTTP API. See the
+[shared-folder guide](shared-folder.md) for setup and activation.
 
 Restart and Exit ask C10 to stop, then await the host and async disposal. Restart
 is in-process and only starts another host after a successful stop, rereading

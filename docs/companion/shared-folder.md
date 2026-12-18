@@ -97,7 +97,7 @@ configuration or external synchronization product.
 | Scenario | Automated evidence | Real-world acceptance |
 | --- | --- | --- |
 | Two independent installations sharing a local directory | `TwoInstallationsSynchronizeThroughASharedDirectory`; `TwoHostedInstallationsConvergeWhileImportingLocally` ([CLI tests](../../src/companion/tests/Cli/SyncCommandTests.cs), [hosted tests](../../src/companion/tests/Cli/AutomaticSynchronizationTests.cs)) | Local temporary-directory coverage only |
-| Concurrent publishers and non-overwriting publication | `ConcurrentPublishersNeverOverwriteEachOther`; `LocalDirectoryConcurrentPublicationCreatesOnlyOneImmutableObject` ([synchronization tests](../../src/companion/tests/Synchronization/SynchronizationTests.cs)) | Tested on the current Linux local filesystem; remote implementations untested |
+| Concurrent publishers and non-overwriting publication | `ConcurrentPublishersNeverOverwriteEachOther`; `LocalDirectoryConcurrentPublicationCreatesOnlyOneImmutableObject` ([synchronization tests](../../src/companion/tests/Synchronization/SynchronizationTests.cs)) | Local Linux and Windows CI; macOS native execution and remote implementations not tested |
 | Interrupted writes/publication and exact retry | `InterruptedUploadNeverBecomesVisible`; `InterruptedPublicationRecoversTheExactPreparedBatch` ([synchronization tests](../../src/companion/tests/Synchronization/SynchronizationTests.cs)) | Remote filesystem behavior untested |
 | Delayed, missing, out-of-order or corrupt batches | `MissingRemoteBatchIsDetectedAndNotSkipped`; `DescriptorWithoutPayloadWaitsWithoutAdvancing`; `CorruptedArchiveIsRejectedWithoutTouchingHistoryAndRetriedAfterRepair` ([synchronization tests](../../src/companion/tests/Synchronization/SynchronizationTests.cs)) | External-client replication ordering untested |
 | Conflict copies and duplicate observations | `LocalDirectoryListingIgnoresExternalConflictCopies`; `ThreeIndependentDevicesConvergeAndThenReplayIsANoOp` ([synchronization tests](../../src/companion/tests/Synchronization/SynchronizationTests.cs)) | External-client conflict-copy behavior untested |
@@ -111,6 +111,8 @@ Perform these checks only with dedicated test accounts, fresh Companion data
 directories and a disposable shared folder. Never use an owner's live history,
 credentials or application settings.
 
+- Prioritize a Windows local shared directory, a real SMB share, and an
+  Icedrive-synchronized directory, then record each other target separately.
 - Use two independent Companion installations, each with a separate local
   database and data directory. Confirm both can publish and consume each
   other's test observations.
@@ -121,6 +123,12 @@ credentials or application settings.
 - For each NAS or external sync product, record its product/version and
   configuration. Verify its own client status; do not infer remote replication
   from Companion's success state.
+- On Windows, exercise cloud-client placeholder files and directories in both
+  online-only and hydrated states. Record virtualization/reparse-point behavior:
+  reparse points are not necessarily symbolic links, and a client may use them
+  for placeholders. This is a compatibility check, not a confirmed product
+  failure; see [Microsoft's placeholder documentation](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/placeholders)
+  and [cloud files guidance](https://learn.microsoft.com/en-us/windows/win32/cfapi/build-a-cloud-file-sync-engine).
 - Temporarily disconnect or revoke access to the disposable destination.
   Confirm synchronization reports unavailable/permission-denied as appropriate,
   local imports and history queries remain available, and no new namespace is

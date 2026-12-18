@@ -276,6 +276,7 @@ curl -si -X POST $BASE/api/v1/synchronization/run \
 | `enabled`, `provider`, `source` | Effective configuration and where it came from: `Invocation` (`serve` options), `Saved`, `OneDriveConnection` (no explicit choice and a connection exists) or `Default` |
 | `intervalSeconds`, `targetBatchMebibytes` | Effective interval and batch target |
 | `preferences` | Persisted preferences (`enabled` null means no explicit choice), read from the same settings snapshot as `revision`; null when none were saved or settings cannot be read. They can differ from the effective values (see below) |
+| `directoryConfigured` | Whether a shared-directory path is saved; does not expose the path or test accessibility |
 | `overrides` | `enabled`/`intervalSeconds` are true when a `serve` option overrides the saved value |
 | `revision` | Opaque settings revision required by PUT; null when settings cannot be read |
 | `configurationGeneration` | Increases whenever the running configuration changes |
@@ -319,6 +320,7 @@ settings file) or `directory-not-configured`; 503 `settings-save-failed` or
   overrides.
 - `Directory` can only be selected when a shared directory is already saved;
   the path is kept but never accepted or returned over HTTP. Configure it with
+  the Windows desktop tray's native picker or run
   `artisanlogbook sync directory enable <PATH>` on that computer. Choosing
   `OneDrive` or no provider keeps the saved path, so the directory can be
   selected again later without the CLI.
@@ -395,8 +397,8 @@ prepared publications are kept. It succeeds when already disconnected. 409
 503 `settings-save-failed` (nothing changed), `disconnect-failed` or
 `application-stopping`.
 
-Advanced options stay in the CLI: device-code sign-in, `--full-drive`,
-`--client-id` and directory configuration.
+Advanced options stay in the CLI: device-code sign-in, `--full-drive` and
+`--client-id`. Directory paths are configured locally by the tray or CLI.
 
 ## Local access and security
 
