@@ -95,7 +95,7 @@ internal sealed class SynchronizationManagement(
             string? directory = saved?.Directory;
             if (provider == SynchronizationProvider.Directory && directory is null)
                 throw new SynchronizationRequestException(SynchronizationRequestFailure.Conflict, "directory-not-configured",
-                    "No shared directory is configured. Run 'artisanlogbook sync directory enable <PATH>' on this computer.");
+                    "No shared folder is configured. Choose one from the desktop tray or run 'artisanlogbook sync directory enable <PATH>'.");
             SynchronizationSettings next = new()
             {
                 Enabled = enabled,
@@ -123,6 +123,51 @@ internal sealed class SynchronizationManagement(
                 "Synchronization preferences were changed through the Companion API.");
         }
         return Read();
+    }
+
+    /// <summary>Persists a directory explicitly selected through the host's native folder picker.</summary>
+    public void ConfigureSharedDirectory(string selectedDirectory, CancellationToken cancellationToken)
+    {
+        string directory;
+        try
+        {
+            if (string.IsNullOrWhiteSpace(selectedDirectory) || !Path.IsPathFullyQualified(selectedDirectory))
+                throw new ArgumentException("A fully qualified directory is required.", nameof(selectedDirectory));
+            directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(selectedDirectory));
+            SynchronizationLocations.ValidateDirectory(paths,
+                SynchronizationLocations.ValidateDatabase(paths, paths.ResolveDatabase(null)), directory);
+        }
+        catch (Exception exception) when (exception is ArgumentException or IOException or UnauthorizedAccessException
+            or NotSupportedException)
+        {
+            throw Invalid("Choose a fully qualified shared folder outside the Companion data and synchronization directories.");
+        }
+
+        lock (mutations.Gate)
+        {
+            SettingsLoadResult loaded = settings.Load();
+            if (!loaded.CanSave)
+                throw SettingsConflict();
+            if (worker.Stopping)
+                throw Stopping();
+
+            CompanionSettings current = loaded.Settings ?? CompanionSettings.ForRoots();
+            SynchronizationSettings next = (current.Synchronization ?? new()) with { Directory = directory };
+            CompanionSettings replacement;
+            try
+            {
+                replacement = CompanionSettingsStore.Validate(current with { Synchronization = next });
+            }
+            catch (ArgumentException)
+            {
+                throw Invalid("The shared-folder configuration is not valid.");
+            }
+            Save(replacement, loaded, cancellationToken,
+                "The shared-folder preference could not be persisted; the running configuration was not changed.");
+            worker.Apply(replacement.Synchronization);
+            logger.LogInformation(CompanionEvents.SynchronizationPreference,
+                "A shared folder was configured through the Companion desktop.");
+        }
     }
 
     public SynchronizationStatusView Run()

@@ -72,6 +72,7 @@ internal static class SynchronizationApiMapping
                     TargetBatchMebibytes = saved.TargetBatchMebibytes
                 }
                 : null,
+            DirectoryConfigured = !string.IsNullOrWhiteSpace(view.Preferences?.Directory),
             Overrides = new() { Enabled = status.EnabledOverridden, IntervalSeconds = status.IntervalOverridden },
             Revision = view.Revision,
             ConfigurationGeneration = status.ConfigurationGeneration,

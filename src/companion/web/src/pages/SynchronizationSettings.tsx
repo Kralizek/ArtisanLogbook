@@ -70,9 +70,9 @@ function dateTime(value: string | null): string {
 function problemGuidance(status: SynchronizationStatus): string {
   switch (status.state) {
     case "Disabled":
-      return "Automatic synchronization is off. Choose a destination and enable it, or connect OneDrive.";
+      return "Automatic synchronization is off. Choose OneDrive or a configured shared folder to enable it.";
     case "ConfigurationRequired":
-      return "Synchronization is enabled but has no usable destination. Connect OneDrive or choose a configured shared directory.";
+      return "Synchronization is enabled but has no usable destination. Connect OneDrive or choose a configured shared folder.";
     case "Waiting":
       return "The scheduler is waiting for its next allowed cycle.";
     case "Running":
@@ -120,6 +120,20 @@ function problemLabel(status: SynchronizationStatus): string | undefined {
   return labels[status.problem];
 }
 
+function choiceFor(
+  draft: Draft,
+  status: SynchronizationStatus,
+): "disabled" | "onedrive" | "shared-folder" {
+  if (draft.enabled === false) return "disabled";
+  const provider =
+    draft.provider ?? (draft.enabled === null ? status.provider : null);
+  return provider === "OneDrive"
+    ? "onedrive"
+    : provider === "Directory"
+      ? "shared-folder"
+      : "disabled";
+}
+
 function count(value: number | null): string {
   return value === null ? "Not reported" : String(value);
 }
@@ -129,7 +143,7 @@ function actionError(error: Error): string {
     if (error.problem.code === "settings-conflict")
       return "Preferences changed elsewhere. Your draft was kept and was not retried. Refresh the latest settings, then explicitly keep your changes or use the current settings.";
     if (error.problem.code === "directory-not-configured")
-      return "Configure the shared directory with the Companion CLI before selecting it here.";
+      return "Choose a shared folder from the desktop tray or configure it with the Companion CLI before selecting it here.";
     if (error.problem.code === "sign-in-running")
       return "A OneDrive sign-in is already in progress.";
     if (error.problem.code === "synchronization-busy")
@@ -650,7 +664,7 @@ export function SynchronizationSettings({
           {status.provider === "OneDrive"
             ? "OneDrive"
             : status.provider === "Directory"
-              ? "configured shared directory"
+              ? "shared folder"
               : "none"}
         </Text>
       )}
@@ -668,6 +682,17 @@ export function SynchronizationSettings({
           applies them immediately unless a launch option overrides them.
         </Text>
       )}
+      <Alert mt="sm" color="blue" title="Shared-folder setup">
+        Choose a folder with the desktop tray's Choose shared folder action, or
+        configure it with the Companion CLI on headless installations. Windows
+        UNC paths, mapped drives and mounted filesystems use the operating
+        system's access and mount configuration. Folders managed by Dropbox,
+        Icedrive, Syncthing or a OneDrive sync client require that software to
+        be configured separately; this is distinct from the directly integrated
+        OneDrive choice. A completed Companion cycle confirms publication to the
+        selected folder only; it cannot confirm replication by an external
+        synchronization client.
+      </Alert>
       {conflict && (
         <Alert
           mt="sm"
@@ -697,57 +722,28 @@ export function SynchronizationSettings({
       {status && draft && (
         <Stack mt="md" gap="sm">
           <Select
-            label="Automatic synchronization preference"
-            value={
-              draft.enabled === null ? "default" : draft.enabled ? "on" : "off"
-            }
+            label="Synchronization choice"
+            value={choiceFor(draft, status)}
             data={[
-              { value: "default", label: "Use destination default" },
-              { value: "on", label: "On" },
-              { value: "off", label: "Off" },
-            ]}
-            onChange={(value) =>
-              value &&
-              updateDraft((current) => ({
-                ...current,
-                enabled:
-                  value === "default" ? null : value === "on" ? true : false,
-              }))
-            }
-            disabled={
-              busy ||
-              conflict ||
-              statusError !== undefined ||
-              status.revision === null
-            }
-          />
-          <Select
-            label="Synchronization destination"
-            value={
-              draft.provider === null
-                ? "default"
-                : draft.provider === "OneDrive"
-                  ? "onedrive"
-                  : "directory"
-            }
-            data={[
-              { value: "default", label: "Use destination default" },
+              { value: "disabled", label: "Disabled" },
               { value: "onedrive", label: "OneDrive" },
               {
-                value: "directory",
-                label: "Configured shared directory (CLI)",
+                value: "shared-folder",
+                label: "Shared folder",
+                disabled: !status.directoryConfigured,
               },
             ]}
             onChange={(value) =>
               value &&
               updateDraft((current) => ({
                 ...current,
+                enabled: value !== "disabled",
                 provider:
-                  value === "default"
-                    ? null
-                    : value === "onedrive"
-                      ? "OneDrive"
-                      : "Directory",
+                  value === "onedrive"
+                    ? "OneDrive"
+                    : value === "shared-folder"
+                      ? "Directory"
+                      : current.provider,
               }))
             }
             disabled={
@@ -758,15 +754,9 @@ export function SynchronizationSettings({
             }
           />
           <Text size="xs" c="dimmed">
-            Shared-directory setup and advanced OneDrive options are managed
-            with the Companion CLI. No local paths or account details are
-            exposed here.
+            No local folder path or storage credentials are exposed to this
+            page. Selecting a choice saves an explicit destination preference.
           </Text>
-          {draft.enabled === true && draft.provider === null && (
-            <Text size="sm" c="red">
-              Choose a destination before enabling synchronization.
-            </Text>
-          )}
           <Select
             label="Synchronization interval"
             value={selectedInterval}
@@ -817,8 +807,9 @@ export function SynchronizationSettings({
           )}
           {status.preferences === null && (
             <Text size="xs" c="dimmed">
-              No explicit preference data was returned. “Use destination
-              default” remains different from an explicit off setting.
+              No explicit preference is saved; the displayed choice reflects the
+              current effective destination. Selecting a choice saves an
+              explicit decision.
             </Text>
           )}
 

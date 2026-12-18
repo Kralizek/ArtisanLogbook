@@ -20,6 +20,7 @@ function syncStatus(
     source: "Default",
     intervalSeconds: 300,
     targetBatchMebibytes: 8,
+    directoryConfigured: false,
     preferences: null,
     overrides: { enabled: false, intervalSeconds: false },
     revision: "revision-1",
@@ -187,18 +188,18 @@ describe("SynchronizationSettings", () => {
     expect(save).toBeDisabled();
     expect(
       screen.getByText(
-        /Use destination default.*different from an explicit off setting/,
+        /No explicit preference is saved; the displayed choice reflects/,
       ),
     ).toBeInTheDocument();
 
     await user.click(
       screen.getByRole("combobox", {
-        name: "Automatic synchronization preference",
+        name: "Synchronization choice",
       }),
     );
-    await user.click(await screen.findByRole("option", { name: "On" }));
+    await user.click(await screen.findByRole("option", { name: "Disabled" }));
     await user.click(
-      screen.getByRole("combobox", { name: "Synchronization destination" }),
+      screen.getByRole("combobox", { name: "Synchronization choice" }),
     );
     await user.click(await screen.findByRole("option", { name: "OneDrive" }));
     await user.click(save);
@@ -215,6 +216,81 @@ describe("SynchronizationSettings", () => {
       ),
     );
     expect(await screen.findByText(/Preferences saved/)).toBeInTheDocument();
+  });
+
+  it("offers shared-folder selection only after host configuration and distinguishes external replication", async () => {
+    const user = userEvent.setup();
+    const savePreferences = vi.fn(async () =>
+      syncStatus({
+        enabled: true,
+        provider: "Directory",
+        source: "Saved",
+        directoryConfigured: true,
+        preferences: {
+          enabled: true,
+          provider: "Directory",
+          intervalSeconds: 300,
+          targetBatchMebibytes: 8,
+        },
+        revision: "revision-2",
+      }),
+    );
+    const initial = controller({
+      status: syncStatus({ directoryConfigured: false }),
+      savePreferences,
+    });
+    const { rerender } = renderSettings(initial);
+    expect(
+      screen.getByText(/cannot confirm replication by an external/),
+    ).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("combobox", { name: "Synchronization choice" }),
+    );
+    expect(
+      screen.getByRole("option", { name: "Shared folder" }),
+    ).toHaveAttribute("aria-disabled", "true");
+    await user.keyboard("{Escape}");
+
+    rerender(
+      <MantineProvider env="test">
+        <SynchronizationSettings
+          synchronization={{
+            ...initial,
+            status: syncStatus({
+              directoryConfigured: true,
+              preferences: {
+                enabled: false,
+                provider: null,
+                intervalSeconds: 300,
+                targetBatchMebibytes: 8,
+              },
+            }),
+          }}
+        />
+      </MantineProvider>,
+    );
+    await user.click(
+      screen.getByRole("combobox", { name: "Synchronization choice" }),
+    );
+    await user.click(
+      await screen.findByRole("option", { name: "Shared folder" }),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Save synchronization preferences" }),
+    );
+
+    await waitFor(() =>
+      expect(savePreferences).toHaveBeenCalledWith(
+        {
+          enabled: true,
+          provider: "Directory",
+          intervalSeconds: 300,
+          targetBatchMebibytes: 8,
+        },
+        "revision-1",
+      ),
+    );
   });
 
   it("preserves a dirty field and adopts untouched fields from an external revision", async () => {

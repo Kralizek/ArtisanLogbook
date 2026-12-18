@@ -93,6 +93,9 @@ internal sealed class DesktopSession : IDisposable
 
         public void Synchronize() => _management.SubmitRun();
 
+        public void ConfigureSharedDirectory(string directory) =>
+            _management.ConfigureSharedDirectory(directory, _lifetime.ApplicationStopping);
+
         public TrayStatus Read()
         {
             var (state, degraded) = _application.ReadLifecycle();

@@ -109,6 +109,7 @@ public sealed partial class AutomaticSynchronizationTests
             Assert.That(status.GetProperty("provider").GetString(), Is.EqualTo("Directory"));
             Assert.That(status.GetProperty("source").GetString(), Is.EqualTo("Saved"));
             Assert.That(status.GetProperty("preferences").GetProperty("enabled").GetBoolean(), Is.True);
+            Assert.That(status.GetProperty("directoryConfigured").GetBoolean(), Is.True);
             Assert.That(status.GetProperty("revision").GetString(), Is.Not.Empty);
             Assert.That(status.GetProperty("lastAttempt").ValueKind, Is.EqualTo(JsonValueKind.Null));
             Assert.That(status.GetProperty("progress").ValueKind, Is.EqualTo(JsonValueKind.Null),
@@ -129,6 +130,28 @@ public sealed partial class AutomaticSynchronizationTests
             Assert.That(status.GetProperty("lastSuccessAt").GetDateTimeOffset(), Is.EqualTo(_clock.Now));
             Assert.That(body, Does.Not.Contain(_shared));
         });
+    }
+
+    [Test]
+    public async Task DesktopFolderSelectionStoresPathButOnlyExposesItsPresence()
+    {
+        ApplicationPaths a = Installation("a");
+        string selectedDirectory = Path.Combine(_directory, "selected-shared-folder");
+        Directory.CreateDirectory(selectedDirectory);
+        await using WebApplication app = Host(a);
+        await app.StartAsync();
+        using HttpClient http = Api(app);
+
+        app.Services.GetRequiredService<SynchronizationManagement>()
+            .ConfigureSharedDirectory(selectedDirectory, _timeout.Token);
+
+        (HttpStatusCode code, string body, JsonElement status) = await Send(http, HttpMethod.Get, StatusPath);
+        Assert.That(code, Is.EqualTo(HttpStatusCode.OK));
+        Assert.That(status.GetProperty("directoryConfigured").GetBoolean(), Is.True);
+        Assert.That(body, Does.Not.Contain(selectedDirectory).And.Not.Contain("\"directory\""));
+        Assert.That(Saved(a)?.Directory, Is.EqualTo(selectedDirectory));
+        Assert.That(status.GetProperty("state").GetString(), Is.EqualTo("Disabled"),
+            "Choosing a folder does not implicitly enable or switch synchronization.");
     }
 
     [Test]

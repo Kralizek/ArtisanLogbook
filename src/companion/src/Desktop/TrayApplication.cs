@@ -29,6 +29,7 @@ internal sealed partial class TrayApplication : ApplicationContext
     private readonly ToolStripMenuItem _dashboard = new("Open dashboard");
     private readonly ToolStripMenuItem _settings = new("Settings");
     private readonly ToolStripMenuItem _sync = new("Synchronize now");
+    private readonly ToolStripMenuItem _chooseSharedFolder = new("Choose shared folder...");
     private readonly ToolStripMenuItem _startWithWindows = new("Start with Windows");
     private readonly ToolStripMenuItem _restart = new("Restart Companion");
     private DesktopSession? _session;
@@ -45,13 +46,14 @@ internal sealed partial class TrayApplication : ApplicationContext
         if (!Program.IsIsolated) _startup = StartupRegistration.ForCurrentUser(Environment.ProcessPath!);
         _menu.Items.AddRange([
             _runtime, _collection, _syncStatus, _lastSuccess, new ToolStripSeparator(),
-            _dashboard, _sync, _settings, _startWithWindows,
+            _dashboard, _sync, _chooseSharedFolder, _settings, _startWithWindows,
             new ToolStripMenuItem("Diagnostics", null, async (_, _) => await DiagnoseAsync()), new ToolStripSeparator(),
             _restart, new ToolStripMenuItem("Exit", null, async (_, _) => await ChangeSessionAsync(restart: false))
         ]);
         _dashboard.Click += async (_, _) => await OpenAsync(settings: false);
         _settings.Click += async (_, _) => await OpenAsync(settings: true);
         _sync.Click += async (_, _) => await SynchronizeAsync();
+        _chooseSharedFolder.Click += async (_, _) => await ChooseSharedFolderAsync();
         _restart.Click += async (_, _) => await ChangeSessionAsync(restart: true);
         _startWithWindows.Enabled = false;
         if (_startup is null) _startWithWindows.Text = "Start with Windows (unavailable for isolated data)";
@@ -168,6 +170,23 @@ internal sealed partial class TrayApplication : ApplicationContext
             () => Notice("Synchronization requested. The scheduler will run it when eligible.", MessageBoxIcon.Information));
     }
 
+    private async Task ChooseSharedFolderAsync()
+    {
+        if (_changing || _session?.Current is not { } controls) return;
+        using FolderBrowserDialog picker = new()
+        {
+            Description = "Select a shared folder. External sync apps must be configured separately; Companion confirms local publication only.",
+            UseDescriptionForTitle = true,
+            ShowNewFolderButton = true
+        };
+        if (picker.ShowDialog() != DialogResult.OK) return;
+        await RunActionAsync(() => controls.ConfigureSharedDirectory(picker.SelectedPath),
+            "Could not configure the shared folder.",
+            () => Notice("Shared folder configured. Select Shared folder in Synchronization settings to use it. " +
+                "If another sync app manages this folder, configure that app separately; Companion cannot confirm its replication.",
+                MessageBoxIcon.Information));
+    }
+
     private Task DiagnoseAsync() => RunActionAsync(() =>
     {
         Directory.CreateDirectory(_log.DirectoryPath);
@@ -245,6 +264,7 @@ internal sealed partial class TrayApplication : ApplicationContext
     private void SetAvailability(bool ready, bool canSynchronize)
     {
         _dashboard.Enabled = _settings.Enabled = _restart.Enabled = ready;
+        _chooseSharedFolder.Enabled = ready;
         _sync.Enabled = canSynchronize;
         foreach (ToolStripMenuItem item in new[] { _collection, _syncStatus, _lastSuccess })
             item.Visible = ready;
