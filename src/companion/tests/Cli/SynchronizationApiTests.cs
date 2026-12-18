@@ -243,41 +243,49 @@ public sealed partial class AutomaticSynchronizationTests
         string selectedDirectory = Path.Combine(_directory, "selected-folder");
         Directory.CreateDirectory(selectedDirectory);
         GatedDirectoryPublication gate = new();
-        await using WebApplication app = Host(a, configure: services =>
-            services.AddSingleton<DirectoryStorageFactory>(_ => directory => new GatedDirectoryStorage(directory, gate)));
-        await app.StartAsync();
-        try
+        await using (WebApplication app = Host(a, configure: services =>
+            services.AddSingleton<DirectoryStorageFactory>(_ => directory => new GatedDirectoryStorage(directory, gate))))
         {
-            SynchronizationRuntimeSnapshot waiting = await Status(app).WaitForAsync(
-                snapshot => snapshot.NextAttemptAt is not null, _timeout.Token);
-            _clock.AdvanceTo(waiting.NextAttemptAt!.Value);
-            await gate.Entered.Task.WaitAsync(_timeout.Token);
-            Assert.That(Directory.EnumerateFiles(_shared, ".tmp-*", SearchOption.AllDirectories), Is.Not.Empty,
-                "The old destination has an open temporary publication.");
-            string checkpoints = Checkpoints(a);
-            SynchronizationManagement management = app.Services.GetRequiredService<SynchronizationManagement>();
-            Assert.That(management.RequiresSharedDirectoryReplacementConfirmation(selectedDirectory), Is.True);
-            Assert.Throws<SynchronizationRequestException>(() =>
-                management.ConfigureSharedDirectory(selectedDirectory, confirmedActiveReplacement: false, _timeout.Token));
-            Assert.That(Saved(a)?.Directory, Is.EqualTo(_shared));
-            Assert.That(Checkpoints(a), Is.EqualTo(checkpoints));
-            Assert.That(gate.Canceled.Task.IsCompleted, Is.False);
-            Assert.That(Directory.EnumerateFileSystemEntries(selectedDirectory), Is.Empty);
+            await app.StartAsync();
+            try
+            {
+                SynchronizationRuntimeSnapshot waiting = await Status(app).WaitForAsync(
+                    snapshot => snapshot.NextAttemptAt is not null, _timeout.Token);
+                _clock.AdvanceTo(waiting.NextAttemptAt!.Value);
+                await gate.Entered.Task.WaitAsync(_timeout.Token);
+                Assert.That(Directory.EnumerateFiles(_shared, ".tmp-*", SearchOption.AllDirectories), Is.Not.Empty,
+                    "The old destination has an open temporary publication.");
+                SynchronizationManagement management = app.Services.GetRequiredService<SynchronizationManagement>();
+                long generation = Status(app).Current.ConfigurationGeneration;
+                Assert.That(management.RequiresSharedDirectoryReplacementConfirmation(selectedDirectory), Is.True);
+                Assert.Throws<SynchronizationRequestException>(() =>
+                    management.ConfigureSharedDirectory(selectedDirectory, confirmedActiveReplacement: false, _timeout.Token));
+                Assert.That(Saved(a)?.Directory, Is.EqualTo(_shared));
+                Assert.That(Status(app).Current.ConfigurationGeneration, Is.EqualTo(generation));
+                Assert.That(gate.Canceled.Task.IsCompleted, Is.False);
+                Assert.That(Directory.EnumerateFileSystemEntries(selectedDirectory), Is.Empty);
 
-            Assert.That(management.ConfigureSharedDirectory(selectedDirectory, confirmedActiveReplacement: true, _timeout.Token),
-                Is.True);
-            await gate.Canceled.Task.WaitAsync(_timeout.Token);
-            Assert.That(Saved(a)?.Directory, Is.EqualTo(selectedDirectory));
-            Assert.That(Directory.EnumerateFileSystemEntries(selectedDirectory), Is.Empty);
-        }
-        finally
-        {
-            gate.Release.TrySetResult();
-            await app.StopAsync();
+                Assert.That(management.ConfigureSharedDirectory(selectedDirectory, confirmedActiveReplacement: true, _timeout.Token),
+                    Is.True);
+                await gate.Canceled.Task.WaitAsync(_timeout.Token);
+                Assert.That(Saved(a)?.Directory, Is.EqualTo(selectedDirectory));
+                Assert.That(Directory.EnumerateFileSystemEntries(selectedDirectory), Is.Empty);
+            }
+            finally
+            {
+                gate.Release.TrySetResult();
+                await app.StopAsync();
+            }
         }
         Assert.That(Locked(a), Is.False);
         Assert.That(Directory.EnumerateFiles(_shared, "*.alhistory", SearchOption.AllDirectories), Is.Empty,
             "The cancelled publication was not made visible at the old destination.");
+        (int exit, string output) = await Run(a, "sync", "directory", "run", _shared);
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+        Assert.That(output, Does.Contain("Published: 1 batches"), "The old destination's prepared publication survives.");
+        (exit, output) = await Run(a, "sync", "directory", "run", _shared);
+        Assert.That(exit, Is.EqualTo(ExitCodes.Success), output);
+        Assert.That(output, Does.Contain("Published: 0 batches"), "Retry does not duplicate the publication.");
     }
 
     [Test]
