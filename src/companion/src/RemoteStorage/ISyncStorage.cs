@@ -66,8 +66,8 @@ public enum StorageFailureKind
     ConfigurationChanged,
 
     /// <summary>
-    /// The service understood and permanently refused the request (for example HTTP 400). Repeating the same request
-    /// cannot succeed; it needs a fix or user intervention.
+    /// The destination permanently refused the operation (for example HTTP 400 or unsupported atomic publication).
+    /// Repeating the same operation cannot succeed; it needs a fix or user intervention.
     /// </summary>
     Rejected
 }

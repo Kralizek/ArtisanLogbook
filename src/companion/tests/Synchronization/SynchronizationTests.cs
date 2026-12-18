@@ -1203,9 +1203,87 @@ public sealed class SynchronizationTests
         Assert.That(await storage.PublishIfAbsentAsync(key, new MemoryStream(Encoding.UTF8.GetBytes("second")), CancellationToken.None),
             Is.EqualTo(PublishOutcome.AlreadyExists));
         Assert.That(File.ReadAllText(Path.Combine(_shared.Path, "streams", "x", "000000000001.json")), Is.EqualTo("first"));
-        Assert.ThrowsAsync<StorageUnavailableException>(() =>
-            new LocalDirectoryStorage(Path.Combine(_root, "missing")).ListAsync(null, CancellationToken.None));
+        StorageUnavailableException missing = Assert.ThrowsAsync<StorageUnavailableException>(() =>
+            new LocalDirectoryStorage(Path.Combine(_root, "missing")).ListAsync(null, CancellationToken.None))!;
+        Assert.That(missing.Kind, Is.EqualTo(StorageFailureKind.RootUnavailable));
         Assert.That(Directory.Exists(Path.Combine(_root, "missing")), Is.False);
+
+        string fileRoot = Path.Combine(_root, "not-a-directory");
+        File.WriteAllText(fileRoot, "not a folder");
+        StorageUnavailableException invalidRoot = Assert.ThrowsAsync<StorageUnavailableException>(() =>
+            new LocalDirectoryStorage(fileRoot).ListAsync(null, CancellationToken.None))!;
+        Assert.That(invalidRoot.Kind, Is.EqualTo(StorageFailureKind.RootUnavailable));
+    }
+
+    [Test]
+    public async Task LocalDirectoryConcurrentPublicationCreatesOnlyOneImmutableObject()
+    {
+        LocalDirectoryStorage storage = new(_shared.Path);
+        StorageKey key = StorageKey.Of("streams", "concurrent", "000000000001.json");
+        string[] contents = Enumerable.Range(0, 4).Select(index => $"publisher-{index}").ToArray();
+        TaskCompletionSource releasePublishers = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        GatedReadStream[] inputs = contents
+            .Select(content => new GatedReadStream(Encoding.UTF8.GetBytes(content), releasePublishers))
+            .ToArray();
+        Task<PublishOutcome>[] publications = inputs
+            .Select(input => storage.PublishIfAbsentAsync(key, input, CancellationToken.None))
+            .ToArray();
+
+        bool allPublishersPassedExistenceCheck = false;
+        PublishOutcome[] outcomes;
+        try
+        {
+            try
+            {
+                // The first stream read occurs after PublishIfAbsentAsync checks the destination.
+                await Task.WhenAll(inputs.Select(input => input.Entered.Task)).WaitAsync(TimeSpan.FromSeconds(10));
+                allPublishersPassedExistenceCheck = true;
+            }
+            catch (TimeoutException)
+            {
+            }
+        }
+        finally
+        {
+            releasePublishers.TrySetResult();
+        }
+        try
+        {
+            outcomes = await Task.WhenAll(publications).WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            foreach (GatedReadStream input in inputs)
+                input.Dispose();
+        }
+
+        Assert.That(allPublishersPassedExistenceCheck, Is.True);
+        Assert.That(outcomes.Count(outcome => outcome == PublishOutcome.Created), Is.EqualTo(1));
+        Assert.That(outcomes.Count(outcome => outcome == PublishOutcome.AlreadyExists), Is.EqualTo(contents.Length - 1));
+        int winner = Array.IndexOf(outcomes, PublishOutcome.Created);
+        string destination = Path.Combine(_shared.Path, "streams", "concurrent", key.Name);
+        Assert.That(File.ReadAllText(destination), Is.EqualTo(contents[winner]));
+
+        Assert.That(await storage.PublishIfAbsentAsync(key,
+            new MemoryStream(Encoding.UTF8.GetBytes(contents[(winner + 1) % contents.Length])), CancellationToken.None),
+            Is.EqualTo(PublishOutcome.AlreadyExists));
+        Assert.That(File.ReadAllText(destination), Is.EqualTo(contents[winner]));
+    }
+
+    [Test]
+    public async Task LocalDirectoryListingIgnoresExternalConflictCopies()
+    {
+        LocalDirectoryStorage storage = new(_shared.Path);
+        string stream = Path.Combine(_shared.Path, "streams", "conflict-copy");
+        Directory.CreateDirectory(stream);
+        File.WriteAllText(Path.Combine(stream, "000000000001.json"), "canonical");
+        File.WriteAllText(Path.Combine(stream, "000000000001 (conflicted copy).json"), "duplicate");
+
+        IReadOnlyList<StorageEntry> entries = await storage.ListAsync(StorageKey.Of("streams", "conflict-copy"),
+            CancellationToken.None);
+
+        Assert.That(entries.Select(entry => entry.Name), Is.EqualTo(new[] { "000000000001.json" }));
+        Assert.That(File.ReadAllText(Path.Combine(stream, "000000000001.json")), Is.EqualTo("canonical"));
     }
 
     private Device NewDevice(string name)
@@ -1254,5 +1332,59 @@ public sealed class SynchronizationTests
         }
         Assert.Fail("The devices did not converge.");
         return 0;
+    }
+
+    private sealed class GatedReadStream(byte[] content, TaskCompletionSource release) : Stream
+    {
+        private readonly MemoryStream _content = new(content);
+        private int _entered;
+
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => _content.Length;
+        public override long Position { get => _content.Position; set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            WaitForRelease();
+            return _content.Read(buffer, offset, count);
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            SignalEntered();
+            await release.Task.WaitAsync(cancellationToken);
+            return await _content.ReadAsync(buffer, cancellationToken);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                _content.Dispose();
+            base.Dispose(disposing);
+        }
+
+        private void WaitForRelease()
+        {
+            SignalEntered();
+            release.Task.GetAwaiter().GetResult();
+        }
+
+        private void SignalEntered()
+        {
+            if (Interlocked.Exchange(ref _entered, 1) == 0)
+                Entered.TrySetResult();
+        }
     }
 }

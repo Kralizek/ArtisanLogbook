@@ -1,15 +1,21 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
 namespace ArtisanLogbook.RemoteStorage;
 
 /// <summary>
 /// Stores objects as files below an existing, trusted directory (a local folder, removable drive or a folder that
 /// another tool replicates). Objects are written to a temporary file in the destination folder, flushed and then
-/// renamed without replacement, which is atomic on local NTFS, ext4, APFS and similar file systems. Consumers ignore
-/// temporary names, so an interrupted copy is never visible as a completed object.
+/// published with an atomic no-replace operation. Consumers ignore temporary names, so an interrupted copy is never
+/// visible as a completed object.
 /// </summary>
 public sealed class LocalDirectoryStorage : ISyncStorage
 {
     private const string TemporaryPrefix = ".tmp-";
     private const int BufferSize = 81920;
+    private const int AtCurrentWorkingDirectory = -100;
+    private const uint RenameNoReplace = 1;
+    private const uint RenameExclusiveFlag = 4;
 
     public LocalDirectoryStorage(string rootDirectory)
     {
@@ -24,7 +30,7 @@ public sealed class LocalDirectoryStorage : ISyncStorage
         {
             cancellationToken.ThrowIfCancellationRequested();
             string? path = folder is null ? RequireRoot() : ResolveFolder(folder.Segments, create: false);
-            if (path is null || !Directory.Exists(path))
+            if (path is null)
                 return (IReadOnlyList<StorageEntry>)[];
             List<StorageEntry> entries = [];
             foreach (FileSystemInfo entry in new DirectoryInfo(path).EnumerateFileSystemInfos())
@@ -49,11 +55,14 @@ public sealed class LocalDirectoryStorage : ISyncStorage
             if (folder is null)
                 return null;
             string path = Path.Combine(folder, key.Name);
-            FileInfo file = new(path);
-            if (!file.Exists)
+            FileAttributes? attributes = TryGetAttributes(path);
+            if (attributes is null)
                 return null;
+            FileInfo file = new(path);
             if (IsLink(file))
                 throw new InvalidDataException($"Storage object '{key}' is a link and is not followed.");
+            if (attributes.Value.HasFlag(FileAttributes.Directory))
+                throw new InvalidDataException($"Storage object '{key}' is a directory, not a file.");
             return (Stream?)new FileStream(path, new FileStreamOptions
             {
                 Mode = FileMode.Open,
@@ -94,17 +103,7 @@ public sealed class LocalDirectoryStorage : ISyncStorage
                 output.Flush(flushToDisk: true);
             }
             cancellationToken.ThrowIfCancellationRequested();
-            try
-            {
-                // Never replaces: Unix uses link()/unlink() (or rename after an existence check where hard links are
-                // unsupported) and Windows uses MoveFileEx without MOVEFILE_REPLACE_EXISTING.
-                File.Move(temporary, destination, overwrite: false);
-                return PublishOutcome.Created;
-            }
-            catch (IOException) when (Exists(destination))
-            {
-                return PublishOutcome.AlreadyExists;
-            }
+            return MoveNoReplace(temporary, destination);
         }
         catch (Exception exception) when (exception is UnauthorizedAccessException or IOException
             && exception is not StorageUnavailableException)
@@ -119,14 +118,39 @@ public sealed class LocalDirectoryStorage : ISyncStorage
 
     private string RequireRoot()
     {
-        DirectoryInfo root = new(Root);
-        if (!root.Exists)
-            throw new StorageUnavailableException("The synchronization directory does not exist or is unavailable.")
-            {
-                Kind = StorageFailureKind.RootUnavailable
-            };
+        FileAttributes attributes;
+        try
+        {
+            attributes = File.GetAttributes(Root);
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+        {
+            throw RootUnavailable(exception);
+        }
+        if (!attributes.HasFlag(FileAttributes.Directory))
+            throw RootUnavailable();
+        if (attributes.HasFlag(FileAttributes.ReparsePoint) || new DirectoryInfo(Root).LinkTarget is not null)
+            throw new InvalidDataException("The synchronization directory is a link and is not followed.");
         return Root;
     }
+
+    private static FileAttributes? TryGetAttributes(string path)
+    {
+        try
+        {
+            return File.GetAttributes(path);
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return null;
+        }
+    }
+
+    private static StorageUnavailableException RootUnavailable(Exception? exception = null) =>
+        new("The synchronization directory does not exist or is unavailable.", exception)
+        {
+            Kind = StorageFailureKind.RootUnavailable
+        };
 
     private string? ResolveFolder(IEnumerable<string> segments, bool create)
     {
@@ -137,17 +161,18 @@ public sealed class LocalDirectoryStorage : ISyncStorage
                 throw new ArgumentException("A storage key segment contains unsupported characters.", nameof(segments));
             current = Path.Combine(current, segment);
             DirectoryInfo directory = new(current);
-            if (directory.Exists)
+            FileAttributes? attributes = TryGetAttributes(current);
+            if (attributes is null)
             {
-                if (IsLink(directory))
-                    throw new InvalidDataException("A synchronization storage folder is a link and is not followed.");
-                continue;
+                if (!create)
+                    return null;
+                Directory.CreateDirectory(current);
+                attributes = File.GetAttributes(current);
             }
-            if (File.Exists(current))
+            if (IsLink(directory))
+                throw new InvalidDataException("A synchronization storage folder is a link and is not followed.");
+            if (!attributes.Value.HasFlag(FileAttributes.Directory))
                 throw new InvalidDataException("A synchronization storage folder name is occupied by a file.");
-            if (!create)
-                return null;
-            Directory.CreateDirectory(current);
         }
         // Segments cannot contain separators or traverse upwards; this is defense in depth.
         string relative = Path.GetRelativePath(Root, current);
@@ -164,6 +189,83 @@ public sealed class LocalDirectoryStorage : ISyncStorage
         // A dangling link still occupies the name.
         return file.LinkTarget is not null;
     }
+
+    private static PublishOutcome MoveNoReplace(string source, string destination)
+    {
+        // File.Move can implement Unix no-overwrite as a racy existence check followed by rename.
+        int error;
+        if (OperatingSystem.IsWindows())
+        {
+            if (MoveFileWindows(source, destination))
+                return PublishOutcome.Created;
+            error = Marshal.GetLastPInvokeError();
+            if (error is 80 or 183)
+                return PublishOutcome.AlreadyExists;
+        }
+        else if (OperatingSystem.IsLinux())
+        {
+            if (RenameAt2(AtCurrentWorkingDirectory, source, AtCurrentWorkingDirectory, destination, RenameNoReplace) == 0)
+                return PublishOutcome.Created;
+            error = Marshal.GetLastPInvokeError();
+            if (error == 17)
+                return PublishOutcome.AlreadyExists;
+            if (IsAtomicPublicationUnsupported(error))
+                return LinkNoReplace(source, destination);
+        }
+        else if (OperatingSystem.IsMacOS())
+        {
+            if (RenamexNp(source, destination, RenameExclusiveFlag) == 0)
+                return PublishOutcome.Created;
+            error = Marshal.GetLastPInvokeError();
+            if (error == 17)
+                return PublishOutcome.AlreadyExists;
+            if (IsAtomicPublicationUnsupported(error))
+                return LinkNoReplace(source, destination);
+        }
+        else
+        {
+            throw AtomicPublicationUnsupported();
+        }
+
+        throw PublicationFailure(error);
+    }
+
+    private static PublishOutcome LinkNoReplace(string source, string destination)
+    {
+        if (Link(source, destination) == 0)
+            return PublishOutcome.Created;
+        int error = Marshal.GetLastPInvokeError();
+        if (error == 17)
+            return PublishOutcome.AlreadyExists;
+        throw PublicationFailure(error);
+    }
+
+    private static IOException PublicationFailure(int error)
+    {
+        if (IsAtomicPublicationUnsupported(error))
+            return AtomicPublicationUnsupported();
+        if (IsPermissionDenied(error))
+            return new StorageUnavailableException("The synchronization directory denied object publication.")
+            {
+                Kind = StorageFailureKind.PermissionDenied
+            };
+        return new IOException($"Atomic object publication failed with operating-system error {error}.",
+            new Win32Exception(error));
+    }
+
+    private static StorageUnavailableException AtomicPublicationUnsupported() =>
+        new("The synchronization filesystem does not support atomic non-overwriting publication.")
+        {
+            Kind = StorageFailureKind.Rejected
+        };
+
+    private static bool IsAtomicPublicationUnsupported(int error) =>
+        OperatingSystem.IsWindows() ? error is 1 or 50
+            : OperatingSystem.IsLinux() ? error is 22 or 38 or 95
+            : OperatingSystem.IsMacOS() && error is 22 or 45;
+
+    private static bool IsPermissionDenied(int error) =>
+        OperatingSystem.IsWindows() ? error == 5 : error is 1 or 13;
 
     private static bool IsLink(FileSystemInfo entry) =>
         entry.LinkTarget is not null || entry.Attributes.HasFlag(FileAttributes.ReparsePoint);
@@ -200,4 +302,23 @@ public sealed class LocalDirectoryStorage : ISyncStorage
         {
             Kind = exception is UnauthorizedAccessException ? StorageFailureKind.PermissionDenied : StorageFailureKind.Unavailable
         };
+
+    // LibraryImport requires enabling unsafe code for this assembly.
+#pragma warning disable SYSLIB1054
+    [DllImport("kernel32.dll", EntryPoint = "MoveFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool MoveFileWindows(string existingFileName, string newFileName);
+
+    [DllImport("libc", EntryPoint = "renameat2", SetLastError = true)]
+    private static extern int RenameAt2(int oldDirectory, [MarshalAs(UnmanagedType.LPUTF8Str)] string oldPath,
+        int newDirectory, [MarshalAs(UnmanagedType.LPUTF8Str)] string newPath, uint flags);
+
+    [DllImport("libc", EntryPoint = "renamex_np", SetLastError = true)]
+    private static extern int RenamexNp([MarshalAs(UnmanagedType.LPUTF8Str)] string oldPath,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string newPath, uint flags);
+
+    [DllImport("libc", EntryPoint = "link", SetLastError = true)]
+    private static extern int Link([MarshalAs(UnmanagedType.LPUTF8Str)] string oldPath,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string newPath);
+#pragma warning restore SYSLIB1054
 }

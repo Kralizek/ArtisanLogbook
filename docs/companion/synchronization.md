@@ -198,6 +198,26 @@ it. Conflicts are never resolved automatically. Diagnostics name the stream,
 sequence, publishing device, craft identity or dimension key, and reason. They
 never include evidence payloads.
 
+### Filesystem replication delays
+
+A mounted share or an external file-synchronization client may expose objects
+late or in a different order. The descriptor remains the commit marker: a
+visible descriptor without a complete, matching payload is not imported, and a
+missing earlier sequence blocks later batches until another periodic cycle
+discovers it. A modified canonical object fails its declared length or
+SHA-256 check before ingestion. Files renamed by an external client as conflict
+copies do not match protocol object names and are ignored; they are never
+treated as alternate valid batches.
+
+For a directory replicated asynchronously between computers, initialize it on
+one installation first and allow its namespace marker to replicate before
+connecting another installation. Do not initialize the same empty collection
+concurrently on multiple computers: an external synchronization product may
+not provide the atomic create-if-absent semantics required by the protocol.
+Companion does not use a distributed lock. Local fault tests do not establish
+compatibility with a particular NAS, SMB/NFS implementation or external
+synchronization product; those require the real acceptance checks.
+
 ## Cycle and concurrency
 
 One cycle runs these steps in order:
