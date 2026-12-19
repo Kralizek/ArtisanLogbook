@@ -45,6 +45,41 @@ public sealed class ApplicationPathsTests
     }
 
     [Test]
+    public void ExplicitDataDirectoryIsNormalized()
+    {
+        string development = Path.Combine(WorkingDirectory, ".artifacts", "development");
+        string spelling = Path.Combine(WorkingDirectory, ".artifacts", "other", "..", "development")
+            .Replace(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.AltDirectorySeparatorChar;
+        ApplicationPaths paths = new(CompanionPlatform.Linux, Home, LocalData, null, WorkingDirectory, spelling);
+        Assert.Multiple(() =>
+        {
+            Assert.That(paths.DataDirectory, Is.EqualTo(development));
+            Assert.That(paths.ResolveDatabase(null), Is.EqualTo(Path.Combine(development, "history.duckdb")));
+        });
+    }
+
+    [Test]
+    public void SynchronizationDirectoryCannotContainLocalDataUnderAnotherSpelling()
+    {
+        string development = Path.Combine(WorkingDirectory, ".artifacts", "development");
+        string spelling = development.Replace(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.AltDirectorySeparatorChar;
+        foreach (string dataDirectory in new[] { development, spelling })
+        {
+            ApplicationPaths paths = new(CompanionPlatform.Linux, Home, LocalData, null, WorkingDirectory, dataDirectory);
+            string database = paths.ResolveDatabase(null);
+            foreach (string destination in new[] { development, spelling, Path.Combine(development, "x", "..") })
+                Assert.That(() => SynchronizationLocations.ValidateDirectory(paths, database, destination),
+                    Throws.InstanceOf<IOException>(), $"{dataDirectory} -> {destination}");
+            Assert.That(() => SynchronizationLocations.ValidateDirectory(paths, database,
+                    Path.Combine(paths.SynchronizationDirectory, ".", "nested")),
+                Throws.InstanceOf<IOException>().With.Message.Contains("local synchronization state"));
+            Assert.That(SynchronizationLocations.ValidateDirectory(paths, database, Path.Combine(WorkingDirectory, "shared")),
+                Is.EqualTo(Path.Combine(WorkingDirectory, "shared")));
+        }
+    }
+
+    [Test]
     public void WindowsUsesLocalApplicationData() =>
         Assert.That(Paths(CompanionPlatform.Windows).ResolveDatabase(null),
             Is.EqualTo(Path.Combine(LocalData, Suffix)));

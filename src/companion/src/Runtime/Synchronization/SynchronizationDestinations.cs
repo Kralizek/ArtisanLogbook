@@ -32,6 +32,9 @@ public static class SynchronizationLocations
 
     public static bool IsWithin(string path, string directory, StringComparer comparer)
     {
+        // Equivalent spellings (alternate separators, '.'/'..' segments, trailing separators) must not evade the check.
+        path = Path.GetFullPath(path);
+        directory = Path.GetFullPath(directory);
         string relative = Path.GetRelativePath(directory, path);
         return comparer.Equals(relative, ".")
             || (!relative.StartsWith("..", StringComparison.Ordinal) && !Path.IsPathRooted(relative)

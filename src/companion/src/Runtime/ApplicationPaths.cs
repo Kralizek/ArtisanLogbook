@@ -32,7 +32,8 @@ public sealed class ApplicationPaths
         _workingDirectory = workingDirectory;
         if (dataDirectory is not null && !Path.IsPathFullyQualified(dataDirectory))
             throw new ArgumentException("The application data directory override must be absolute.", nameof(dataDirectory));
-        _dataDirectory = dataDirectory;
+        // Normalize like every other resolved path so containment checks compare equivalent spellings.
+        _dataDirectory = dataDirectory is null ? null : Path.TrimEndingDirectorySeparator(Path.GetFullPath(dataDirectory));
     }
 
     public static ApplicationPaths ForCurrentUser() => new(
